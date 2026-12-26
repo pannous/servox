@@ -59,6 +59,10 @@ CXX_aarch64_pc_windows_msvc = "clang-cl.exe"
 # https://github.com/rust-lang/rust-bindgen/issues/3397
 CLANG_PATH = "/usr/bin/clang"
 
+# mozjs_sys otherwise downloads upstream's prebuilt SpiderMonkey of the same version, which silently
+# lacks the changes of our fork in ../mozjs (wasm GC field access from JS).
+MOZJS_FROM_SOURCE = "1"
+
 [build]
 rustdocflags = ["--document-private-items"]
 
