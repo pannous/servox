@@ -7,6 +7,7 @@ echo "🚀 Building Servo with TypeScript and WASM support..."
 echo "⚙️  SERVO_ENABLE_MEDIA=0 (to avoid slow GStreamer)"
 
 export SERVO_ENABLE_MEDIA=0
+TARGET_DIR=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
 
 # Unmount any existing Servo volumes
 diskutil unmountDisk force /Volumes/Servo/ 2>/dev/null || true
@@ -15,16 +16,16 @@ diskutil unmountDisk force "/Volumes/Servo 1/" 2>/dev/null || true
 # Clean up old DMG if using debug build
 if [ "$1" == "--release" ]; then
     echo "📦 Building RELEASE version..."
-    rm -f /opt/cargo/release/servo-tech-demo.dmg
+    rm -f $TARGET_DIR/release/servo-tech-demo.dmg
     ./mach build --release
     ./mach package --release
-    DMG_PATH="/opt/cargo/release/servo-tech-demo.dmg"
+    DMG_PATH="$TARGET_DIR/release/servo-tech-demo.dmg"
 else
     echo "📦 Building DEBUG version..."
-    rm -f /opt/cargo/debug/servo-tech-demo.dmg
+    rm -f $TARGET_DIR/debug/servo-tech-demo.dmg
     ./mach build
     ./mach package
-    DMG_PATH="/opt/cargo/debug/servo-tech-demo.dmg"
+    DMG_PATH="$TARGET_DIR/debug/servo-tech-demo.dmg"
 fi
 
 # Kill any running Servo instances

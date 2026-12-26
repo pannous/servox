@@ -1,8 +1,11 @@
 #!/bin/bash
 # Post-build script to fix library paths on macOS
 
-BINARY_DEBUG="/opt/cargo/debug/servox"
-BINARY_RELEASE="/opt/cargo/release/servox"
+cd "$(dirname "$0")" || exit 1
+TARGET_DIR=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
+
+BINARY_DEBUG="$TARGET_DIR/debug/servox"
+BINARY_RELEASE="$TARGET_DIR/release/servox"
 
 fix_binary() {
     local binary="$1"

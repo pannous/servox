@@ -1,6 +1,7 @@
 #!/bin/bash
 
 cd /opt/other/servo-light/
+TARGET_DIR=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
 
 # Complete Homebrew binary release workflow
 set -e
@@ -19,8 +20,8 @@ echo ""
 # Step 1: Find and verify binary
 echo "📦 Step 1/5: Locating release binary..."
 BINARY_PATH=""
-if [ -f "/opt/cargo/release/servox" ]; then
-    BINARY_PATH="/opt/cargo/release/servox"
+if [ -f "$TARGET_DIR/release/servox" ]; then
+    BINARY_PATH="$TARGET_DIR/release/servox"
 elif [ -f "target/release/servox" ]; then
     BINARY_PATH="target/release/servox"
 else
@@ -42,9 +43,9 @@ cp README.md "${RELEASE_NAME}/" 2>/dev/null || true
 cp -r resources "${RELEASE_NAME}/" 2>/dev/null || true
 
 # Include GStreamer libs if present
-if [ -d "/opt/cargo/release/lib" ]; then
+if [ -d "$TARGET_DIR/release/lib" ]; then
     echo "   Including GStreamer libraries..."
-    cp -r /opt/cargo/release/lib "${RELEASE_NAME}/"
+    cp -r $TARGET_DIR/release/lib "${RELEASE_NAME}/"
 elif [ -d "target/release/lib" ]; then
     echo "   Including GStreamer libraries..."
     cp -r target/release/lib "${RELEASE_NAME}/"
