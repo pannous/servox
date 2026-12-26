@@ -16,3 +16,6 @@
 - `_` in the root is a tracked build log from December 2025; delete it.  
 - `CLAUDE.md` is outdated: SpiderMonkey is ESR 153, not 140.  
 - `CLANG_PATH` in `.cargo/config.toml` works around https://github.com/rust-lang/rust-bindgen/issues/3397; remove once bindgen handles LLVM 23.  
+- `fix-libs.sh` only handles the debug and release profiles, and `build_commands.py` downgrades its failure to a warning. `production` runs without it.  
+- With the devtools server on (our default), every page logs `[debugger] Uncaught exception … does not refer to a JS script`; the December 2025 build does too.  
+- The favourites bar (`ports/servoshell/desktop/favorites.rs`) was ported to the new egui code but has no test.  
