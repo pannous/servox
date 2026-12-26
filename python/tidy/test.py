@@ -9,11 +9,10 @@
 
 import logging
 import os
-from collections.abc import Iterable
 import unittest
+from collections.abc import Iterable
 
 from . import tidy
-
 
 BASE_PATH = "python/tidy/tests/"
 
@@ -152,6 +151,58 @@ class CheckTidiness(unittest.TestCase):
         self.assertEqual(".toml file should contain a valid license.", next(errors)[2])
         self.assertNoMoreErrors(errors)
 
+    def test_toml_path_dependencies_use_workspace(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("path_dependency/Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertEqual(
+            "path dependencies must be declared in the root Cargo.toml and referenced with workspace = true",
+            next(errors)[2],
+        )
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_path_dependencies_self_reference(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("path_dependency/self-reference.Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_specify_lint_workspace(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("lints-configuration/correct/Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_specify_lint_workspace_but_commented_out(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("lints-configuration/commented-out/Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertEqual(".toml file should turn on lints from workspace.", next(errors)[2])
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_specify_lint_workspace_but_not_from_workspace(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("lints-configuration/no-workspace/Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertEqual(".toml file should turn on lints from workspace.", next(errors)[2])
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_specify_lint_workspace_but_no_next_line(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("lints-configuration/no-newline-after-lints/Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertEqual(".toml file should turn on lints from workspace.", next(errors)[2])
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_specify_lint_workspace_but_no_newline(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("lints-configuration/no-newline-after-workspace/Cargo.toml"),
+            [],
+            [tidy.check_toml],
+            print_text=False,
+        )
+        self.assertNoMoreErrors(errors)
+
     def test_modeline(self):
         errors = tidy.collect_errors_for_files(iterFile("modeline.txt"), [], [tidy.check_modeline], print_text=False)
         self.assertEqual("vi modeline present", next(errors)[2])
@@ -174,6 +225,22 @@ class CheckTidiness(unittest.TestCase):
         lst = list(file_list)
         self.assertEqual([os.path.join(file_path, "whee", "test.rs")], lst)
 
+    def test_feature_annotation(self):
+        errors = tidy.check_feature_annotation(
+            "prefs.rs",
+            [
+                b"// feature:",
+                b"// feature: a | #a | a |",
+                b"// feature: | 123 |",
+            ],
+        )
+        self.assertEqual("Feature annotation has too few | separators", next(errors)[1])
+        self.assertEqual("Feature annotation has too many | separators", next(errors)[1])
+        self.assertEqual("Feature annotation issue number is not a number", next(errors)[1])
+        self.assertEqual("Feature annotation name is missing", next(errors)[1])
+        self.assertEqual("Feature annotation issue number must start with #", next(errors)[1])
+        self.assertEqual("Feature annotation URL path is missing", next(errors)[1])
+
     def test_raw_url_in_rustdoc(self):
         def assert_has_a_single_rustdoc_error(errors: Iterable[tuple[int, str]]):
             self.assertEqual(tidy.ERROR_RAW_URL_IN_RUSTDOC, next(errors)[1])
@@ -192,6 +259,76 @@ class CheckTidiness(unittest.TestCase):
         self.assertNoMoreErrors(errors)
 
         errors = tidy.check_for_raw_urls_in_rustdoc("file.rs", 3, b"/// [hi](https://google.com)")
+        self.assertNoMoreErrors(errors)
+
+    def test_check_coauthors(self):
+        for _ in tidy.check_config_file(os.path.join(BASE_PATH, "servo-tidy.toml"), print_text=False):
+            ...
+        self.assert_(tidy.config["disallowed-coauthors"])
+
+        git_log = (
+            "commit 1111\n"
+            "Author: Contributor <contributor@example.net>\n"
+            "Committer: Contributor <contributor@example.net>\n"
+            "commit 2222\n"
+            "Author: Contributor <contributor@example.net>\n"
+            "Committer: Contributor <contributor@example.net>\n"
+            "Co-authored-by: LLM <llm@example.com>\n"
+            "assisted-by: LLM <llm@example.com>\n"
+            "commit 3333\n"
+            "Author: LLM <llm@example.com>\n"
+            "Committer: Contributor <contributor@example.net>\n"
+            "commit 4444\n"
+            "Author: Contributor <contributor@example.net>\n"
+            "Committer: LLM <llm@example.com>\n"
+        )
+        errors = tidy.check_coauthors(pull_request_body="", git_log=git_log, verbose=False)
+        self.assertEqual(
+            next(errors),
+            "Commit 2222 has `Co-authored-by: LLM <llm@example.com>`. "
+            "Contributions must not include content generated by large language models "
+            "or other probabilistic tools. "
+            "See https://book.servo.org/contributing/getting-started.html#ai-contributions",
+        )
+        self.assertEqual(
+            next(errors),
+            "Commit 2222 has `assisted-by: LLM <llm@example.com>`. "
+            "Contributions must not include content generated by large language models "
+            "or other probabilistic tools. "
+            "See https://book.servo.org/contributing/getting-started.html#ai-contributions",
+        )
+        self.assertEqual(
+            next(errors),
+            "Commit 3333 has `Author: LLM <llm@example.com>`. "
+            "Contributions must not include content generated by large language models "
+            "or other probabilistic tools. "
+            "See https://book.servo.org/contributing/getting-started.html#ai-contributions",
+        )
+        self.assertEqual(
+            next(errors),
+            "Commit 4444 has `Committer: LLM <llm@example.com>`. "
+            "Contributions must not include content generated by large language models "
+            "or other probabilistic tools. "
+            "See https://book.servo.org/contributing/getting-started.html#ai-contributions",
+        )
+        self.assertNoMoreErrors(errors)
+
+        pr_body = "Something something\nAssisted-by: LLM <llm@example.com>\nCo-authored-by: LLM <llm@example.com>"
+        errors = tidy.check_coauthors(pull_request_body=pr_body, git_log="", verbose=False)
+        self.assertEqual(
+            next(errors),
+            "Pull request body has `Assisted-by: LLM <llm@example.com>`. "
+            "Contributions must not include content generated by large language models "
+            "or other probabilistic tools. "
+            "See https://book.servo.org/contributing/getting-started.html#ai-contributions",
+        )
+        self.assertEqual(
+            next(errors),
+            "Pull request body has `Co-authored-by: LLM <llm@example.com>`. "
+            "Contributions must not include content generated by large language models "
+            "or other probabilistic tools. "
+            "See https://book.servo.org/contributing/getting-started.html#ai-contributions",
+        )
         self.assertNoMoreErrors(errors)
 
 

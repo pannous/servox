@@ -26,7 +26,7 @@ trait FromWinitKeyEvent {
     fn from_winit_key_event(key_event: &KeyEvent) -> Self;
 }
 
-#[allow(deprecated)]
+#[expect(deprecated)]
 impl FromWinitKeyEvent for Key {
     fn from_winit_key_event(key_event: &KeyEvent) -> Self {
         let named_key = match key_event.logical_key {
@@ -299,7 +299,7 @@ impl FromWinitKeyEvent for Key {
             WinitNamedKey::SplitScreenToggle => Key::Named(NamedKey::SplitScreenToggle),
             WinitNamedKey::Standby => Key::Named(NamedKey::Standby),
             WinitNamedKey::Subtitle => Key::Named(NamedKey::Subtitle),
-            WinitNamedKey::Super => Key::Named(NamedKey::Super),
+            WinitNamedKey::Super => Key::Named(NamedKey::Meta),
             WinitNamedKey::Symbol => Key::Named(NamedKey::Symbol),
             WinitNamedKey::SymbolLock => Key::Named(NamedKey::SymbolLock),
             WinitNamedKey::TV => Key::Named(NamedKey::TV),
@@ -579,7 +579,7 @@ impl FromWinitKeyEvent for KeyState {
     }
 }
 
-fn keyboard_modifiers_from_winit_modifiers(mods: ModifiersState) -> Modifiers {
+pub(crate) fn keyboard_modifiers_from_winit_modifiers(mods: ModifiersState) -> Modifiers {
     let mut modifiers = Modifiers::empty();
     modifiers.set(Modifiers::CONTROL, mods.control_key());
     modifiers.set(Modifiers::SHIFT, mods.shift_key());

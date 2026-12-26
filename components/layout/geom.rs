@@ -5,16 +5,18 @@
 use std::convert::From;
 use std::fmt;
 use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use app_units::Au;
+use euclid::{Point2D, Size2D};
+use layout_api::WritingModeExt;
 use malloc_size_of_derive::MallocSizeOf;
 use style::Zero;
-use style::logical_geometry::{BlockFlowDirection, InlineBaseDirection, WritingMode};
+use style::logical_geometry::{PhysicalSide, WritingMode};
 use style::values::computed::{CSSPixelLength, LengthPercentage};
 use style::values::generics::length::GenericLengthPercentageOrAuto as AutoOr;
 use style_traits::CSSPixel;
 
-use crate::ContainingBlock;
 use crate::sizing::Size;
 
 pub type PhysicalPoint<U> = euclid::Point2D<U, CSSPixel>;
@@ -25,13 +27,13 @@ pub type PhysicalSides<U> = euclid::SideOffsets2D<U, CSSPixel>;
 pub type AuOrAuto = AutoOr<Au>;
 pub type LengthPercentageOrAuto<'a> = AutoOr<&'a LengthPercentage>;
 
-#[derive(Clone, Copy, MallocSizeOf, PartialEq)]
+#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
 pub struct LogicalVec2<T> {
     pub inline: T,
     pub block: T,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
 pub struct LogicalRect<T> {
     pub start_corner: LogicalVec2<T>,
     pub size: LogicalVec2<T>,
@@ -45,7 +47,7 @@ pub struct LogicalSides<T> {
     pub block_end: T,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, MallocSizeOf, PartialEq)]
 pub(crate) struct LogicalSides1D<T> {
     pub start: T,
     pub end: T,
@@ -74,15 +76,6 @@ impl<T: fmt::Debug> fmt::Debug for LogicalVec2<T> {
         f.write_str(", b: ")?;
         self.block.fmt(f)?;
         f.write_str(" }")
-    }
-}
-
-impl<T: Default> Default for LogicalVec2<T> {
-    fn default() -> Self {
-        Self {
-            inline: T::default(),
-            block: T::default(),
-        }
     }
 }
 
@@ -119,7 +112,7 @@ impl<T: Clone> LogicalVec2<Size<T>> {
 }
 
 impl<T: Clone> LogicalVec2<T> {
-    pub fn from_physical_size(physical_size: &PhysicalSize<T>, mode: WritingMode) -> Self {
+    pub(crate) fn from_physical_size(physical_size: &PhysicalSize<T>, mode: WritingMode) -> Self {
         // https://drafts.csswg.org/css-writing-modes/#logical-to-physical
         let (i, b) = if mode.is_horizontal() {
             (&physical_size.width, &physical_size.height)
@@ -235,52 +228,29 @@ impl fmt::Debug for LogicalRect<Au> {
 impl<T: Clone> LogicalVec2<T> {
     pub fn to_physical_size(&self, mode: WritingMode) -> PhysicalSize<T> {
         // https://drafts.csswg.org/css-writing-modes/#logical-to-physical
-        let (x, y) = if mode.is_horizontal() {
-            (&self.inline, &self.block)
-        } else {
-            (&self.block, &self.inline)
-        };
-        PhysicalSize::new(x.clone(), y.clone())
-    }
-}
-
-impl<T: Copy + Neg<Output = T>> LogicalVec2<T> {
-    pub fn to_physical_vector(&self, mode: WritingMode) -> PhysicalVec<T> {
         if mode.is_horizontal() {
-            if mode.is_bidi_ltr() {
-                PhysicalVec::new(self.inline, self.block)
-            } else {
-                PhysicalVec::new(-self.inline, self.block)
-            }
-        } else if mode.is_inline_tb() {
-            PhysicalVec::new(self.block, self.inline)
+            PhysicalSize::new(self.inline.clone(), self.block.clone())
         } else {
-            PhysicalVec::new(-self.block, self.inline)
+            PhysicalSize::new(self.block.clone(), self.inline.clone())
         }
     }
 }
 
 impl<T: Clone> LogicalSides<T> {
-    pub fn from_physical(sides: &PhysicalSides<T>, mode: WritingMode) -> Self {
-        // https://drafts.csswg.org/css-writing-modes/#logical-to-physical
-        let block_flow = mode.block_flow_direction();
-        let (bs, be) = match mode.block_flow_direction() {
-            BlockFlowDirection::TopToBottom => (&sides.top, &sides.bottom),
-            BlockFlowDirection::RightToLeft => (&sides.right, &sides.left),
-            BlockFlowDirection::LeftToRight => (&sides.left, &sides.right),
+    /// A conversion from physical sides to logical ones following the rules of
+    /// <https://drafts.csswg.org/css-writing-modes/#logical-to-physical>.
+    pub(crate) fn from_physical(sides: &PhysicalSides<T>, mode: WritingMode) -> Self {
+        let side = |side: PhysicalSide| match side {
+            PhysicalSide::Top => sides.top.clone(),
+            PhysicalSide::Right => sides.right.clone(),
+            PhysicalSide::Bottom => sides.bottom.clone(),
+            PhysicalSide::Left => sides.left.clone(),
         };
-        use BlockFlowDirection::TopToBottom;
-        let (is, ie) = match (block_flow, mode.inline_base_direction()) {
-            (TopToBottom, InlineBaseDirection::LeftToRight) => (&sides.left, &sides.right),
-            (TopToBottom, InlineBaseDirection::RightToLeft) => (&sides.right, &sides.left),
-            (_, InlineBaseDirection::LeftToRight) => (&sides.top, &sides.bottom),
-            (_, InlineBaseDirection::RightToLeft) => (&sides.bottom, &sides.top),
-        };
-        LogicalSides {
-            inline_start: is.clone(),
-            inline_end: ie.clone(),
-            block_start: bs.clone(),
-            block_end: be.clone(),
+        Self {
+            inline_start: side(mode.inline_start_physical_side()),
+            inline_end: side(mode.inline_end_physical_side()),
+            block_start: side(mode.block_start_physical_side()),
+            block_end: side(mode.block_end_physical_side()),
         }
     }
 }
@@ -548,34 +518,88 @@ impl<T> LogicalRect<T> {
     }
 }
 
+fn flip(start: Au, size: Au, container_size: Au, flipped: bool) -> Au {
+    if flipped {
+        container_size - (start + size)
+    } else {
+        start
+    }
+}
+
 impl LogicalRect<Au> {
-    pub(crate) fn as_physical(
-        &self,
-        containing_block: Option<&ContainingBlock<'_>>,
-    ) -> PhysicalRect<Au> {
-        let mode = containing_block.map_or_else(WritingMode::horizontal_tb, |containing_block| {
-            containing_block.style.writing_mode
-        });
-        let (x, y, width, height) = if mode.is_vertical() {
-            // TODO: Bottom-to-top writing modes are not supported.
-            (
-                self.start_corner.block,
-                self.start_corner.inline,
-                self.size.block,
-                self.size.inline,
-            )
-        } else {
-            let y = self.start_corner.block;
-            let x = match containing_block {
-                Some(containing_block) if !mode.is_bidi_ltr() => {
-                    containing_block.size.inline - self.max_inline_position()
+    pub(crate) fn from_physical(
+        rect: PhysicalRect<Au>,
+        writing_mode: WritingMode,
+        container_size: LogicalVec2<Au>,
+    ) -> Self {
+        let mut rect = if writing_mode.is_vertical() {
+            Self {
+                start_corner: LogicalVec2 {
+                    inline: rect.origin.y,
+                    block: rect.origin.x,
                 },
-                _ => self.start_corner.inline,
-            };
-            (x, y, self.size.inline, self.size.block)
+                size: LogicalVec2 {
+                    inline: rect.size.height,
+                    block: rect.size.width,
+                },
+            }
+        } else {
+            Self {
+                start_corner: LogicalVec2 {
+                    inline: rect.origin.x,
+                    block: rect.origin.y,
+                },
+                size: LogicalVec2 {
+                    inline: rect.size.width,
+                    block: rect.size.height,
+                },
+            }
         };
 
-        PhysicalRect::new(PhysicalPoint::new(x, y), PhysicalSize::new(width, height))
+        rect.start_corner.inline = flip(
+            rect.start_corner.inline,
+            rect.size.inline,
+            container_size.inline,
+            writing_mode.is_inline_flipped(),
+        );
+        rect.start_corner.block = flip(
+            rect.start_corner.block,
+            rect.size.block,
+            container_size.block,
+            writing_mode.is_block_flipped(),
+        );
+        rect
+    }
+
+    pub(crate) fn to_physical(
+        self,
+        writing_mode: WritingMode,
+        container_size: LogicalVec2<Au>,
+    ) -> PhysicalRect<Au> {
+        let inline_offset = flip(
+            self.start_corner.inline,
+            self.size.inline,
+            container_size.inline,
+            writing_mode.is_inline_flipped(),
+        );
+        let block_offset = flip(
+            self.start_corner.block,
+            self.size.block,
+            container_size.block,
+            writing_mode.is_block_flipped(),
+        );
+
+        if writing_mode.is_vertical() {
+            PhysicalRect::new(
+                PhysicalPoint::new(block_offset, inline_offset),
+                PhysicalSize::new(self.size.block, self.size.inline),
+            )
+        } else {
+            PhysicalRect::new(
+                PhysicalPoint::new(inline_offset, block_offset),
+                PhysicalSize::new(self.size.inline, self.size.block),
+            )
+        }
     }
 }
 
@@ -615,78 +639,168 @@ impl From<LogicalRect<CSSPixelLength>> for LogicalRect<Au> {
     }
 }
 
-pub(crate) trait ToLogical<Unit, LogicalType> {
-    fn to_logical(&self, writing_mode: WritingMode) -> LogicalType;
-}
+/// A `PhysicalRect<Au>` with shared mutablitiy
+///
+/// It is based on `AtomicI32` but is not atomic itself: there is no protection against tearing:
+/// If multiple threads are calling `set()`, the rectangle may end up with some fields from one call
+/// and some fields from another call.
+///
+/// Compared to `AtomicRefCell<PhysicalRect<Au>>`:
+///
+/// * Both are meant for uses where despite shared ownership, no concurrency is expected in practice.
+/// * If concurrent access does unexpectedly happen `AtomicRefCell` will panic,
+///   whereas `SyncPhysicalRectAu` can tear and result in invalid/inconsistent data.
+/// * `SyncPhysicalRectAu` has no space overhead, `AtomicRefCell` stores an `AtomicUsize` borrow flag
+/// * `SyncPhysicalRectAu` uses relaxed atomic access for each field separately
+#[derive(MallocSizeOf, Default)]
+pub(crate) struct SyncPhysicalRectAu(PhysicalRect<AtomicI32>);
 
-impl<Unit: Copy> ToLogical<Unit, LogicalVec2<Unit>> for PhysicalSize<Unit> {
-    fn to_logical(&self, writing_mode: WritingMode) -> LogicalVec2<Unit> {
-        LogicalVec2::from_physical_size(self, writing_mode)
+impl SyncPhysicalRectAu {
+    #[inline]
+    pub(crate) fn new(rect: PhysicalRect<Au>) -> Self {
+        Self(PhysicalRect::new(
+            PhysicalPoint::new(rect.origin.x.0.into(), rect.origin.y.0.into()),
+            PhysicalSize::new(rect.size.width.0.into(), rect.size.height.0.into()),
+        ))
+    }
+
+    pub(crate) fn get(&self) -> PhysicalRect<Au> {
+        PhysicalRect::new(self.origin(), self.size())
+    }
+
+    pub(crate) fn set(&self, new_rect: PhysicalRect<Au>) {
+        self.set_origin(new_rect.origin);
+        self.set_size(new_rect.size);
+    }
+
+    #[inline]
+    pub(crate) fn origin(&self) -> PhysicalPoint<Au> {
+        Point2D::new(
+            // Bypass clamping in `Au::new`: the value originally came from another `Au`
+            // so it’s expected to already be in range
+            Au(self.0.origin.x.load(Ordering::Relaxed)),
+            Au(self.0.origin.y.load(Ordering::Relaxed)),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn size(&self) -> PhysicalSize<Au> {
+        Size2D::new(
+            // Bypass clamping in `Au::new`: the value originally came from another `Au`
+            // so it’s expected to already be in range
+            Au(self.0.size.width.load(Ordering::Relaxed)),
+            Au(self.0.size.height.load(Ordering::Relaxed)),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn set_origin(&self, new_origin: PhysicalPoint<Au>) {
+        let origin = &self.0.origin;
+        origin.x.store(new_origin.x.0, Ordering::Relaxed);
+        origin.y.store(new_origin.y.0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn set_size(&self, new_size: PhysicalSize<Au>) {
+        let size = &self.0.size;
+        size.width.store(new_size.width.0, Ordering::Relaxed);
+        size.height.store(new_size.height.0, Ordering::Relaxed);
     }
 }
 
-impl<Unit: Copy> ToLogical<Unit, LogicalSides<Unit>> for PhysicalSides<Unit> {
-    fn to_logical(&self, writing_mode: WritingMode) -> LogicalSides<Unit> {
-        LogicalSides::from_physical(self, writing_mode)
+impl fmt::Debug for SyncPhysicalRectAu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
     }
 }
 
-pub(crate) trait ToLogicalWithContainingBlock<LogicalType> {
-    fn to_logical(&self, containing_block: &ContainingBlock) -> LogicalType;
-}
-
-impl ToLogicalWithContainingBlock<LogicalVec2<Au>> for PhysicalPoint<Au> {
-    fn to_logical(&self, containing_block: &ContainingBlock) -> LogicalVec2<Au> {
-        let writing_mode = containing_block.style.writing_mode;
-        // TODO: Bottom-to-top and right-to-left vertical writing modes are not supported yet.
-        if writing_mode.is_vertical() {
-            LogicalVec2 {
-                inline: self.y,
-                block: self.x,
-            }
-        } else {
-            LogicalVec2 {
-                inline: if writing_mode.is_bidi_ltr() {
-                    self.x
-                } else {
-                    containing_block.size.inline - self.x
-                },
-                block: self.y,
-            }
-        }
-    }
-}
-
-impl ToLogicalWithContainingBlock<LogicalRect<Au>> for PhysicalRect<Au> {
-    fn to_logical(&self, containing_block: &ContainingBlock) -> LogicalRect<Au> {
-        let inline_start;
-        let block_start;
-        let inline;
-        let block;
-
-        let writing_mode = containing_block.style.writing_mode;
-        if writing_mode.is_vertical() {
-            // TODO: Bottom-to-top and right-to-left vertical writing modes are not supported yet.
-            inline = self.size.height;
-            block = self.size.width;
-            block_start = self.origin.x;
-            inline_start = self.origin.y;
-        } else {
-            inline = self.size.width;
-            block = self.size.height;
-            block_start = self.origin.y;
-            if writing_mode.is_bidi_ltr() {
-                inline_start = self.origin.x;
-            } else {
-                inline_start = containing_block.size.inline - (self.origin.x + self.size.width);
-            }
-        }
-        LogicalRect {
+#[test]
+fn test_rectangle_logical_physical_conversion() {
+    let make_logical_rect =
+        |inline_origin: i32, block_origin: i32, inline_size: i32, block_size: i32| LogicalRect {
             start_corner: LogicalVec2 {
-                inline: inline_start,
-                block: block_start,
+                inline: Au::from_px(inline_origin),
+                block: Au::from_px(block_origin),
             },
-            size: LogicalVec2 { inline, block },
-        }
-    }
+            size: LogicalVec2 {
+                inline: Au::from_px(inline_size),
+                block: Au::from_px(block_size),
+            },
+        };
+
+    let make_physical_rect = |x: i32, y: i32, width: i32, height: i32| {
+        PhysicalRect::new(
+            Point2D::new(Au::from_px(x), Au::from_px(y)),
+            Size2D::new(Au::from_px(width), Au::from_px(height)),
+        )
+    };
+
+    let test_rectangle = make_logical_rect(10, 20, 30, 40);
+    let container_size = LogicalVec2 {
+        inline: Au::from_px(100),
+        block: Au::from_px(200),
+    };
+
+    let assert_conversion = |expected_rect: PhysicalRect<Au>, writing_mode| {
+        let converted = test_rectangle.to_physical(writing_mode, container_size);
+        assert_eq!(converted, expected_rect);
+        let converted_back = LogicalRect::from_physical(converted, writing_mode, container_size);
+        assert_eq!(converted_back, test_rectangle);
+    };
+
+    // `writing-mode: horizontal-tb` `direction: ltr`
+    assert_conversion(
+        make_physical_rect(10, 20, 30, 40),
+        WritingMode::horizontal_tb(),
+    );
+    // `writing-mode: horizontal-tb` `direction: rtl`
+    assert_conversion(
+        make_physical_rect(60, 20, 30, 40),
+        WritingMode::RTL | WritingMode::INLINE_REVERSED,
+    );
+    // `writing-mode: vertical-lr` `direction: ltr`
+    assert_conversion(
+        make_physical_rect(20, 10, 40, 30),
+        WritingMode::WRITING_MODE_VERTICAL_LR,
+    );
+    // `writing-mode: vertical-lr` `direction: rtl`
+    assert_conversion(
+        make_physical_rect(20, 60, 40, 30),
+        WritingMode::WRITING_MODE_VERTICAL_LR | WritingMode::RTL | WritingMode::INLINE_REVERSED,
+    );
+    // `writing-mode: vertical-rl` `direction: ltr`
+    assert_conversion(
+        make_physical_rect(140, 10, 40, 30),
+        WritingMode::WRITING_MODE_VERTICAL_RL,
+    );
+    // `writing-mode: vertical-rl` `direction: rtl`
+    assert_conversion(
+        make_physical_rect(140, 60, 40, 30),
+        WritingMode::WRITING_MODE_VERTICAL_RL | WritingMode::RTL | WritingMode::INLINE_REVERSED,
+    );
+    // `writing-mode: sideways-lr` `direction: ltr`
+    assert_conversion(
+        make_physical_rect(20, 60, 40, 30),
+        WritingMode::WRITING_MODE_SIDEWAYS_LR | WritingMode::INLINE_REVERSED,
+    );
+    // `writing-mode: sideways-lr` `direction: rtl`
+    assert_conversion(
+        make_physical_rect(20, 10, 40, 30),
+        WritingMode::WRITING_MODE_SIDEWAYS_LR | WritingMode::RTL,
+    );
+    // `writing-mode: sideways-rl` `direction: ltr`
+    assert_conversion(
+        make_physical_rect(140, 10, 40, 30),
+        WritingMode::WRITING_MODE_SIDEWAYS_RL,
+    );
+    // `writing-mode: sideways-rl` `direction: rtl`
+    assert_conversion(
+        make_physical_rect(140, 60, 40, 30),
+        WritingMode::WRITING_MODE_SIDEWAYS_RL | WritingMode::RTL | WritingMode::INLINE_REVERSED,
+    );
+    // `writing-mode: sideways-rl` `direction: rtl` `text-orientation: upright`
+    assert_conversion(
+        make_physical_rect(140, 10, 40, 30),
+        WritingMode::WRITING_MODE_VERTICAL_RL | WritingMode::UPRIGHT,
+    );
 }

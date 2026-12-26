@@ -5,16 +5,19 @@
 use std::borrow::ToOwned;
 use std::{f32, thread};
 
-use base::generic_channel::GenericSender;
-use base::{Epoch, generic_channel};
-use canvas_traits::ConstellationCanvasMsg;
-use canvas_traits::canvas::*;
-use compositing_traits::CrossProcessPaintApi;
 use crossbeam_channel::{Sender, select, unbounded};
 use euclid::default::{Rect, Size2D, Transform2D};
 use log::warn;
+use paint_api::CrossProcessPaintApi;
 use pixels::Snapshot;
+use profile_traits::mem::{
+    ProcessReports, ProfilerChan, Report, ReportsChan, perform_memory_report,
+};
 use rustc_hash::FxHashMap;
+use servo_base::generic_channel::GenericSender;
+use servo_base::{Epoch, generic_channel};
+use servo_canvas_traits::ConstellationCanvasMsg;
+use servo_canvas_traits::canvas::*;
 use webrender_api::ImageKey;
 
 use crate::canvas_data::*;
@@ -30,7 +33,7 @@ impl CanvasPaintThread {
         CanvasPaintThread {
             canvases: FxHashMap::default(),
             next_canvas_id: CanvasId(0),
-            paint_api: paint_api.clone(),
+            paint_api,
         }
     }
 
@@ -38,27 +41,28 @@ impl CanvasPaintThread {
     /// communicate with it.
     pub fn start(
         paint_api: CrossProcessPaintApi,
+        mem_profiler_chan: ProfilerChan,
     ) -> (Sender<ConstellationCanvasMsg>, GenericSender<CanvasMsg>) {
         let (ipc_sender, ipc_receiver) = generic_channel::channel::<CanvasMsg>().unwrap();
         let msg_receiver = ipc_receiver.route_preserving_errors();
         let (create_sender, create_receiver) = unbounded();
+        let registration = mem_profiler_chan.prepare_memory_reporting(
+            "canvas".into(),
+            create_sender.clone(),
+            ConstellationCanvasMsg::CollectMemoryReport,
+        );
         thread::Builder::new()
             .name("Canvas".to_owned())
             .spawn(move || {
+                let _registration = registration;
                 let mut canvas_paint_thread = CanvasPaintThread::new(
                     paint_api);
                 loop {
                     select! {
                         recv(msg_receiver) -> msg => {
                             match msg {
-                                Ok(Ok(CanvasMsg::Canvas2d(message, canvas_id))) => {
-                                    canvas_paint_thread.process_canvas_2d_message(message, canvas_id);
-                                },
-                                Ok(Ok(CanvasMsg::Close(canvas_id))) => {
-                                    canvas_paint_thread.canvases.remove(&canvas_id);
-                                },
-                                Ok(Ok(CanvasMsg::Recreate(size, canvas_id))) => {
-                                    canvas_paint_thread.canvas(canvas_id).recreate(size);
+                                Ok(Ok((canvas_id, command))) => {
+                                    canvas_paint_thread.process_command(command, canvas_id);
                                 },
                                 Ok(Err(e)) => {
                                     warn!("CanvasPaintThread message deserialization error: {e:?}");
@@ -72,7 +76,12 @@ impl CanvasPaintThread {
                         recv(create_receiver) -> msg => {
                             match msg {
                                 Ok(ConstellationCanvasMsg::Create { sender: creator, size }) => {
-                                    creator.send(canvas_paint_thread.create_canvas(size)).unwrap();
+                                    if let Err(error) = creator.send(canvas_paint_thread.create_canvas(size)) {
+                                        warn!("Create canvas response failed ({error})");
+                                    }
+                                },
+                                Ok(ConstellationCanvasMsg::CollectMemoryReport(sender)) => {
+                                    canvas_paint_thread.collect_memory_reports(sender);
                                 },
                                 Ok(ConstellationCanvasMsg::Exit(exit_sender)) => {
                                     let _ = exit_sender.send(());
@@ -103,16 +112,31 @@ impl CanvasPaintThread {
         Some(canvas_id)
     }
 
+    fn collect_memory_reports(&self, sender: ReportsChan) {
+        perform_memory_report(|ops| {
+            let reports = self
+                .canvases
+                .iter()
+                .flat_map(|(canvas_id, canvas)| canvas.collect_memory_report(*canvas_id, ops))
+                .collect();
+            sender.send(ProcessReports::new(reports));
+        });
+    }
+
     #[servo_tracing::instrument(
         skip_all,
         fields(message = message.to_string())
     )]
-    fn process_canvas_2d_message(&mut self, message: Canvas2dMsg, canvas_id: CanvasId) {
+    fn process_command(&mut self, message: CanvasCommand, canvas_id: CanvasId) {
         match message {
-            Canvas2dMsg::SetImageKey(image_key) => {
+            CanvasCommand::Recreate(size) => self.canvas(canvas_id).recreate(size),
+            CanvasCommand::Destroy => {
+                self.canvases.remove(&canvas_id);
+            },
+            CanvasCommand::SetImageKey(image_key) => {
                 self.canvas(canvas_id).set_image_key(image_key);
             },
-            Canvas2dMsg::FillText(
+            CanvasCommand::FillText(
                 text_bounds,
                 text_runs,
                 fill_or_stroke_style,
@@ -129,7 +153,7 @@ impl CanvasPaintThread {
                     transform,
                 );
             },
-            Canvas2dMsg::StrokeText(
+            CanvasCommand::StrokeText(
                 text_bounds,
                 text_runs,
                 fill_or_stroke_style,
@@ -148,7 +172,13 @@ impl CanvasPaintThread {
                     transform,
                 );
             },
-            Canvas2dMsg::FillRect(rect, style, shadow_options, composition_options, transform) => {
+            CanvasCommand::FillRect(
+                rect,
+                style,
+                shadow_options,
+                composition_options,
+                transform,
+            ) => {
                 self.canvas(canvas_id).fill_rect(
                     &rect,
                     style,
@@ -157,7 +187,7 @@ impl CanvasPaintThread {
                     transform,
                 );
             },
-            Canvas2dMsg::StrokeRect(
+            CanvasCommand::StrokeRect(
                 rect,
                 style,
                 line_options,
@@ -174,10 +204,10 @@ impl CanvasPaintThread {
                     transform,
                 );
             },
-            Canvas2dMsg::ClearRect(ref rect, transform) => {
+            CanvasCommand::ClearRect(ref rect, transform) => {
                 self.canvas(canvas_id).clear_rect(rect, transform)
             },
-            Canvas2dMsg::FillPath(
+            CanvasCommand::FillPath(
                 style,
                 path,
                 fill_rule,
@@ -194,7 +224,7 @@ impl CanvasPaintThread {
                     transform,
                 );
             },
-            Canvas2dMsg::StrokePath(
+            CanvasCommand::StrokePath(
                 path,
                 style,
                 line_options,
@@ -211,11 +241,11 @@ impl CanvasPaintThread {
                     transform,
                 );
             },
-            Canvas2dMsg::ClipPath(path, fill_rule, transform) => {
+            CanvasCommand::ClipPath(path, fill_rule, transform) => {
                 self.canvas(canvas_id)
                     .clip_path(&path, fill_rule, transform);
             },
-            Canvas2dMsg::DrawImage(
+            CanvasCommand::DrawImage(
                 snapshot,
                 dest_rect,
                 source_rect,
@@ -232,7 +262,7 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ),
-            Canvas2dMsg::DrawEmptyImage(
+            CanvasCommand::DrawEmptyImage(
                 image_size,
                 dest_rect,
                 source_rect,
@@ -248,7 +278,7 @@ impl CanvasPaintThread {
                 composition_options,
                 transform,
             ),
-            Canvas2dMsg::DrawImageInOther(
+            CanvasCommand::DrawImageInOther(
                 other_canvas_id,
                 dest_rect,
                 source_rect,
@@ -270,18 +300,25 @@ impl CanvasPaintThread {
                     transform,
                 );
             },
-            Canvas2dMsg::GetImageData(dest_rect, sender) => {
+            CanvasCommand::GetImageData(dest_rect, sender) => {
                 let snapshot = self.canvas(canvas_id).read_pixels(dest_rect);
-                sender.send(snapshot.to_shared()).unwrap();
+                if let Err(error) = sender.send(snapshot.into_shared()) {
+                    warn!("GetImageData response failed ({error})");
+                }
             },
-            Canvas2dMsg::PutImageData(rect, snapshot) => {
+            CanvasCommand::PutImageData(rect, snapshot) => {
                 self.canvas(canvas_id)
                     .put_image_data(snapshot.to_owned(), rect);
             },
-            Canvas2dMsg::UpdateImage(canvas_epoch) => {
+            CanvasCommand::UpdateImage(canvas_epoch) => {
                 self.canvas(canvas_id).update_image_rendering(canvas_epoch);
             },
-            Canvas2dMsg::PopClips(clips) => self.canvas(canvas_id).pop_clips(clips),
+            CanvasCommand::PopClips(clips) => self.canvas(canvas_id).pop_clips(clips),
+            CanvasCommand::ProcessBatchMessages(messages) => {
+                for message in messages {
+                    self.process_command(message, canvas_id);
+                }
+            },
         }
     }
 
@@ -291,9 +328,6 @@ impl CanvasPaintThread {
 }
 
 enum Canvas {
-    #[cfg(feature = "vello")]
-    Vello(CanvasData<crate::vello_backend::VelloDrawTarget>),
-    #[cfg(feature = "vello_cpu")]
     VelloCPU(CanvasData<crate::vello_cpu_backend::VelloCPUDrawTarget>),
 }
 
@@ -303,31 +337,31 @@ impl Canvas {
             .to_lowercase()
             .as_str()
         {
-            #[cfg(feature = "vello_cpu")]
-            "" | "auto" | "vello_cpu" => Some(Self::VelloCPU(CanvasData::new(size, paint_api))),
-            #[cfg(feature = "vello")]
-            "" | "auto" | "vello" => Some(Self::Vello(CanvasData::new(size, paint_api))),
-            s => {
-                warn!("Unknown 2D canvas backend: `{s}`");
-                None
-            },
+            "vello_cpu" => Some(Self::VelloCPU(CanvasData::new(size, paint_api))),
+            // Preserve the historical behavior of falling back to vello_cpu
+            // for empty or unknown values.
+            _ => Some(Self::VelloCPU(CanvasData::new(size, paint_api))),
+        }
+    }
+
+    fn collect_memory_report(
+        &self,
+        canvas_id: CanvasId,
+        ops: &mut malloc_size_of::MallocSizeOfOps,
+    ) -> Vec<Report> {
+        match self {
+            Canvas::VelloCPU(canvas_data) => canvas_data.collect_memory_report(canvas_id, ops),
         }
     }
 
     fn set_image_key(&mut self, image_key: ImageKey) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.set_image_key(image_key),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.set_image_key(image_key),
         }
     }
 
     fn pop_clips(&mut self, clips: usize) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.pop_clips(clips),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.pop_clips(clips),
         }
     }
@@ -343,17 +377,6 @@ impl Canvas {
         transform: Transform2D<f64>,
     ) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.stroke_text(
-                text_bounds,
-                text_runs,
-                fill_or_stroke_style,
-                line_options,
-                shadow_options,
-                composition_options,
-                transform,
-            ),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.stroke_text(
                 text_bounds,
                 text_runs,
@@ -376,16 +399,6 @@ impl Canvas {
         transform: Transform2D<f64>,
     ) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.fill_text(
-                text_bounds,
-                text_runs,
-                fill_or_stroke_style,
-                shadow_options,
-                composition_options,
-                transform,
-            ),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.fill_text(
                 text_bounds,
                 text_runs,
@@ -406,11 +419,6 @@ impl Canvas {
         transform: Transform2D<f64>,
     ) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => {
-                canvas_data.fill_rect(rect, style, shadow_options, composition_options, transform)
-            },
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => {
                 canvas_data.fill_rect(rect, style, shadow_options, composition_options, transform)
             },
@@ -427,16 +435,6 @@ impl Canvas {
         transform: Transform2D<f64>,
     ) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.stroke_rect(
-                rect,
-                style,
-                line_options,
-                shadow_options,
-                composition_options,
-                transform,
-            ),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.stroke_rect(
                 rect,
                 style,
@@ -458,16 +456,6 @@ impl Canvas {
         transform: Transform2D<f64>,
     ) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.fill_path(
-                path,
-                fill_rule,
-                style,
-                shadow_options,
-                composition_options,
-                transform,
-            ),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.fill_path(
                 path,
                 fill_rule,
@@ -489,16 +477,6 @@ impl Canvas {
         transform: Transform2D<f64>,
     ) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.stroke_path(
-                path,
-                style,
-                line_options,
-                shadow_options,
-                composition_options,
-                transform,
-            ),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.stroke_path(
                 path,
                 style,
@@ -512,14 +490,11 @@ impl Canvas {
 
     fn clear_rect(&mut self, rect: &Rect<f32>, transform: Transform2D<f64>) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.clear_rect(rect, transform),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.clear_rect(rect, transform),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn draw_image(
         &mut self,
         snapshot: Snapshot,
@@ -531,17 +506,6 @@ impl Canvas {
         transform: Transform2D<f64>,
     ) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.draw_image(
-                snapshot,
-                dest_rect,
-                source_rect,
-                smoothing_enabled,
-                shadow_options,
-                composition_options,
-                transform,
-            ),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.draw_image(
                 snapshot,
                 dest_rect,
@@ -556,45 +520,30 @@ impl Canvas {
 
     fn read_pixels(&mut self, read_rect: Option<Rect<u32>>) -> Snapshot {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.read_pixels(read_rect),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.read_pixels(read_rect),
         }
     }
 
     fn clip_path(&mut self, path: &Path, fill_rule: FillRule, transform: Transform2D<f64>) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.clip_path(path, fill_rule, transform),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.clip_path(path, fill_rule, transform),
         }
     }
 
     fn put_image_data(&mut self, snapshot: Snapshot, rect: Rect<u32>) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.put_image_data(snapshot, rect),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.put_image_data(snapshot, rect),
         }
     }
 
     fn update_image_rendering(&mut self, canvas_epoch: Option<Epoch>) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.update_image_rendering(canvas_epoch),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.update_image_rendering(canvas_epoch),
         }
     }
 
     fn recreate(&mut self, size: Option<Size2D<u64>>) {
         match self {
-            #[cfg(feature = "vello")]
-            Canvas::Vello(canvas_data) => canvas_data.recreate(size),
-            #[cfg(feature = "vello_cpu")]
             Canvas::VelloCPU(canvas_data) => canvas_data.recreate(size),
         }
     }

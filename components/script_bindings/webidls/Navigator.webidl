@@ -11,7 +11,6 @@ Navigator includes NavigatorID;
 Navigator includes NavigatorLanguage;
 Navigator includes NavigatorOnLine;
 Navigator includes NavigatorContentUtils;
-//Navigator includes NavigatorStorageUtils;
 Navigator includes NavigatorPlugins;
 Navigator includes NavigatorCookies;
 Navigator includes NavigatorConcurrentHardware;
@@ -54,6 +53,7 @@ interface mixin NavigatorPlugins {
   [SameObject] readonly attribute PluginArray plugins;
   [SameObject] readonly attribute MimeTypeArray mimeTypes;
   boolean javaEnabled();
+  readonly attribute boolean pdfViewerEnabled;
 };
 
 // https://html.spec.whatwg.org/multipage/#navigatorcookies
@@ -65,11 +65,6 @@ interface mixin NavigatorCookies {
 [Exposed=(Window)]
 partial interface Navigator {
   [Pref="dom_permissions_enabled"] readonly attribute Permissions permissions;
-};
-
-// https://w3c.github.io/gamepad/#navigator-interface-extension
-partial interface Navigator {
-  [Pref="dom_gamepad_enabled"] sequence<Gamepad?> getGamepads();
 };
 
 // https://html.spec.whatwg.org/multipage/#navigatorconcurrenthardware
@@ -84,8 +79,7 @@ partial interface Navigator {
 
 // https://w3c.github.io/beacon/#sendbeacon-method
 partial interface Navigator {
-  [Throws, Pref="dom_navigator_sendbeacon_enabled"]
-  boolean sendBeacon(USVString url, optional BodyInit? data = null);
+  [Throws] boolean sendBeacon(USVString url, optional BodyInit? data = null);
 };
 
 // https://html.spec.whatwg.org/multipage/#custom-handlers

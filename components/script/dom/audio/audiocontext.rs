@@ -2,11 +2,23 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::rc::Rc;
-
-use base::id::PipelineId;
 use dom_struct::dom_struct;
+use js::context::{JSContext, NoGC};
+use js::realm::CurrentRealm;
 use js::rust::HandleObject;
+use script_bindings::codegen::GenericBindings::MediaElementAudioSourceNodeBinding::{
+    MediaElementAudioSourceNodeMethods, MediaElementAudioSourceOptions,
+};
+use script_bindings::codegen::GenericBindings::MediaStreamAudioDestinationNodeBinding::MediaStreamAudioDestinationNodeMethods;
+use script_bindings::codegen::GenericBindings::MediaStreamAudioSourceNodeBinding::{
+    MediaStreamAudioSourceNodeMethods, MediaStreamAudioSourceOptions,
+};
+use script_bindings::codegen::GenericBindings::MediaStreamTrackAudioSourceNodeBinding::{
+    MediaStreamTrackAudioSourceNodeMethods, MediaStreamTrackAudioSourceOptions,
+};
+use script_bindings::reflector::reflect_dom_object_with_proto;
+use script_bindings::trace::RootedTraceableBox;
+use servo_base::id::PipelineId;
 use servo_media::audio::context::{LatencyCategory, ProcessingState, RealTimeAudioContextOptions};
 
 use crate::conversions::Convert;
@@ -21,20 +33,19 @@ use crate::dom::bindings::codegen::Bindings::AudioContextBinding::{
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::AudioNodeOptions;
 use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::AudioContextState;
 use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::BaseAudioContext_Binding::BaseAudioContextMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::AudioContextLatencyCategoryOrDouble;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object_with_proto};
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::mediastreamtrack::MediaStreamTrack;
-use crate::dom::promise::Promise;
+use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::window::Window;
-use crate::realms::InRealm;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct AudioContext {
@@ -47,7 +58,7 @@ pub(crate) struct AudioContext {
 }
 
 impl AudioContext {
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     /// <https://webaudio.github.io/web-audio-api/#AudioContext-constructors>
     fn new_inherited(
         options: &AudioContextOptions,
@@ -82,25 +93,26 @@ impl AudioContext {
         })
     }
 
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn new(
+        cx: &mut js::context::JSContext,
         window: &Window,
         proto: Option<HandleObject>,
         options: &AudioContextOptions,
-        can_gc: CanGc,
     ) -> Fallible<DomRoot<AudioContext>> {
         let pipeline_id = window.pipeline_id();
         let context = AudioContext::new_inherited(options, pipeline_id)?;
-        let context = reflect_dom_object_with_proto(Box::new(context), window, proto, can_gc);
-        context.resume();
+        let context = reflect_dom_object_with_proto(cx, Box::new(context), window, proto);
+        context.resume(cx.no_gc());
+        window.Document().register_audio_context(context.upcast());
         Ok(context)
     }
 
-    fn resume(&self) {
+    fn resume(&self, no_gc: &NoGC) {
         // Step 5.
         if self.context.is_allowed_to_start() {
             // Step 6.
-            self.context.resume();
+            self.context.resume(no_gc);
         }
     }
 
@@ -112,12 +124,12 @@ impl AudioContext {
 impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
     /// <https://webaudio.github.io/web-audio-api/#AudioContext-constructors>
     fn Constructor(
+        cx: &mut js::context::JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         options: &AudioContextOptions,
     ) -> Fallible<DomRoot<AudioContext>> {
-        AudioContext::new(window, proto, options, can_gc)
+        AudioContext::new(cx, window, proto, options)
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-baselatency>
@@ -140,34 +152,37 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-suspend>
-    fn Suspend(&self, comp: InRealm, can_gc: CanGc) -> Rc<Promise> {
+    fn Suspend(&self, cx: &mut CurrentRealm) -> RootedPromise {
         // Step 1.
-        let promise = Promise::new_in_current_realm(comp, can_gc);
+        let promise = Promise::new_in_realm(cx);
 
         // Step 2.
         if self.context.control_thread_state() == ProcessingState::Closed {
-            promise.reject_error(Error::InvalidState(None), can_gc);
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some("Cannot suspend a closed AudioContext".into())),
+            );
             return promise;
         }
 
         // Step 3.
         if self.context.State() == AudioContextState::Suspended {
-            promise.resolve_native(&(), can_gc);
+            promise.resolve_native(cx, &());
             return promise;
         }
 
         // Steps 4 and 5.
-        let trusted_promise = TrustedPromise::new(promise.clone());
+        let trusted_promise = TrustedPromise::from(&promise);
         match self.context.audio_context_impl().lock().unwrap().suspend() {
-            Ok(_) => {
+            Some(_) => {
                 let base_context = Trusted::new(&self.context);
                 let context = Trusted::new(self);
                 self.global().task_manager().dom_manipulation_task_source().queue(
-                    task!(suspend_ok: move || {
+                    task!(suspend_ok: move |cx| {
                         let base_context = base_context.root();
                         let context = context.root();
-                        let promise = trusted_promise.root();
-                        promise.resolve_native(&(), CanGc::note());
+                        let promise = trusted_promise.root(cx);
+                        promise.resolve_native(cx, &());
                         if base_context.State() != AudioContextState::Suspended {
                             base_context.set_state_attribute(AudioContextState::Suspended);
                             context.global().task_manager().dom_manipulation_task_source().queue_simple_event(
@@ -178,15 +193,15 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
                     })
                 );
             },
-            Err(_) => {
+            None => {
                 // The spec does not define the error case and `suspend` should
                 // never fail, but we handle the case here for completion.
                 self.global()
                     .task_manager()
                     .dom_manipulation_task_source()
-                    .queue(task!(suspend_error: move || {
-                        let promise = trusted_promise.root();
-                        promise.reject_error(Error::Type("Something went wrong".to_owned()), CanGc::note());
+                    .queue(task!(suspend_error: move |cx| {
+                        let promise = trusted_promise.root(cx);
+                        promise.reject_error(cx, Error::Type(c"Something went wrong".to_owned()));
                     }));
             },
         };
@@ -196,34 +211,41 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-close>
-    fn Close(&self, comp: InRealm, can_gc: CanGc) -> Rc<Promise> {
+    fn Close(&self, cx: &mut CurrentRealm) -> RootedPromise {
         // Step 1.
-        let promise = Promise::new_in_current_realm(comp, can_gc);
+        let promise = Promise::new_in_realm(cx);
 
         // Step 2.
         if self.context.control_thread_state() == ProcessingState::Closed {
-            promise.reject_error(Error::InvalidState(None), can_gc);
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some("AudioContext is already closed".into())),
+            );
             return promise;
         }
 
         // Step 3.
         if self.context.State() == AudioContextState::Closed {
-            promise.resolve_native(&(), can_gc);
+            promise.resolve_native(cx, &());
             return promise;
         }
 
         // Steps 4 and 5.
-        let trusted_promise = TrustedPromise::new(promise.clone());
+        let trusted_promise = TrustedPromise::from(&promise);
         match self.context.audio_context_impl().lock().unwrap().close() {
-            Ok(_) => {
+            Some(_) => {
+                self.global()
+                    .as_window()
+                    .Document()
+                    .unregister_audio_context(self.upcast());
                 let base_context = Trusted::new(&self.context);
                 let context = Trusted::new(self);
                 self.global().task_manager().dom_manipulation_task_source().queue(
-                    task!(suspend_ok: move || {
+                    task!(suspend_ok: move |cx| {
                         let base_context = base_context.root();
                         let context = context.root();
-                        let promise = trusted_promise.root();
-                        promise.resolve_native(&(), CanGc::note());
+                        let promise = trusted_promise.root(cx);
+                        promise.resolve_native(cx, &());
                         if base_context.State() != AudioContextState::Closed {
                             base_context.set_state_attribute(AudioContextState::Closed);
                             context.global().task_manager().dom_manipulation_task_source().queue_simple_event(
@@ -234,15 +256,15 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
                     })
                 );
             },
-            Err(_) => {
+            None => {
                 // The spec does not define the error case and `suspend` should
                 // never fail, but we handle the case here for completion.
                 self.global()
                     .task_manager()
                     .dom_manipulation_task_source()
-                    .queue(task!(suspend_error: move || {
-                        let promise = trusted_promise.root();
-                        promise.reject_error(Error::Type("Something went wrong".to_owned()), CanGc::note());
+                    .queue(task!(suspend_error: move |cx| {
+                        let promise = trusted_promise.root(cx);
+                        promise.reject_error(cx, Error::Type(c"Something went wrong".to_owned()));
                     }));
             },
         };
@@ -254,44 +276,59 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-createmediaelementsource>
     fn CreateMediaElementSource(
         &self,
+        cx: &mut JSContext,
         media_element: &HTMLMediaElement,
-        can_gc: CanGc,
     ) -> Fallible<DomRoot<MediaElementAudioSourceNode>> {
         let global = self.global();
         let window = global.as_window();
-        MediaElementAudioSourceNode::new(window, self, media_element, can_gc)
+        let options = RootedTraceableBox::new(MediaElementAudioSourceOptions {
+            mediaElement: Dom::from_ref(media_element),
+        });
+        MediaElementAudioSourceNode::Constructor(cx, window, None, self, &options)
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-createmediastreamsource>
     fn CreateMediaStreamSource(
         &self,
+        cx: &mut JSContext,
         stream: &MediaStream,
-        can_gc: CanGc,
     ) -> Fallible<DomRoot<MediaStreamAudioSourceNode>> {
         let global = self.global();
         let window = global.as_window();
-        MediaStreamAudioSourceNode::new(window, self, stream, can_gc)
+        let options = RootedTraceableBox::new(MediaStreamAudioSourceOptions {
+            mediaStream: Dom::from_ref(stream),
+        });
+        MediaStreamAudioSourceNode::Constructor(cx, window, None, self, &options)
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-createmediastreamtracksource>
     fn CreateMediaStreamTrackSource(
         &self,
+        cx: &mut JSContext,
         track: &MediaStreamTrack,
-        can_gc: CanGc,
     ) -> Fallible<DomRoot<MediaStreamTrackAudioSourceNode>> {
         let global = self.global();
         let window = global.as_window();
-        MediaStreamTrackAudioSourceNode::new(window, self, track, can_gc)
+        let options = RootedTraceableBox::new(MediaStreamTrackAudioSourceOptions {
+            mediaStreamTrack: Dom::from_ref(track),
+        });
+        MediaStreamTrackAudioSourceNode::Constructor(cx, window, None, self, &options)
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-audiocontext-createmediastreamdestination>
     fn CreateMediaStreamDestination(
         &self,
-        can_gc: CanGc,
+        cx: &mut JSContext,
     ) -> Fallible<DomRoot<MediaStreamAudioDestinationNode>> {
         let global = self.global();
         let window = global.as_window();
-        MediaStreamAudioDestinationNode::new(window, self, &AudioNodeOptions::empty(), can_gc)
+        MediaStreamAudioDestinationNode::Constructor(
+            cx,
+            window,
+            None,
+            self,
+            &AudioNodeOptions::empty(),
+        )
     }
 }
 

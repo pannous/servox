@@ -208,8 +208,21 @@ async function getContext() {
   try {
     context = await navigator.ml.createContext(contextOptions);
   } catch (e) {
-    throw new AssertionError(
-        `Unable to create context for ${variant} variant. ${e}`);
+    // A previous test case may kill the GPU process on which the WebNN service
+    // runs. If you call `createContext` again immediately before the GPU
+    // process restarts, it will fail again. So wait a moment and retry.
+    if (e.message.includes('WebNN service connection error.')) {
+      await new Promise(resolve => setTimeout(resolve, 3000));
+      try {
+        context = await navigator.ml.createContext(contextOptions);
+      } catch (retryError) {
+        throw new AssertionError(
+            `Unable to create context for ${variant} variant on retry. ${retryError}`);
+      }
+    } else {
+      throw new AssertionError(
+          `Unable to create context for ${variant} variant. ${e}`);
+    }
   }
   return context;
 }
@@ -231,54 +244,10 @@ const assertDescriptorsEquals = (outputOperand, expected) => {
       'actual output shape should be equal to expected output shape');
 };
 
-// ref:
-// http://stackoverflow.com/questions/32633585/how-do-you-convert-to-half-floats-in-javascript
+// Convert a JavaScript Number directly to binary16, rounding ties to even.
+// Narrowing through float32 first can double-round values near a midpoint.
 const toHalf = (value) => {
-  let floatView = new Float32Array(1);
-  let int32View = new Int32Array(floatView.buffer);
-
-  /* This method is faster than the OpenEXR implementation (very often
-   * used, eg. in Ogre), with the additional benefit of rounding, inspired
-   * by James Tursa's half-precision code. */
-
-  floatView[0] = value;
-  let x = int32View[0];
-
-  let bits = (x >> 16) & 0x8000; /* Get the sign */
-  let m = (x >> 12) & 0x07ff;    /* Keep one extra bit for rounding */
-  let e = (x >> 23) & 0xff;      /* Using int is faster here */
-
-  /* If zero, or denormal, or exponent underflows too much for a denormal
-   * half, return signed zero. */
-  if (e < 103) {
-    return bits;
-  }
-
-  /* If NaN, return NaN. If Inf or exponent overflow, return Inf. */
-  if (e > 142) {
-    bits |= 0x7c00;
-    /* If exponent was 0xff and one mantissa bit was set, it means NaN,
-     * not Inf, so make sure we set one mantissa bit too. */
-    if (e == 255 && (x & 0x007fffff)) {
-      bits |= 1;
-    }
-    return bits;
-  }
-
-  /* If exponent underflows but not too much, return a denormal */
-  if (e < 113) {
-    m |= 0x0800;
-    /* Extra rounding may overflow and set mantissa to 0 and exponent
-     * to 1, which is OK. */
-    bits |= (m >> (114 - e)) + ((m >> (113 - e)) & 1);
-    return bits;
-  }
-
-  bits |= ((e - 112) << 10) | (m >> 1);
-  /* Extra rounding. An overflow will set mantissa to 0 and increment
-   * the exponent, which is OK. */
-  bits += m & 1;
-  return bits;
+  return new Uint16Array(Float16Array.of(value).buffer)[0];
 };
 
 const getTypedArrayData = (type, size, data) => {
@@ -338,8 +307,7 @@ const sizeOfShape = (array) => {
 /**
  * Get bitwise of the given value.
  * @param {Number} value
- * @param {String} dataType - A data type string; currently only "float32" is
- *     supported by this function.
+ * @param {String} dataType - Either "float16" or "float32".
  * @return {BigInt} A 64-bit signed integer.
  */
 const getBitwise = (value, dataType) => {
@@ -348,6 +316,8 @@ const getBitwise = (value, dataType) => {
   let typedArray;
   if (dataType === "float32") {
     typedArray = new Float32Array(buffer);
+  } else if (dataType === "float16") {
+    typedArray = new Float16Array(buffer);
   } else {
     throw new AssertionError(`Data type ${dataType} is not supported`);
   }
@@ -357,9 +327,29 @@ const getBitwise = (value, dataType) => {
 };
 
 /**
+ * Round a JavaScript Number to the nearest value of a floating-point
+ * ``dataType``, ties to even.
+ * @param {Number} value
+ * @param {String} dataType - Either "float16" or "float32".
+ * @return {Number} The rounded value; an infinity when ``value`` overflows.
+ */
+const roundToDataType = (value, dataType) => {
+  if (dataType === 'float32') {
+    return Math.fround(value);
+  } else if (dataType === 'float16') {
+    return Float16Array.of(value)[0];
+  }
+  throw new AssertionError(`Data type ${dataType} is not supported`);
+};
+
+/**
  * Assert that each array property in ``actual`` is a number being close enough
  * to the corresponding property in ``expected`` by the acceptable ULP distance
  * ``nulp`` with given ``dataType`` data type.
+ *
+ * For floating-point data types, NaN, infinite and finite values are distinct
+ * classes: the classes of ``actual`` and of ``expected`` rounded to
+ * ``dataType`` must match before the ULP distance is applied.
  *
  * @param {Array} actual - Array of test values.
  * @param {Array} expected - Array of values expected to be close to the values
@@ -378,9 +368,31 @@ const assert_array_approx_equals_ulp = (actual, expected, nulp, dataType, descri
       actual.length, expected.length,
       `assert_array_approx_equals_ulp: ${description} lengths differ`);
   for (let i = 0; i < actual.length; i++) {
-    if (actual[i] === expected[i]) {
+    if (dataType !== 'float16' && actual[i] === expected[i]) {
       continue;
     } else {
+      const actualValue = dataType === 'float16' ?
+          float16AsUint16ToNumber(actual[i]) : actual[i];
+      if (Number.isNaN(actualValue) || Number.isNaN(expected[i])) {
+        // NaN payloads are not numerical values and have no ULP distance.
+        assert_equals(Number.isNaN(actualValue), Number.isNaN(expected[i]),
+            `assert_array_approx_equals_ulp: ${description} NaN classification ` +
+                `differs at index ${i}`);
+        continue;
+      }
+      if (kFloatTypes.includes(dataType)) {
+        // The ULP tolerance is for finite values. The largest finite value and
+        // the same-sign infinity are adjacent encodings, so an overflow would
+        // otherwise pass at a tolerance of one. The expected value is rounded
+        // to the output data type first: a reference that overflows the
+        // output type expects an infinity.
+        assert_equals(
+            Number.isFinite(actualValue),
+            Number.isFinite(roundToDataType(expected[i], dataType)),
+            `assert_array_approx_equals_ulp: ${description} actual ` +
+                `${actualValue} and expected ${expected[i]} differ in ` +
+                `finite/infinite classification at index ${i}`);
+      }
       let distance = ulpDistance(actual[i], expected[i], dataType);
 
       // TODO: See if callers can be updated to pass matching type.
@@ -413,17 +425,11 @@ const ulpDistance = (a, b, dataType) => {
     aBitwise = getBitwise(a, dataType);
     bBitwise = getBitwise(b, dataType);
   } else if (dataType === 'float16') {
-    aBitwise = a;
-    // convert b data of Float16 to Uint16
-    bBitwise = toHalf(b);
-
-    // Workaround to use mask to check returned special float16 value -0.0 which
-    // is 32768 (1000 0000 0000 0000) of uint16
-    const signExclusionMask = 0x00007FFF;
-    if ((aBitwise & signExclusionMask) === 0 &&
-        (bBitwise & signExclusionMask) === 0) {
-      return 0;
-    }
+    // The current tensor-readback helpers return Uint16 storage encodings,
+    // whereas expected values are numbers. Decode before sharing the same
+    // signed ordering as float32; preserve the float16 distance's Number type.
+    aBitwise = Number(getBitwise(float16AsUint16ToNumber(a), dataType));
+    bBitwise = Number(getBitwise(b, dataType));
   } else if (dataType === 'int64' || dataType === 'uint64') {
     aBitwise = BigInt(a);
     bBitwise = BigInt(b);
@@ -469,7 +475,8 @@ function float16AsUint16ToNumber(uint16) {
 /**
  * Assert actual results with expected results.
  * @param {String} operatorName
- * @param {(Number[]|Number)} actual
+ * @param {(TypedArray|Number)} actual - An ArrayBufferView read back from the
+ *     graph output, or a scalar Number for a 0D result.
  * @param {(Number[]|Number)} expected
  * @param {String} metricType - Value: 'ULP', 'ATOL'
  * @param {Number} toleranceValue
@@ -482,7 +489,11 @@ const doAssert =
       const description = `test ${operatorName} ${dataType}`;
       if (typeof expected === 'number') {
         expected = [expected];
-        actual = [actual];
+        // Only wrap a scalar Number; an ArrayBufferView is already
+        // array-like, and `[actual]` would nest it as a single element.
+        if (typeof actual === 'number') {
+          actual = [actual];
+        }
       }
       if (metricType === 'ULP') {
         assert_array_approx_equals_ulp(
@@ -1069,6 +1080,7 @@ const buildAndExecuteGraph = async (context, builder, graphResources) => {
   // Execute the compiled graph.
   const result = await computeGraph(
       context, graph, graphInputs, graphResources.expectedOutputs);
+  graph.destroy();
 
   return {result, intermediateOperands};
 };
@@ -1343,7 +1355,7 @@ const getResample2dPrecisionTolerance =
       return {metricType: 'ULP', value: tolerance};
     };
 
-let minimumDataTypeSet;
+let requiredDataTypesAndRanks;
 
 function checkMinimum(descriptor, operandMinimumLimits) {
   const targetRank = descriptor.shape.length;
@@ -1372,7 +1384,7 @@ function getOutputMinimumLimits(operatorsResources, outputOperandName) {
         operator.outputs.includes(outputOperandName)) {
       // Current gru, lstm, lstmCell and split operators have multiple outputs
       operatorName = operator.name;
-      if (minimumDataTypeSet[operatorName].hasOwnProperty('outputs')) {
+      if (requiredDataTypesAndRanks[operatorName].hasOwnProperty('outputs')) {
         // for split operator
         outputName = 'outputs';
       } else {
@@ -1383,12 +1395,12 @@ function getOutputMinimumLimits(operatorsResources, outputOperandName) {
     }
   }
 
-  return minimumDataTypeSet[operatorName][outputName];
+  return requiredDataTypesAndRanks[operatorName][outputName];
 }
 
-async function getMinimumDataTypeSetJson() {
+async function getRequiredDataTypesAndRanks() {
   try {
-    const response = await fetch('/webnn/resources/minimum_datatype_set.json');
+    const response = await fetch('/webnn/resources/required_datatypes_ranks.json');
 
     if (!response.ok) {
       throw new Error(`HTTP error! Status: ${response.status}`);
@@ -1397,11 +1409,11 @@ async function getMinimumDataTypeSetJson() {
     const text = await response.text();
     const jsonText =
         text.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, '');  // Remove comments
-    minimumDataTypeSet = JSON.parse(jsonText);
+    requiredDataTypesAndRanks = JSON.parse(jsonText);
   } catch (error) {
     throw new Error(`Error fetching and parsing JSON: ${error.message}`);
   }
-  return minimumDataTypeSet;
+  return requiredDataTypesAndRanks;
 }
 
 function isMinimumTest(test) {
@@ -1411,7 +1423,7 @@ function isMinimumTest(test) {
 
   // check inputs
   for (let operator of graphResources.operators) {
-    const minimumLimits = minimumDataTypeSet[operator.name];
+    const minimumLimits = requiredDataTypesAndRanks[operator.name];
     for (let argument of operator.arguments) {
       for (let [operandName, value] of Object.entries(argument)) {
         if (operandName !== 'options') {
@@ -1481,7 +1493,7 @@ async function webnn_conformance_test(
     promise_setup(async () => {
       // Create a context for checking whether tests are supported.
       const context = await getContext();
-      minimumDataTypeSet = await getMinimumDataTypeSetJson();
+      requiredDataTypesAndRanks = await getRequiredDataTypesAndRanks();
       tests.filter(isTargetTest).forEach((test) => {
         if (validateContextSupportsGraph(context, test.graph) ||
             isMinimumTest(test)) {
@@ -1491,13 +1503,15 @@ async function webnn_conformance_test(
           testsToSkip.push(test);
         }
       });
+      context.destroy();
     });
 
     promise_test(async () => {
       testsToRun.map((test) => {
-        promise_test(async () => {
+        promise_test(async (t) => {
           // Create a context for each test.
           const context = await getContext();
+          t.add_cleanup(() => context.destroy());
           const builder = new MLGraphBuilder(context);
           const {result, intermediateOperands} =
               await buildAndExecuteGraphFunc(context, builder, test.graph);

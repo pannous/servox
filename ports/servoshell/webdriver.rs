@@ -8,12 +8,13 @@ use std::rc::Rc;
 
 use log::warn;
 use servo::{
-    EmbedderControl, EmbedderControlId, SimpleDialog, WebDriverCommandMsg, WebDriverUserPrompt,
-    WebDriverUserPromptAction, WebViewId,
+    EmbedderControl, EmbedderControlId, NewWindowTypeHint, SimpleDialog, WebDriverCommandMsg,
+    WebDriverUserPrompt, WebDriverUserPromptAction, WebViewId,
 };
 use url::Url;
 
 use crate::running_app_state::RunningAppState;
+use crate::window::{PlatformWindow, TopLevelWebViewCreationRequest};
 
 #[derive(Default)]
 pub(crate) struct WebDriverEmbedderControls {
@@ -67,7 +68,6 @@ impl WebDriverEmbedderControls {
                 Some(WebDriverUserPrompt::Prompt)
             },
             EmbedderControl::FilePicker { .. } => Some(WebDriverUserPrompt::File),
-            EmbedderControl::SelectElement { .. } => Some(WebDriverUserPrompt::Default),
             _ => None,
         }
     }
@@ -127,7 +127,10 @@ impl WebDriverEmbedderControls {
 }
 
 impl RunningAppState {
-    pub(crate) fn handle_webdriver_messages(self: &Rc<Self>) {
+    pub(crate) fn handle_webdriver_messages(
+        self: &Rc<Self>,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) {
         let Some(webdriver_receiver) = self.webdriver_receiver() else {
             return;
         };
@@ -135,7 +138,7 @@ impl RunningAppState {
         while let Ok(msg) = webdriver_receiver.try_recv() {
             match msg {
                 WebDriverCommandMsg::ResetAllCookies(sender) => {
-                    self.servo().cookie_manager().clear_cookies();
+                    self.servo().site_data_manager().clear_cookies(None);
                     let _ = sender.send(());
                 },
                 WebDriverCommandMsg::Shutdown => {
@@ -143,36 +146,64 @@ impl RunningAppState {
                 },
                 WebDriverCommandMsg::IsWebViewOpen(webview_id, sender) => {
                     let context = self.webview_by_id(webview_id);
-
-                    if let Err(error) = sender.send(context.is_some()) {
-                        warn!("Failed to send response of IsWebViewOpen: {error}");
-                    }
+                    sender.send_or_warn(context.is_some());
                 },
-                WebDriverCommandMsg::IsBrowsingContextOpen(..) => {
+                WebDriverCommandMsg::IsBrowsingContextOpen(..) |
+                WebDriverCommandMsg::IsNavigationInProgress(..) => {
                     self.servo().execute_webdriver_command(msg);
                 },
-                WebDriverCommandMsg::NewWebView(response_sender, load_status_sender) => {
-                    let new_webview = self
-                        .any_window()
-                        .create_toplevel_webview(self.clone(), Url::parse("about:blank").unwrap());
+                WebDriverCommandMsg::AddLoadStatusSender(webview_id, ref sender) => {
+                    self.set_load_status_sender(webview_id, sender.clone());
+                    self.servo().execute_webdriver_command(msg);
+                },
+                WebDriverCommandMsg::RemoveLoadStatusSender(webview_id) => {
+                    self.remove_load_status_sender(webview_id);
+                    self.servo().execute_webdriver_command(msg);
+                },
+                WebDriverCommandMsg::NewWindow(type_hint, response_sender) => {
+                    let url = Url::parse("about:blank").unwrap();
+                    let new_webview = match (type_hint, create_platform_window) {
+                        (
+                            NewWindowTypeHint::Window | NewWindowTypeHint::Auto,
+                            Some(create_platform_window),
+                        ) => {
+                            let window = self.open_window(
+                                create_platform_window(url.clone()),
+                                TopLevelWebViewCreationRequest::WithUrl(url),
+                            );
+                            window
+                                .active_webview()
+                                .expect("Should have at last one WebView in new window")
+                        },
+                        _ => self
+                            .windows()
+                            .last()
+                            .expect("Expected at least one window to be open")
+                            .create_toplevel_webview(
+                                self.clone(),
+                                TopLevelWebViewCreationRequest::WithUrl(url),
+                            ),
+                    };
 
                     if let Err(error) = response_sender.send(new_webview.id()) {
                         warn!("Failed to send response of NewWebview: {error}");
                     }
-                    if let Some(load_status_sender) = load_status_sender {
-                        self.set_load_status_sender(new_webview.id(), load_status_sender);
-                    }
                 },
                 WebDriverCommandMsg::CloseWebView(webview_id, response_sender) => {
-                    self.window_for_webview_id(webview_id)
-                        .close_webview(webview_id);
+                    let Some(webview) = self.webview_by_id(webview_id) else {
+                        continue;
+                    };
+                    self.window_for_webview(&webview).close_webview(webview_id);
                     if let Err(error) = response_sender.send(()) {
                         warn!("Failed to send response of CloseWebView: {error}");
                     }
                 },
-                WebDriverCommandMsg::FocusWebView(webview_id) => {
-                    self.window_for_webview_id(webview_id)
-                        .activate_webview(webview_id);
+                WebDriverCommandMsg::SelectWebViewForInteraction(webview_id) => {
+                    let Some(webview) = self.webview_by_id(webview_id) else {
+                        continue;
+                    };
+                    let window = self.window_for_webview(&webview);
+                    window.activate_webview(webview_id);
                 },
                 WebDriverCommandMsg::FocusBrowsingContext(..) => {
                     self.servo().execute_webdriver_command(msg);
@@ -180,7 +211,7 @@ impl RunningAppState {
                 WebDriverCommandMsg::GetAllWebViews(response_sender) => {
                     let webviews = self
                         .windows()
-                        .values()
+                        .iter()
                         .flat_map(|window| window.webview_ids())
                         .collect();
                     if let Err(error) = response_sender.send(webviews) {
@@ -188,7 +219,10 @@ impl RunningAppState {
                     }
                 },
                 WebDriverCommandMsg::GetWindowRect(webview_id, response_sender) => {
-                    let platform_window = self.platform_window_for_webview_id(webview_id);
+                    let Some(webview) = self.webview_by_id(webview_id) else {
+                        continue;
+                    };
+                    let platform_window = self.platform_window_for_webview(&webview);
                     if let Err(error) = response_sender.send(platform_window.window_rect()) {
                         warn!("Failed to send response of GetWindowSize: {error}");
                     }
@@ -197,7 +231,7 @@ impl RunningAppState {
                     let Some(webview) = self.webview_by_id(webview_id) else {
                         continue;
                     };
-                    let platform_window = self.platform_window_for_webview_id(webview_id);
+                    let platform_window = self.platform_window_for_webview(&webview);
                     platform_window.maximize(&webview);
 
                     if let Err(error) = response_sender.send(platform_window.window_rect()) {
@@ -209,7 +243,7 @@ impl RunningAppState {
                         continue;
                     };
 
-                    let platform_window = self.platform_window_for_webview_id(webview_id);
+                    let platform_window = self.platform_window_for_webview(&webview);
                     let scale = platform_window.hidpi_scale_factor();
 
                     let requested_physical_rect =
@@ -226,38 +260,44 @@ impl RunningAppState {
                     }
                 },
                 WebDriverCommandMsg::GetViewportSize(webview_id, response_sender) => {
-                    let platform_window = self.platform_window_for_webview_id(webview_id);
-                    let size = platform_window.rendering_context().size2d();
+                    let Some(webview) = self.webview_by_id(webview_id) else {
+                        continue;
+                    };
+                    let platform_window = self.platform_window_for_webview(&webview);
+                    let size = platform_window.rendering_context().size2d().to_f32() /
+                        platform_window.hidpi_scale_factor();
                     if let Err(error) = response_sender.send(size) {
                         warn!("Failed to send response of GetViewportSize: {error}");
                     }
                 },
                 // This is only received when start new session.
-                WebDriverCommandMsg::GetFocusedWebView(sender) => {
-                    let active_webview = self.any_window().active_webview();
-                    if let Err(error) = sender.send(active_webview.map(|w| w.id())) {
-                        warn!("Failed to send response of GetFocusedWebView: {error}");
+                WebDriverCommandMsg::GetWebViewSelectedForInteraction(sender) => {
+                    let selected_webview = self
+                        .focused_window()
+                        .and_then(|window| window.active_webview())
+                        .map(|webview| webview.id());
+                    if let Err(error) = sender.send(selected_webview) {
+                        warn!(
+                            "Failed to send response of GetWebViewSelectedForInteraction: {error}"
+                        );
                     };
                 },
-                WebDriverCommandMsg::LoadUrl(webview_id, url, load_status_sender) => {
-                    self.handle_webdriver_load_url(webview_id, url, load_status_sender);
+                WebDriverCommandMsg::LoadUrl(webview_id, url) => {
+                    self.handle_webdriver_load_url(webview_id, url);
                 },
-                WebDriverCommandMsg::Refresh(webview_id, load_status_sender) => {
+                WebDriverCommandMsg::Refresh(webview_id) => {
                     if let Some(webview) = self.webview_by_id(webview_id) {
-                        self.set_load_status_sender(webview_id, load_status_sender);
                         webview.reload();
                     }
                 },
-                WebDriverCommandMsg::GoBack(webview_id, load_status_sender) => {
+                WebDriverCommandMsg::GoBack(webview_id) => {
                     if let Some(webview) = self.webview_by_id(webview_id) {
-                        let traversal_id = webview.go_back(1);
-                        self.set_pending_traversal(traversal_id, load_status_sender);
+                        webview.go_back(1);
                     }
                 },
-                WebDriverCommandMsg::GoForward(webview_id, load_status_sender) => {
+                WebDriverCommandMsg::GoForward(webview_id) => {
                     if let Some(webview) = self.webview_by_id(webview_id) {
-                        let traversal_id = webview.go_forward(1);
-                        self.set_pending_traversal(traversal_id, load_status_sender);
+                        webview.go_forward(1);
                     }
                 },
                 WebDriverCommandMsg::InputEvent(webview_id, input_event, response_sender) => {

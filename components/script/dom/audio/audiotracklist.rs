@@ -3,19 +3,20 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::{JSContext, NoGC};
+use script_bindings::cell::DomRefCell;
+use script_bindings::reflector::reflect_dom_object;
 
 use crate::dom::audio::audiotrack::AudioTrack;
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::AudioTrackListBinding::AudioTrackListMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlmediaelement::HTMLMediaElement;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct AudioTrackList {
@@ -37,15 +38,15 @@ impl AudioTrackList {
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         window: &Window,
         tracks: &[&AudioTrack],
         media_element: Option<&HTMLMediaElement>,
-        can_gc: CanGc,
     ) -> DomRoot<AudioTrackList> {
         reflect_dom_object(
+            cx,
             Box::new(AudioTrackList::new_inherited(tracks, media_element)),
             window,
-            can_gc,
         )
     }
 
@@ -90,24 +91,27 @@ impl AudioTrackList {
         // Queue a task to fire an event named change.
         let global = &self.global();
         let this = Trusted::new(self);
-        let task_source = global.task_manager().media_element_task_source();
-        task_source.queue(task!(media_track_change: move || {
+        let task_manager = global.task_manager();
+        let task_source = task_manager.media_element_task_source();
+        task_source.queue(task!(media_track_change: move |cx| {
             let this = this.root();
-            this.upcast::<EventTarget>().fire_event(atom!("change"), CanGc::note());
+            this.upcast::<EventTarget>().fire_event(cx, atom!("change"));
         }));
     }
 
-    pub(crate) fn add(&self, track: &AudioTrack) {
-        self.tracks.borrow_mut().push(Dom::from_ref(track));
+    pub(crate) fn add(&self, no_gc: &NoGC, track: &AudioTrack) {
+        self.tracks
+            .safe_borrow_mut(no_gc)
+            .push(Dom::from_ref(track));
         track.add_track_list(self);
     }
 
-    pub(crate) fn clear(&self) {
+    pub(crate) fn clear(&self, no_gc: &NoGC) {
         self.tracks
             .borrow()
             .iter()
             .for_each(|t| t.remove_track_list());
-        self.tracks.borrow_mut().clear();
+        self.tracks.safe_borrow_mut(no_gc).clear();
     }
 }
 

@@ -2,41 +2,50 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use base::generic_channel::SendResult;
+use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
+use servo_base::generic_channel::{SendError, SendResult};
 
-use crate::time::{ProfilerCategory, ProfilerChan};
-use crate::time_profile;
+use crate::generic_channel::GenericReceiver;
+use crate::time::ProfilerChan;
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct GenericCallback<T>
+#[derive(Debug, Serialize, Deserialize, MallocSizeOf)]
+pub struct GenericCallback<T>(servo_base::generic_channel::GenericCallback<T>)
 where
-    T: Serialize + Send + 'static,
-{
-    callback: base::generic_channel::GenericCallback<T>,
-    time_profiler_chan: ProfilerChan,
-}
+    T: Serialize + Send + 'static;
 
 impl<T> GenericCallback<T>
 where
     T: for<'de> Deserialize<'de> + Serialize + Send + 'static,
 {
-    pub fn new<F: FnMut(Result<T, ipc_channel::Error>) + Send + 'static>(
-        time_profiler_chan: ProfilerChan,
+    pub fn new<F: FnMut(Result<T, SendError>) + Send + 'static>(
         callback: F,
-    ) -> Result<Self, ipc_channel::Error> {
-        Ok(GenericCallback {
-            callback: base::generic_channel::GenericCallback::new(callback)?,
-            time_profiler_chan,
-        })
+    ) -> Result<Self, SendError> {
+        Ok(GenericCallback(
+            servo_base::generic_channel::GenericCallback::new(callback)?,
+        ))
+    }
+
+    pub fn new_blocking(
+        time_profiler_chan: ProfilerChan,
+    ) -> Result<(Self, GenericReceiver<T>), SendError> {
+        let (callback, receiver) = servo_base::generic_channel::GenericCallback::new_blocking()?;
+        Ok((
+            GenericCallback(callback),
+            GenericReceiver::new(receiver, time_profiler_chan),
+        ))
     }
 
     pub fn send(&self, value: T) -> SendResult {
-        time_profile!(
-            ProfilerCategory::IpcReceiver,
-            None,
-            self.time_profiler_chan.clone(),
-            move || self.callback.send(value)
-        )
+        self.0.send(value)
+    }
+}
+
+impl<T> Clone for GenericCallback<T>
+where
+    T: Serialize + Send + 'static,
+{
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
     }
 }

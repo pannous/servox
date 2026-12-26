@@ -1,0 +1,42 @@
+<!doctype html>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+
+<h2 id="h2">Activating accessibility for a <code>WebView</code></h2>
+
+<script>
+  setup({ explicit_done: true });
+  window.onload = () => {
+    test((t) => {
+      ServoTestUtils.ensureAccessibilityActive();
+      let initial = ServoTestUtils.forceAccessibilityUpdate();
+
+      assert_equals(initial.nodesUpdatedFromDom, 16, "nodesUpdatedFromDom");
+      assert_equals(initial.nodesUpdatedFromTree, 16, "nodesUpdatedFromTree");
+      // Bounds are refreshed for every visible element in the tree
+      assert_equals(initial.nodesUpdatedBounds, 5, "nodesUpdatedBounds");
+      assert_equals(initial.nodesInTreeUpdate, 16, "nodesInTreeUpdate");
+
+      document.querySelector("code").remove();
+
+      let update = ServoTestUtils.forceAccessibilityUpdate();
+
+      // Updated nodes:
+      // - h2 (<code> removed)
+      // But we need to walk all the elements to make sure we can update bounds.
+      assert_equals(update.nodesUpdatedFromDom, 7, "nodesUpdatedFromDom");
+
+      // Document, <html>, <body>, <h2>
+      assert_equals(update.nodesUpdatedFromTree, 4, "nodesUpdatedFromTree");
+
+      // Bounds are refreshed for every visible element still present (<code> is gone)
+      assert_equals(update.nodesUpdatedBounds, 3, "nodesUpdatedBounds");
+
+      // Changed nodes:
+      // - <h2>, children and label changed (its geometry did not: the text still fits one line)
+      assert_equals(update.nodesInTreeUpdate, 1, "nodesInTreeUpdate");
+    }, "");
+
+    done();
+  };
+</script>

@@ -3,13 +3,17 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use js::rust::HandleObject;
+use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_media::audio::audio_node::AudioNodeInit;
 use servo_media::audio::channel_node::ChannelNodeOptions;
-use servo_media::audio::node::AudioNodeInit;
+use servo_media::audio::graph::NodeId;
 
 use crate::conversions::Convert;
 use crate::dom::audio::audionode::{AudioNode, AudioNodeOptionsHelper, MAX_CHANNEL_COUNT};
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
+use crate::dom::audionode::UnwrappedAudioNodeOptions;
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
     ChannelCountMode, ChannelInterpretation,
 };
@@ -17,10 +21,8 @@ use crate::dom::bindings::codegen::Bindings::ChannelMergerNodeBinding::{
     ChannelMergerNodeMethods, ChannelMergerOptions,
 };
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::reflector::reflect_dom_object_with_proto;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct ChannelMergerNode {
@@ -28,74 +30,72 @@ pub(crate) struct ChannelMergerNode {
 }
 
 impl ChannelMergerNode {
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    pub(crate) fn new_inherited(
-        _: &Window,
+    fn new_inherited(
+        node_id: Option<NodeId>,
         context: &BaseAudioContext,
-        options: &ChannelMergerOptions,
-    ) -> Fallible<ChannelMergerNode> {
-        let node_options = options.parent.unwrap_or(
-            1,
-            ChannelCountMode::Explicit,
-            ChannelInterpretation::Speakers,
-        );
-
-        if node_options.count != 1 || node_options.mode != ChannelCountMode::Explicit {
-            return Err(Error::InvalidState(None));
+        node_options: UnwrappedAudioNodeOptions,
+        number_of_inputs: u32,
+    ) -> Self {
+        ChannelMergerNode {
+            node: AudioNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                number_of_inputs, // inputs
+                1,                // outputs
+            ),
         }
-
-        if options.numberOfInputs < 1 || options.numberOfInputs > MAX_CHANNEL_COUNT {
-            return Err(Error::IndexSize(None));
-        }
-
-        let num_inputs = options.numberOfInputs;
-        let node = AudioNode::new_inherited(
-            AudioNodeInit::ChannelMergerNode(options.convert()),
-            context,
-            node_options,
-            num_inputs, // inputs
-            1,          // outputs
-        )?;
-        Ok(ChannelMergerNode { node })
-    }
-
-    pub(crate) fn new(
-        window: &Window,
-        context: &BaseAudioContext,
-        options: &ChannelMergerOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<ChannelMergerNode>> {
-        Self::new_with_proto(window, None, context, options, can_gc)
-    }
-
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    fn new_with_proto(
-        window: &Window,
-        proto: Option<HandleObject>,
-        context: &BaseAudioContext,
-        options: &ChannelMergerOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<ChannelMergerNode>> {
-        let node = ChannelMergerNode::new_inherited(window, context, options)?;
-        Ok(reflect_dom_object_with_proto(
-            Box::new(node),
-            window,
-            proto,
-            can_gc,
-        ))
     }
 }
 
 impl ChannelMergerNodeMethods<crate::DomTypeHolder> for ChannelMergerNode {
     /// <https://webaudio.github.io/web-audio-api/#dom-channelmergernode-channelmergernode>
     fn Constructor(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         context: &BaseAudioContext,
         options: &ChannelMergerOptions,
     ) -> Fallible<DomRoot<ChannelMergerNode>> {
-        ChannelMergerNode::new_with_proto(window, proto, context, options, can_gc)
+        let node_options = options.parent.unwrap_or(
+            1,
+            ChannelCountMode::Explicit,
+            ChannelInterpretation::Speakers,
+        );
+
+        if AudioNode::channel_count_check(node_options.count) {
+            return Err(Error::NotSupported(Some(String::from(
+                "Channel count not supported",
+            ))));
+        }
+
+        if node_options.count != 1 || node_options.mode != ChannelCountMode::Explicit {
+            return Err(Error::InvalidState(Some(
+                "Invalid channel options for ChannelMergerNode".into(),
+            )));
+        }
+
+        if options.numberOfInputs < 1 || options.numberOfInputs > MAX_CHANNEL_COUNT {
+            return Err(Error::IndexSize(Some(
+                "numberOfInputs is out of range".into(),
+            )));
+        }
+
+        let audio_node_init = AudioNodeInit::ChannelMergerNode(options.convert());
+        let node_id =
+            AudioNode::generate_audio_node_id(cx, &node_options, audio_node_init, context);
+
+        Ok(reflect_dom_object_with_proto(
+            cx,
+            Box::new(ChannelMergerNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                options.numberOfInputs, // inputs
+            )),
+            window,
+            proto,
+        ))
     }
 }
 

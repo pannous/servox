@@ -2,39 +2,55 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::RefCell;
+use std::cell::Cell;
+use std::rc::Rc;
 
+use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
+use cssparser::Parser;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name, ns};
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use layout_api::SVGElementData;
 use servo_url::ServoUrl;
-use style::attr::{AttrValue, parse_integer, parse_unsigned_integer};
+use style::attr::{AttrValue, parse_double};
+use style::parser::ParserContext;
 use style::str::char_is_whitespace;
+use style::stylesheets::Origin;
+use style::values::specified::LengthPercentage;
+use style_traits::ParsingMode;
+use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
-use crate::dom::attr::Attr;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::console::Console;
 use crate::dom::document::Document;
-use crate::dom::element::{AttributeMutation, Element, LayoutElementHelpers};
-use crate::dom::node::{ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, ShadowIncluding};
+use crate::dom::element::attributes::storage::AttrRef;
+use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::virtualmethods::VirtualMethods;
+use crate::dom::node::{
+    ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
+};
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
-use crate::dom::virtualmethods::VirtualMethods;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
+    #[no_trace]
+    uuid: Uuid,
+    viewbox_ratio: Cell<Option<f32>>,
     // The XML source of subtree rooted at this SVG element, serialized into
     // a base64 encoded `data:` url. This is cached to avoid recomputation
     // on each layout and must be invalidated when the subtree changes.
     #[no_trace]
-    cached_serialized_data_url: RefCell<Option<Result<ServoUrl, ()>>>,
+    cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
 }
 
 impl SVGSVGElement {
@@ -45,153 +61,176 @@ impl SVGSVGElement {
     ) -> SVGSVGElement {
         SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
+            uuid: Uuid::new_v4(),
+            viewbox_ratio: Default::default(),
             cached_serialized_data_url: Default::default(),
         }
     }
 
     #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     pub(crate) fn new(
+        cx: &mut js::context::JSContext,
         local_name: LocalName,
         prefix: Option<Prefix>,
         document: &Document,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
     ) -> DomRoot<SVGSVGElement> {
-        Node::reflect_node_with_proto(
-            Box::new(SVGSVGElement::new_inherited(local_name, prefix, document)),
+        Node::reflect_weak_referenceable_node_with_proto(
+            cx,
+            Rc::new(SVGSVGElement::new_inherited(local_name, prefix, document)),
             document,
             proto,
-            can_gc,
         )
     }
 
-    pub(crate) fn serialize_and_cache_subtree(&self) {
-        let can_gc = CanGc::note();
-        let cloned_nodes = self.process_use_elements(can_gc);
-
-        let serialize_result = self
+    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+        let document_fragment = self.owner_document().CreateDocumentFragment(cx);
+        let cloned_node = Node::clone(
+            cx,
+            self.upcast(),
+            None,
+            CloneChildrenFlag::CloneChildren,
+            None,
+        );
+        if document_fragment
             .upcast::<Node>()
-            .xml_serialize(TraversalScope::IncludeNode);
+            .AppendChild(cx, &cloned_node)
+            .is_err()
+        {
+            error!("Unable to clone SVG tree");
+            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+            return;
+        }
 
-        self.cleanup_cloned_nodes(&cloned_nodes, can_gc);
+        self.process_use_elements(cx, &cloned_node);
 
-        let Ok(xml_source) = serialize_result else {
+        let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
             return;
         };
 
         let xml_source: String = xml_source.into();
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
-        let data_url = format!("data:image/svg+xml;base64,{}", base64_encoded_source);
+        let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
         match ServoUrl::parse(&data_url) {
             Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
             Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
         };
     }
 
-    fn process_use_elements(&self, can_gc: CanGc) -> Vec<DomRoot<Node>> {
-        let mut cloned_nodes = Vec::new();
-        let root_node = self.upcast::<Node>();
-
+    fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
         for node in root_node.traverse_preorder(ShadowIncluding::No) {
-            if let Some(element) = node.downcast::<Element>() {
-                if element.local_name() == &local_name!("use") {
-                    if let Some(cloned) = self.process_single_use_element(element, can_gc) {
-                        cloned_nodes.push(cloned);
-                    }
-                }
+            if let Some(element) = node.downcast::<Element>() &&
+                element.local_name() == &local_name!("use")
+            {
+                self.process_single_use_element(cx, element, root_node)
             }
         }
-
-        cloned_nodes
     }
 
     fn process_single_use_element(
         &self,
+        cx: &mut JSContext,
         use_element: &Element,
-        can_gc: CanGc,
-    ) -> Option<DomRoot<Node>> {
+        root_node: &Node,
+    ) {
         let href = use_element.get_string_attribute(&local_name!("href"));
-        let href_view = href.str();
-        let id_str = href_view.strip_prefix("#")?;
-        let id = DOMString::from(id_str);
+        let Some(id_string) = href.str().strip_prefix("#").map(DOMString::from) else {
+            return;
+        };
+
         let document = self.upcast::<Node>().owner_doc();
-        let referenced_element = document.GetElementById(id)?;
+        let Some(referenced_element) = document.GetElementById(cx, id_string) else {
+            return;
+        };
         let referenced_node = referenced_element.upcast::<Node>();
-        let has_svg_ancestor = referenced_node
-            .inclusive_ancestors(ShadowIncluding::No)
-            .any(|ancestor| ancestor.is::<SVGSVGElement>());
-        if !has_svg_ancestor {
-            return None;
-        }
+
+        // Don't use this node if it doesn't have an `<svg>` ancestor.
+        if !referenced_node
+            .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .any(|ancestor| ancestor.is::<SVGSVGElement>())
+        {
+            return;
+        };
+
+        // Don't use this node if it already exists within the same `<svg>` element.
+        if referenced_node
+            .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .any(|ancestor| *ancestor == self.upcast())
+        {
+            return;
+        };
+
         let cloned_node = Node::clone(
+            cx,
             referenced_node,
             None,
             CloneChildrenFlag::CloneChildren,
-            can_gc,
+            None,
         );
-        let root_node = self.upcast::<Node>();
-        let _ = root_node.AppendChild(&cloned_node, can_gc);
-
-        Some(cloned_node)
+        let _ = root_node.AppendChild(cx, &cloned_node);
     }
 
-    fn cleanup_cloned_nodes(&self, cloned_nodes: &[DomRoot<Node>], can_gc: CanGc) {
-        if cloned_nodes.is_empty() {
-            return;
+    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+        let owner_window = self.owner_window();
+        owner_window
+            .image_cache()
+            .evict_rasterized_image(&self.uuid);
+        if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
+            owner_window.layout_mut().remove_cached_image(url);
+            owner_window.image_cache().evict_completed_image(
+                url,
+                owner_window.origin().immutable(),
+                &None,
+            );
         }
-        let root_node = self.upcast::<Node>();
 
-        for cloned_node in cloned_nodes {
-            let _ = root_node.RemoveChild(cloned_node, can_gc);
-        }
-    }
-
-    fn invalidate_cached_serialized_subtree(&self) {
         *self.cached_serialized_data_url.borrow_mut() = None;
-        self.upcast::<Node>().dirty(NodeDamage::Other);
+        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+    }
+
+    /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
+    pub fn ratio_from_view_box(&self, view_box: Option<&DOMString>) -> Option<f32> {
+        let view_box = view_box?;
+
+        let view_box_str = view_box.str();
+        let mut iter = view_box_str
+            .split(|c| char_is_whitespace(c) || c == ',')
+            .filter(|part| !part.is_empty());
+        let _min_x = iter.next().and_then(|string| parse_double(string).ok())?;
+        let _min_y = iter.next().and_then(|string| parse_double(string).ok())?;
+
+        let width = iter.next().and_then(|string| parse_double(string).ok())?;
+        if width == 0f64 {
+            return None;
+        }
+        let height = iter.next().and_then(|string| parse_double(string).ok())?;
+        if height == 0f64 {
+            return None;
+        }
+        if width < 0f64 || height < 0f64 {
+            Console::error_to_console(
+                &self.global(),
+                "ViewBox does not have valid dimension".into(),
+            );
+            return None;
+        }
+
+        if iter.next().is_none() {
+            Some(width as f32 / height as f32)
+        } else {
+            None
+        }
     }
 }
 
-pub(crate) trait LayoutSVGSVGElementHelpers {
-    fn data(self) -> SVGElementData;
-}
-
-fn ratio_from_view_box(view_box: &AttrValue) -> Option<f32> {
-    let mut iter = view_box.chars();
-    let _min_x = parse_integer(&mut iter).ok()?;
-    let _min_y = parse_integer(&mut iter).ok()?;
-    let width = parse_unsigned_integer(&mut iter).ok()?;
-    if width == 0 {
-        return None;
-    }
-    let height = parse_unsigned_integer(&mut iter).ok()?;
-    if height == 0 {
-        return None;
-    }
-    let mut iter = iter.skip_while(|c| char_is_whitespace(*c));
-    iter.next().is_none().then(|| width as f32 / height as f32)
-}
-
-impl LayoutSVGSVGElementHelpers for LayoutDom<'_, SVGSVGElement> {
-    fn data(self) -> SVGElementData {
+impl<'dom> LayoutDom<'dom, SVGSVGElement> {
+    pub(crate) fn data(self) -> SVGElementData<'dom> {
+        let svg_id = self.unsafe_get().uuid;
         let element = self.upcast::<Element>();
-        let get_size = |attr| {
-            element
-                .get_attr_for_layout(&ns!(), &attr)
-                .map(|val| val.as_int())
-                .filter(|val| *val >= 0)
-        };
-        let width = get_size(local_name!("width"));
-        let height = get_size(local_name!("height"));
-        let ratio = match (width, height) {
-            (Some(width), Some(height)) if width != 0 && height != 0 => {
-                Some(width as f32 / height as f32)
-            },
-            _ => element
-                .get_attr_for_layout(&ns!(), &local_name!("viewBox"))
-                .and_then(ratio_from_view_box),
-        };
+        let width = element.get_attr_for_layout(&ns!(), &local_name!("width"));
+        let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
+        let view_box_ratio = self.unsafe_get().viewbox_ratio.get();
         SVGElementData {
             source: self
                 .unsafe_get()
@@ -200,7 +239,8 @@ impl LayoutSVGSVGElementHelpers for LayoutDom<'_, SVGSVGElement> {
                 .clone(),
             width,
             height,
-            ratio,
+            view_box_ratio,
+            svg_id,
         }
     }
 }
@@ -210,15 +250,20 @@ impl VirtualMethods for SVGSVGElement {
         Some(self.upcast::<SVGGraphicsElement>() as &dyn VirtualMethods)
     }
 
-    fn attribute_mutated(&self, attr: &Attr, mutation: AttributeMutation, can_gc: CanGc) {
+    fn attribute_mutated(
+        &self,
+        cx: &mut js::context::JSContext,
+        attr: AttrRef<'_>,
+        mutation: AttributeMutation,
+    ) {
         self.super_type()
             .unwrap()
-            .attribute_mutated(attr, mutation, can_gc);
+            .attribute_mutated(cx, attr, mutation);
 
-        self.invalidate_cached_serialized_subtree();
+        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
     }
 
-    fn attribute_affects_presentational_hints(&self, attr: &Attr) -> bool {
+    fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
             &local_name!("width") | &local_name!("height") => true,
             _ => self
@@ -230,8 +275,37 @@ impl VirtualMethods for SVGSVGElement {
 
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
         match *name {
-            // TODO: This should accept lengths in arbitrary units instead of assuming px.
-            local_name!("width") | local_name!("height") => AttrValue::from_i32(value.into(), -1),
+            local_name!("width") | local_name!("height") => {
+                let value = &value.str();
+                let parser = &mut Parser::new(value);
+                let doc = self.owner_document();
+                let url = doc.url().into_url().into();
+                let context = ParserContext::new(
+                    Origin::Author,
+                    &url,
+                    None,
+                    ParsingMode::ALLOW_UNITLESS_LENGTH,
+                    doc.quirks_mode(),
+                    /* namespaces = */ Default::default(),
+                    None,
+                    None,
+                    /* attr_taint = */ Default::default(),
+                );
+                let val = LengthPercentage::parse_quirky(
+                    &context,
+                    parser,
+                    style::values::specified::AllowQuirks::Always,
+                );
+                AttrValue::LengthPercentage(value.to_string(), val.ok())
+            },
+
+            local_name!("viewBox") => {
+                let viewbox_ratio = self.ratio_from_view_box(Some(&value));
+                self.viewbox_ratio.set(viewbox_ratio);
+                self.super_type()
+                    .unwrap()
+                    .parse_plain_attribute(name, value)
+            },
             _ => self
                 .super_type()
                 .unwrap()
@@ -239,11 +313,19 @@ impl VirtualMethods for SVGSVGElement {
         }
     }
 
-    fn children_changed(&self, mutation: &ChildrenMutation, can_gc: CanGc) {
+    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
         if let Some(super_type) = self.super_type() {
-            super_type.children_changed(mutation, can_gc);
+            super_type.children_changed(cx, mutation);
         }
 
-        self.invalidate_cached_serialized_subtree();
+        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+    }
+
+    fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext<'_>) {
+        if let Some(s) = self.super_type() {
+            s.unbind_from_tree(cx, context);
+        }
+
+        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
     }
 }

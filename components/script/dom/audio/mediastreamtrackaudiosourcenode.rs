@@ -3,21 +3,24 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use js::rust::HandleObject;
-use servo_media::audio::node::AudioNodeInit;
+use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_media::audio::audio_node::AudioNodeInit;
+use servo_media::audio::graph::NodeId;
 
 use crate::dom::audio::audiocontext::AudioContext;
 use crate::dom::audio::audionode::AudioNode;
+use crate::dom::audio::baseaudiocontext::BaseAudioContext;
+use crate::dom::audionode::UnwrappedAudioNodeOptions;
 use crate::dom::bindings::codegen::Bindings::MediaStreamTrackAudioSourceNodeBinding::{
     MediaStreamTrackAudioSourceNodeMethods, MediaStreamTrackAudioSourceOptions,
 };
-use crate::dom::bindings::error::Fallible;
+use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::reflect_dom_object_with_proto;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::mediastreamtrack::MediaStreamTrack;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct MediaStreamTrackAudioSourceNode {
@@ -26,48 +29,22 @@ pub(crate) struct MediaStreamTrackAudioSourceNode {
 }
 
 impl MediaStreamTrackAudioSourceNode {
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    pub(crate) fn new_inherited(
-        context: &AudioContext,
+    fn new_inherited(
+        node_id: Option<NodeId>,
+        context: &BaseAudioContext,
+        node_options: UnwrappedAudioNodeOptions,
         track: &MediaStreamTrack,
-    ) -> Fallible<MediaStreamTrackAudioSourceNode> {
-        let node = AudioNode::new_inherited(
-            AudioNodeInit::MediaStreamSourceNode(track.id()),
-            context.upcast(),
-            Default::default(),
-            0, // inputs
-            1, // outputs
-        )?;
-        Ok(MediaStreamTrackAudioSourceNode {
-            node,
+    ) -> Self {
+        MediaStreamTrackAudioSourceNode {
+            node: AudioNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                0, // inputs
+                1, // outputs
+            ),
             track: Dom::from_ref(track),
-        })
-    }
-
-    pub(crate) fn new(
-        window: &Window,
-        context: &AudioContext,
-        track: &MediaStreamTrack,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<MediaStreamTrackAudioSourceNode>> {
-        Self::new_with_proto(window, None, context, track, can_gc)
-    }
-
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    fn new_with_proto(
-        window: &Window,
-        proto: Option<HandleObject>,
-        context: &AudioContext,
-        track: &MediaStreamTrack,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<MediaStreamTrackAudioSourceNode>> {
-        let node = MediaStreamTrackAudioSourceNode::new_inherited(context, track)?;
-        Ok(reflect_dom_object_with_proto(
-            Box::new(node),
-            window,
-            proto,
-            can_gc,
-        ))
+        }
     }
 }
 
@@ -76,18 +53,31 @@ impl MediaStreamTrackAudioSourceNodeMethods<crate::DomTypeHolder>
 {
     /// <https://webaudio.github.io/web-audio-api/#dom-mediastreamtrackaudiosourcenode-mediastreamtrackaudiosourcenode>
     fn Constructor(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         context: &AudioContext,
         options: &MediaStreamTrackAudioSourceOptions,
     ) -> Fallible<DomRoot<MediaStreamTrackAudioSourceNode>> {
-        MediaStreamTrackAudioSourceNode::new_with_proto(
+        let node_options: UnwrappedAudioNodeOptions = Default::default();
+        if AudioNode::channel_count_check(node_options.count) {
+            return Err(Error::NotSupported(Some(String::from(
+                "Channel count not supported",
+            ))));
+        }
+        let audio_node_init = AudioNodeInit::MediaStreamSourceNode(options.mediaStreamTrack.id());
+        let node_id =
+            AudioNode::generate_audio_node_id(cx, &node_options, audio_node_init, context.upcast());
+        Ok(reflect_dom_object_with_proto(
+            cx,
+            Box::new(MediaStreamTrackAudioSourceNode::new_inherited(
+                node_id,
+                context.upcast(),
+                node_options,
+                &options.mediaStreamTrack,
+            )),
             window,
             proto,
-            context,
-            &options.mediaStreamTrack,
-            can_gc,
-        )
+        ))
     }
 }

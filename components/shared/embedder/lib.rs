@@ -6,12 +6,13 @@
 //! defining types that cross the process boundary from the embedding/rendering layer all the way
 //! to script, thus it should have very minimal dependencies on other parts of Servo. If a type
 //! is not exposed in the API or doesn't involve messages sent to the embedding/libservo layer, it
-//! is probably a better fit for the `constellation_traits` crate.
+//! is probably a better fit for the `servo_constellation_traits` crate.
 
 pub mod embedder_controls;
+pub mod geolocation;
 pub mod input_events;
 pub mod resources;
-pub mod user_content_manager;
+pub mod user_contents;
 pub mod webdriver;
 
 use std::collections::HashMap;
@@ -19,20 +20,23 @@ use std::ffi::c_void;
 use std::fmt::{Debug, Display, Error, Formatter};
 use std::hash::Hash;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use base::generic_channel::{GenericCallback, GenericSender, SendResult};
-use base::id::{PipelineId, WebViewId};
+use accesskit::TreeUpdate;
+use content_security_policy::Destination;
 use crossbeam_channel::Sender;
-use euclid::{Box2D, Point2D, Scale, Size2D, Vector2D};
+use euclid::{Box2D, Point2D, Rect, Scale, Size2D, Vector2D};
 use http::{HeaderMap, Method, StatusCode};
-use ipc_channel::ipc::{IpcSender, IpcSharedMemory};
 use log::warn;
 use malloc_size_of::malloc_size_of_is_0;
 use malloc_size_of_derive::MallocSizeOf;
-use pixels::SharedRasterImage;
+use pixels::{Multiply, PixelFormat, SharedRasterImage, transform_inplace};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use servo_base::Epoch;
+use servo_base::generic_channel::{
+    GenericCallback, GenericSender, GenericSharedMemory, SendResult,
+};
+use servo_base::id::{CursorId, PipelineId, WebViewId};
 use servo_geometry::{DeviceIndependentIntRect, DeviceIndependentIntSize};
 use servo_url::ServoUrl;
 use strum::{EnumMessage, IntoStaticStr};
@@ -42,12 +46,14 @@ use url::Url;
 use uuid::Uuid;
 use webrender_api::ExternalScrollId;
 use webrender_api::units::{
-    DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint, DeviceRect,
+    Au, DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint, DeviceRect,
     DeviceVector2D, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D,
 };
 
 pub use crate::embedder_controls::*;
+pub use crate::geolocation::*;
 pub use crate::input_events::*;
+use crate::user_contents::UserContentManagerId;
 pub use crate::webdriver::*;
 
 /// A point in a `WebView`, either expressed in device pixels or page pixels.
@@ -60,6 +66,7 @@ pub enum WebViewPoint {
 }
 
 impl WebViewPoint {
+    #[doc(hidden)]
     pub fn as_device_point(&self, scale: Scale<f32, CSSPixel, DevicePixel>) -> DevicePoint {
         match self {
             Self::Device(point) => *point,
@@ -96,6 +103,7 @@ pub enum WebViewRect {
 }
 
 impl WebViewRect {
+    #[doc(hidden)]
     pub fn as_device_rect(&self, scale: Scale<f32, CSSPixel, DevicePixel>) -> DeviceRect {
         match self {
             Self::Device(rect) => *rect,
@@ -125,6 +133,9 @@ impl From<Box2D<f32, CSSPixel>> for WebViewRect {
     }
 }
 
+/// A 2D vector in a `WebView`, either expressed in device pixels or page pixels.
+/// Page pixels are CSS pixels, which take into account device pixel scale,
+/// page zoom, and pinch zoom.
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub enum WebViewVector {
     Device(DeviceVector2D),
@@ -132,6 +143,7 @@ pub enum WebViewVector {
 }
 
 impl WebViewVector {
+    #[doc(hidden)]
     pub fn as_device_vector(&self, scale: Scale<f32, CSSPixel, DevicePixel>) -> DeviceVector2D {
         match self {
             Self::Device(vector) => *vector,
@@ -158,10 +170,15 @@ impl From<Vector2D<f32, CSSPixel>> for WebViewVector {
     }
 }
 
+/// Represents the destination of a scroll operation.
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub enum Scroll {
+    /// An offset to scroll by, with positive offsets revealing more content on the bottom
+    /// and right of the scrollable area.
     Delta(WebViewVector),
+    /// Scroll to the start of the scrollable area.
     Start,
+    /// Scroll to the end of the scrollable area.
     End,
 }
 
@@ -174,11 +191,21 @@ pub enum ShutdownState {
     FinishedShuttingDown,
 }
 
-/// A cursor for the window. This is different from a CSS cursor (see
-/// `CursorKind`) in that it has no `Auto` value.
+/// Metadata for custom cursor images
+/// <https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/cursor>
+#[derive(Clone, Debug, Deserialize, PartialEq, MallocSizeOf, Serialize)]
+pub struct CursorMetadata {
+    /// URL used to retrieve the image.
+    pub url: Url,
+    /// x and y coordinates indicating the cursor hotspot; the precise position within the cursor
+    /// that is being pointed to. The numbers are in units of image pixels. They are relative to the
+    /// top left corner of the image, which corresponds to (0, 0).
+    pub hotspot: (u32, u32),
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
-pub enum Cursor {
+pub enum NamedCursor {
     None,
     #[default]
     Default,
@@ -217,9 +244,31 @@ pub enum Cursor {
     ZoomOut,
 }
 
-pub trait EventLoopWaker: 'static + Send {
+#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum Cursor {
+    Named(NamedCursor),
+    Image(CursorId),
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Cursor::Named(NamedCursor::default())
+    }
+}
+
+/// A way for Servo to request that the embedder wake up the main event loop.
+///
+/// A trait which embedders should implement to allow Servo to request that the
+/// embedder spin the Servo event loop on the main thread.
+pub trait EventLoopWaker: 'static + Send + Sync {
     fn clone_box(&self) -> Box<dyn EventLoopWaker>;
-    fn wake(&self) {}
+
+    /// This method is called when Servo wants the embedder to wake up the event loop.
+    ///
+    /// Note that this may be called on a different thread than the thread that was used to
+    /// start Servo. When called, the embedder is expected to call [`Servo::spin_event_loop`]
+    /// on the thread where Servo is running.
+    fn wake(&self);
 }
 
 impl Clone for Box<dyn EventLoopWaker> {
@@ -227,14 +276,15 @@ impl Clone for Box<dyn EventLoopWaker> {
         self.clone_box()
     }
 }
+
 /// Sends messages to the embedder.
-pub struct EmbedderProxy {
-    pub sender: Sender<EmbedderMsg>,
+pub struct GenericEmbedderProxy<T> {
+    pub sender: Sender<T>,
     pub event_loop_waker: Box<dyn EventLoopWaker>,
 }
 
-impl EmbedderProxy {
-    pub fn send(&self, message: EmbedderMsg) {
+impl<T> GenericEmbedderProxy<T> {
+    pub fn send(&self, message: T) {
         // Send a message and kick the OS event loop awake.
         if let Err(err) = self.sender.send(message) {
             warn!("Failed to send response ({:?}).", err);
@@ -243,14 +293,16 @@ impl EmbedderProxy {
     }
 }
 
-impl Clone for EmbedderProxy {
-    fn clone(&self) -> EmbedderProxy {
-        EmbedderProxy {
+impl<T> Clone for GenericEmbedderProxy<T> {
+    fn clone(&self) -> Self {
+        Self {
             sender: self.sender.clone(),
             event_loop_waker: self.event_loop_waker.clone(),
         }
     }
 }
+
+pub type EmbedderProxy = GenericEmbedderProxy<EmbedderMsg>;
 
 /// A [`RefreshDriver`] is a trait that can be implemented by Servo embedders in
 /// order to drive let Servo know when to start preparing the next frame. For example,
@@ -266,11 +318,12 @@ pub trait RefreshDriver {
     fn observe_next_frame(&self, start_frame_callback: Box<dyn Fn() + Send + 'static>);
 }
 
+/// Credentials to use in an HTTP authentication challenge.
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct AuthenticationResponse {
-    /// Username for http request authentication
+    /// Username for HTTP request authentication
     pub username: String,
-    /// Password for http request authentication
+    /// Password for HTTP request authentication
     pub password: String,
 }
 
@@ -288,13 +341,16 @@ pub enum RegisterOrUnregister {
     Unregister,
 }
 
+/// A request from Servo to embedder to register or unregister a custom
+/// protocol handler for a scheme, typically triggered by web content.
+/// See <https://html.spec.whatwg.org/multipage/#custom-handlers>
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProtocolHandlerUpdateRegistration {
-    /// The scheme for the protocol handler
+    /// The scheme for the protocol handler.
     pub scheme: String,
-    /// The URL to navigate to when handling requests for scheme
+    /// The URL to navigate to when handling requests for scheme.
     pub url: ServoUrl,
-    /// Whether this update is to register or unregister the protocol handler
+    /// Whether this update is to register or unregister the protocol handler.
     pub register_or_unregister: RegisterOrUnregister,
 }
 
@@ -308,6 +364,9 @@ pub struct ViewportDetails {
     /// The scale factor to use to account for HiDPI scaling. This does not take into account
     /// any page or pinch zoom applied by `Paint` to the contents.
     pub hidpi_scale_factor: Scale<f32, CSSPixel, DevicePixel>,
+
+    /// The device dimensions that this viewport is displayed within.
+    pub device_size: Size2D<f32, DevicePixel>,
 }
 
 impl ViewportDetails {
@@ -327,46 +386,39 @@ pub struct ScreenMetrics {
 }
 
 /// An opaque identifier for a single history traversal operation.
-#[derive(Clone, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub struct TraversalId(String);
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct TraversalId(Uuid);
 
 impl TraversalId {
-    #[allow(clippy::new_without_default)]
+    #[expect(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self(Uuid::new_v4().to_string())
+        Self(Uuid::new_v4())
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub enum PixelFormat {
-    /// Luminance channel only
-    K8,
-    /// Luminance + alpha
-    KA8,
-    /// RGB, 8 bits per channel
-    RGB8,
-    /// RGB + alpha, 8 bits per channel
-    RGBA8,
-    /// BGR + alpha, 8 bits per channel
-    BGRA8,
-}
-
 /// A raster image buffer.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, MallocSizeOf)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
     /// A shared memory block containing the data of one or more image frames.
-    data: Arc<IpcSharedMemory>,
+    #[conditional_malloc_size_of]
+    data: Arc<GenericSharedMemory>,
     range: Range<usize>,
 }
 
 impl Image {
+    /// Creates a new [`Image`] with the given `width` and `height`.
+    ///
+    /// `data` is a shared memory block containing the pixel data of one or more image frames, in
+    /// the given `format`.
+    ///
+    /// `range` is the byte offset within `data` that is the start of the first frame.
     pub fn new(
         width: u32,
         height: u32,
-        data: Arc<IpcSharedMemory>,
+        data: Arc<GenericSharedMemory>,
         range: Range<usize>,
         format: PixelFormat,
     ) -> Self {
@@ -383,6 +435,64 @@ impl Image {
     pub fn data(&self) -> &[u8] {
         &self.data[self.range.clone()]
     }
+
+    /// Unmultiply a copy of the bytes belonging to the first image frame.
+    pub fn unmultiply_data(&self) -> Vec<u8> {
+        let mut image_data = self.data().to_vec();
+        transform_inplace(
+            image_data.as_mut_slice(),
+            Multiply::UnMultiply,
+            false,
+            false,
+        );
+        image_data
+    }
+}
+
+/// The severity level of a message logged by page content.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, MallocSizeOf)]
+#[serde(rename_all = "lowercase")]
+pub enum ConsoleLogLevel {
+    Log,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Trace,
+    Dir,
+    Table,
+}
+
+impl From<ConsoleLogLevel> for log::Level {
+    fn from(value: ConsoleLogLevel) -> Self {
+        match value {
+            ConsoleLogLevel::Log => log::Level::Info,
+            ConsoleLogLevel::Debug => log::Level::Debug,
+            ConsoleLogLevel::Info => log::Level::Info,
+            ConsoleLogLevel::Warn => log::Level::Warn,
+            ConsoleLogLevel::Error => log::Level::Error,
+            ConsoleLogLevel::Trace => log::Level::Trace,
+            ConsoleLogLevel::Dir => log::Level::Info,
+            ConsoleLogLevel::Table => log::Level::Info,
+        }
+    }
+}
+
+/// Information about a single Bluetooth device.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct BluetoothDeviceDescription {
+    /// The unique address of this device.
+    pub address: String,
+    /// A human-readable name for this device.
+    pub name: String,
+}
+
+/// A rectangle in a pipeline in CSS pixels. This is in the viewport coordinates of the pipeline,
+/// which means that it does not take into account nested frames or the transforms applied to them.
+#[derive(Deserialize, Serialize)]
+pub struct PipelineRect {
+    pub rect: Rect<Au, CSSPixel>,
+    pub pipeline_id: PipelineId,
 }
 
 /// Messages towards the embedder.
@@ -400,49 +510,29 @@ pub enum EmbedderMsg {
     /// or `prompt()`). Since their messages are controlled by web content, they should be presented to the user in a
     /// way that makes them impossible to mistake for browser UI.
     ShowSimpleDialog(WebViewId, SimpleDialogRequest),
-    /// Request authentication for a load or navigation from the embedder.
-    RequestAuthentication(
-        WebViewId,
-        ServoUrl,
-        bool, /* for proxy */
-        GenericSender<Option<AuthenticationResponse>>,
-    ),
-    /// Whether or not to allow a pipeline to load a url.
-    AllowNavigationRequest(WebViewId, PipelineId, ServoUrl),
     /// Request to (un)register protocol handler by page content.
     AllowProtocolHandlerRequest(
         WebViewId,
         ProtocolHandlerUpdateRegistration,
         GenericSender<AllowOrDeny>,
     ),
-    /// Whether or not to allow script to open a new tab/browser
-    AllowOpeningWebView(
-        WebViewId,
-        GenericSender<Option<(WebViewId, ViewportDetails)>>,
-    ),
-    /// A webview was destroyed.
-    WebViewClosed(WebViewId),
-    /// A webview potentially gained focus for keyboard events.
-    /// If the boolean value is false, the webiew could not be focused.
-    WebViewFocused(WebViewId, bool),
-    /// All webviews lost focus for keyboard events.
-    WebViewBlurred,
     /// Wether or not to unload a document
     AllowUnload(WebViewId, GenericSender<AllowOrDeny>),
     /// Inform embedder to clear the clipboard
     ClearClipboard(WebViewId),
     /// Gets system clipboard contents
-    GetClipboardText(WebViewId, IpcSender<Result<String, String>>),
+    GetClipboardText(WebViewId, GenericCallback<Result<String, String>>),
     /// Sets system clipboard contents
     SetClipboardText(WebViewId, String),
+    /// Register a new cursor image in the embedder
+    RegisterCursor(WebViewId, CursorId, Image, CursorMetadata),
     /// Changes the cursor.
     SetCursor(WebViewId, Cursor),
-    /// A favicon was detected
-    NewFavicon(WebViewId, Image),
-    /// The history state has changed.
-    HistoryChanged(WebViewId, Vec<ServoUrl>, usize),
-    /// A history traversal operation completed.
-    HistoryTraversalComplete(WebViewId, TraversalId),
+    /// Inform the embedder that a new favicon was set for the current top-level frame. In the case
+    /// that there is no favicon, `None` is sent.
+    SetFavicon(WebViewId, Option<Image>),
+    /// Clears the cursors from the embedder registry
+    ClearCursors(WebViewId, Vec<CursorId>),
     /// Get the device independent window rectangle.
     GetWindowRect(WebViewId, GenericSender<DeviceIndependentIntRect>),
     /// Get the device independent screen size and available size.
@@ -451,55 +541,60 @@ pub enum EmbedderMsg {
     NotifyFullscreenStateChanged(WebViewId, bool),
     /// The [`LoadStatus`] of the Given `WebView` has changed.
     NotifyLoadStatusChanged(WebViewId, LoadStatus),
-    WebResourceRequested(
-        Option<WebViewId>,
-        WebResourceRequest,
-        GenericSender<WebResourceResponseMsg>,
-    ),
-    /// A pipeline panicked. First string is the reason, second one is the backtrace.
-    Panic(WebViewId, String, Option<String>),
     /// Open dialog to select bluetooth device.
-    GetSelectedBluetoothDevice(WebViewId, Vec<String>, GenericSender<Option<String>>),
-    /// Open file dialog to select files. Set boolean flag to true allows to select multiple files.
-    SelectFiles(
-        EmbedderControlId,
-        FilePickerRequest,
-        GenericSender<Option<Vec<PathBuf>>>,
+    GetSelectedBluetoothDevice(
+        WebViewId,
+        Vec<BluetoothDeviceDescription>,
+        GenericSender<Option<String>>,
     ),
     /// Open interface to request permission specified by prompt.
     PromptPermission(WebViewId, PermissionFeature, GenericSender<AllowOrDeny>),
-    /// Report a complete sampled profile
-    ReportProfile(Vec<u8>),
-    /// Notifies the embedder about media session events
-    /// (i.e. when there is metadata for the active media session, playback state changes...).
-    MediaSessionEvent(WebViewId, MediaSessionEvent),
+    /// Request permission without blocking the script thread. The callback is invoked with the user's
+    /// decision once it is known.
+    RequestPermission(WebViewId, PermissionFeature, GenericCallback<AllowOrDeny>),
+    /// Request a single geographic position fix. The callback is invoked exactly once.
+    RequestGeolocationPosition(
+        WebViewId,
+        GeolocationRequestOptions,
+        GenericCallback<GeolocationResult>,
+    ),
+    /// Begin delivering continuous position updates for the given watch.
+    StartGeolocationWatch(
+        GeolocationWatchId,
+        GeolocationRequestOptions,
+        GenericCallback<GeolocationResult>,
+    ),
+    /// Stop delivering updates for a watch started by [`EmbedderMsg::StartGeolocationWatch`].
+    StopGeolocationWatch(GeolocationWatchId),
     /// Report the status of Devtools Server with a token that can be used to bypass the permission prompt.
     OnDevtoolsStarted(Result<u16, ()>, String),
     /// Ask the user to allow a devtools client to connect.
     RequestDevtoolsConnection(GenericSender<AllowOrDeny>),
     /// Request to play a haptic effect on a connected gamepad.
-    PlayGamepadHapticEffect(WebViewId, usize, GamepadHapticEffectType, IpcSender<bool>),
+    #[cfg(feature = "gamepad")]
+    PlayGamepadHapticEffect(
+        WebViewId,
+        usize,
+        GamepadHapticEffectType,
+        GenericCallback<bool>,
+    ),
     /// Request to stop a haptic effect on a connected gamepad.
-    StopGamepadHapticEffect(WebViewId, usize, IpcSender<bool>),
-    /// Informs the embedder that the constellation has completed shutdown.
-    /// Required because the constellation can have pending calls to make
-    /// (e.g. SetFrameTree) at the time that we send it an ExitMsg.
-    ShutdownComplete,
+    #[cfg(feature = "gamepad")]
+    StopGamepadHapticEffect(WebViewId, usize, GenericCallback<bool>),
     /// Request to display a notification.
     ShowNotification(Option<WebViewId>, Notification),
-    /// Request to display a form control to the embedder.
-    ShowEmbedderControl(EmbedderControlId, DeviceIntRect, EmbedderControlRequest),
-    /// Request to display a form control to the embedder.
+    /// Let the embedder process a DOM Console API message.
+    /// <https://developer.mozilla.org/en-US/docs/Web/API/Console_API>
+    ShowConsoleApiMessage(Option<WebViewId>, ConsoleLogLevel, String),
+    /// Request to the embedder to display a user interface control.
+    ShowEmbedderControl(EmbedderControlId, PipelineRect, EmbedderControlRequest),
+    /// Request to the embedder to hide a user interface control.
     HideEmbedderControl(EmbedderControlId),
-    /// Inform the embedding layer that a JavaScript evaluation has
-    /// finished with the given result.
-    FinishJavaScriptEvaluation(
-        JavaScriptEvaluationId,
-        Result<JSValue, JavaScriptEvaluationError>,
-    ),
     /// Inform the embedding layer that a particular `InputEvent` was handled by Servo
     /// and the embedder can continue processing it, if necessary.
-    InputEventHandled(WebViewId, InputEventId, InputEventResult),
+    InputEventsHandled(WebViewId, Vec<InputEventOutcome>),
+    /// Send the embedder an accessibility tree update.
+    AccessibilityTreeUpdate(WebViewId, TreeUpdate, Epoch),
 }
 
 impl Debug for EmbedderMsg {
@@ -510,7 +605,7 @@ impl Debug for EmbedderMsg {
 }
 
 /// <https://w3c.github.io/mediasession/#mediametadata>
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct MediaMetadata {
     /// Title
     pub title: String,
@@ -524,8 +619,8 @@ impl MediaMetadata {
     pub fn new(title: String) -> Self {
         Self {
             title,
-            artist: "".to_owned(),
-            album: "".to_owned(),
+            artist: String::new(),
+            album: String::new(),
         }
     }
 }
@@ -585,6 +680,8 @@ pub enum PermissionFeature {
     BackgroundSync,
     Bluetooth,
     PersistentStorage,
+    ScreenWakeLock(WakeLockType),
+    Gamepad,
 }
 
 /// Used to specify the kind of input method editor appropriate to edit a field.
@@ -607,6 +704,7 @@ pub enum InputMethodType {
     Week,
 }
 
+#[cfg(feature = "gamepad")]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// <https://w3.org/TR/gamepad/#dom-gamepadhapticeffecttype-dual-rumble>
 pub struct DualRumbleEffectParams {
@@ -616,6 +714,7 @@ pub struct DualRumbleEffectParams {
     pub weak_magnitude: f64,
 }
 
+#[cfg(feature = "gamepad")]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// <https://w3.org/TR/gamepad/#dom-gamepadhapticeffecttype>
 pub enum GamepadHapticEffectType {
@@ -628,15 +727,15 @@ pub struct WebResourceRequest {
         deserialize_with = "::hyper_serde::deserialize",
         serialize_with = "::hyper_serde::serialize"
     )]
-    #[ignore_malloc_size_of = "Defined in hyper"]
     pub method: Method,
     #[serde(
         deserialize_with = "::hyper_serde::deserialize",
         serialize_with = "::hyper_serde::serialize"
     )]
-    #[ignore_malloc_size_of = "Defined in hyper"]
     pub headers: HeaderMap,
-    pub url: Url,
+    pub url: ServoUrl,
+    pub destination: Destination,
+    pub referrer_url: Option<ServoUrl>,
     pub is_for_main_frame: bool,
     pub is_redirect: bool,
 }
@@ -664,13 +763,11 @@ pub struct WebResourceResponse {
         deserialize_with = "::hyper_serde::deserialize",
         serialize_with = "::hyper_serde::serialize"
     )]
-    #[ignore_malloc_size_of = "Defined in hyper"]
     pub headers: HeaderMap,
     #[serde(
         deserialize_with = "::hyper_serde::deserialize",
         serialize_with = "::hyper_serde::serialize"
     )]
-    #[ignore_malloc_size_of = "Defined in hyper"]
     pub status_code: StatusCode,
     pub status_message: Vec<u8>,
 }
@@ -749,6 +846,7 @@ pub enum MediaSessionActionType {
 }
 
 /// The status of the load in this `WebView`.
+#[repr(i32)]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum LoadStatus {
     /// The load has started, but the headers have not yet been parsed.
@@ -760,6 +858,9 @@ pub enum LoadStatus {
     /// `document.readyState` == `complete`.
     /// See <https://developer.mozilla.org/en-US/docs/Web/API/Document/readyState>
     Complete,
+    /// The current load was stopped, either by the embedder or by script on the page
+    /// (for instance, by calling `window.stop()`).
+    Stopped,
 }
 
 /// Data that could be used to display a desktop notification to the end user
@@ -877,8 +978,84 @@ impl UntrustedNodeAddress {
     }
 }
 
+/// A simplified representation of the CSS `touch-action` property, used by the
+/// paint side to decide how a touch gesture may scroll a given node.
+///
+/// NOTE: Directional variants (`pan-left`/`pan-right`/...) are not supported in Stylo at all.
+/// Firefox also fails the parsing.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum TouchAction {
+    /// `touch-action: auto` (and `manipulation`, `pan-x pan-y`). The paint side
+    /// applies the scroll-chaining axis lock: lock to the dominant axis only
+    /// when the hit node cannot scroll that axis.
+    #[default]
+    Auto,
+    /// `touch-action: pan-x`. The vertical axis is excluded from input-event
+    /// scrolling (chains to ancestor); the gesture locks to its dominant axis.
+    PanX,
+    /// `touch-action: pan-y`. The horizontal axis is excluded from input-event
+    /// scrolling (chains to ancestor); the gesture locks to its dominant axis.
+    PanY,
+    /// `touch-action: none` (and `pinch-zoom` alone). No single-finger direct
+    /// manipulation: do not scroll.
+    None,
+}
+
+impl TouchAction {
+    /// Intersect two values to determine the effective touch behavior of a gesture.
+    /// <https://w3c.github.io/pointerevents/#determining-supported-direct-manipulation-behavior>
+    pub fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Auto, other) | (other, Self::Auto) => other,
+            (Self::None, _) | (_, Self::None) => Self::None,
+            (Self::PanX, Self::PanX) => Self::PanX,
+            (Self::PanY, Self::PanY) => Self::PanY,
+            (Self::PanX, Self::PanY) | (Self::PanY, Self::PanX) => Self::None,
+        }
+    }
+
+    /// Encode this value into the second component of a webrender hit test tag.
+    pub fn encode(self) -> u16 {
+        match self {
+            Self::Auto => 0,
+            Self::PanX => 1,
+            Self::PanY => 2,
+            Self::None => 3,
+        }
+    }
+
+    /// Decode the second component of a webrender hit test tag into `TouchAction`.
+    pub fn decode(value: u16) -> Self {
+        match value {
+            1 => Self::PanX,
+            2 => Self::PanY,
+            3 => Self::None,
+            // Unknown values decode to `Auto`, with no `touch-action` restriction.
+            _ => Self::Auto,
+        }
+    }
+}
+
+impl From<style::values::specified::TouchAction> for TouchAction {
+    fn from(stylo: style::values::specified::TouchAction) -> Self {
+        use style::values::specified::TouchAction as T;
+        if stylo.contains(T::NONE) {
+            return TouchAction::None;
+        }
+        if stylo.contains(T::AUTO) || stylo.contains(T::MANIPULATION) {
+            return TouchAction::Auto;
+        }
+        match (stylo.contains(T::PAN_X), stylo.contains(T::PAN_Y)) {
+            (true, true) => TouchAction::Auto,
+            (true, false) => TouchAction::PanX,
+            (false, true) => TouchAction::PanY,
+            (false, false) => TouchAction::None,
+        }
+    }
+}
+
 /// The result of a hit test in `Paint`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct PaintHitTestResult {
     /// The pipeline id of the resulting item.
     pub pipeline_id: PipelineId,
@@ -888,6 +1065,11 @@ pub struct PaintHitTestResult {
 
     /// The [`ExternalScrollId`] of the scroll tree node associated with this hit test item.
     pub external_scroll_id: ExternalScrollId,
+
+    /// The intersection of the `touch-action` values of the touched element
+    /// and its ancestors up to and including the nearest scroll container
+    /// that can be panned by touch.
+    pub touch_action: TouchAction,
 }
 
 /// For a given pipeline, whether any animations are currently running
@@ -901,7 +1083,7 @@ pub enum AnimationState {
     /// No animations are active and no callbacks are queued
     NoAnimationsPresent,
     /// No animations are active but callbacks are queued
-    NoAnimationCallbacksPresent,
+    AnimationCallbacksAbsent,
 }
 
 /// A sequence number generated by a script thread for its pipelines. The
@@ -982,6 +1164,7 @@ impl Display for FocusSequenceNumber {
 #[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct JavaScriptEvaluationId(pub usize);
 
+/// A JavaScript value produced by evaluation of a script.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum JSValue {
     Undefined,
@@ -997,6 +1180,7 @@ pub enum JSValue {
     Object(HashMap<String, JSValue>),
 }
 
+/// Information about a JavaScript error that occured during the evaluation of a script.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct JavaScriptErrorInfo {
     pub message: String,
@@ -1045,6 +1229,7 @@ pub enum JavaScriptEvaluationError {
     SerializationError(JavaScriptEvaluationResultSerializationError),
 }
 
+#[repr(i32)]
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub enum ScreenshotCaptureError {
     /// The screenshot request failed to read the screenshot image from the `WebView`'s
@@ -1090,4 +1275,68 @@ impl ScriptToEmbedderChan {
     pub fn send(&self, msg: EmbedderMsg) -> SendResult {
         self.0.send(msg)
     }
+}
+
+/// Used for communicating the details of a new `WebView` created by the embedder
+/// back to the constellation.
+#[derive(Deserialize, Serialize)]
+pub struct NewWebViewDetails {
+    pub webview_id: WebViewId,
+    pub viewport_details: ViewportDetails,
+    pub user_content_manager_id: Option<UserContentManagerId>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+/// A request to load a URL. This can be used to trigger a configurable load in a `WebView`.
+///
+/// ```
+///  let mut headers = http::HeaderMap::new();
+///  headers.append(HeaderName::from_static("CustomHeader"), "Value".parse().unwrap());
+///  let url_request = URLRequest::new(url).headers(headers);
+///  webview.load_request(url_request);
+/// ```
+pub struct UrlRequest {
+    pub url: ServoUrl,
+    #[serde(
+        deserialize_with = "hyper_serde::deserialize",
+        serialize_with = "hyper_serde::serialize"
+    )]
+    pub headers: HeaderMap,
+}
+
+impl UrlRequest {
+    pub fn new(url: Url) -> Self {
+        UrlRequest {
+            url: url.into(),
+            headers: HeaderMap::new(),
+        }
+    }
+
+    /// Set headers that will be added to the Headers
+    pub fn headers(mut self, headers: HeaderMap) -> Self {
+        self.headers = headers;
+        self
+    }
+}
+
+/// The type of wake lock to acquire or release.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum WakeLockType {
+    Screen,
+}
+
+/// Trait for platform-specific wake lock support.
+///
+/// Implementations are responsible for interacting with the OS to prevent
+/// the screen (or other resources) from sleeping while a wake lock is held.
+pub trait WakeLockDelegate: Send + Sync {
+    /// Acquire a wake lock of the given type, preventing the associated
+    /// resource from sleeping. Called when the aggregate lock count transitions
+    /// from 0 to 1. Returns an error if the OS fails to grant the lock.
+    fn acquire(&self, type_: WakeLockType) -> Result<(), Box<dyn std::error::Error>>;
+
+    /// Release a previously acquired wake lock of the given type, allowing
+    /// the resource to sleep. Called when the aggregate lock count transitions
+    /// from N to 0.
+    fn release(&self, type_: WakeLockType) -> Result<(), Box<dyn std::error::Error>>;
 }

@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use base::generic_channel;
 use serde::{Deserialize, Serialize};
+use servo_base::generic_channel;
 
 use crate::time::{ProfilerCategory, ProfilerChan};
 use crate::time_profile;
@@ -20,6 +20,16 @@ impl<T> GenericReceiver<T>
 where
     T: for<'de> Deserialize<'de> + Serialize,
 {
+    pub(crate) fn new(
+        receiver: generic_channel::GenericReceiver<T>,
+        time_profile_chan: ProfilerChan,
+    ) -> Self {
+        Self {
+            receiver,
+            time_profile_chan,
+        }
+    }
+
     pub fn recv(&self) -> Result<T, generic_channel::ReceiveError> {
         time_profile!(
             ProfilerCategory::IpcReceiver,

@@ -4,27 +4,24 @@
 
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
-
-use base::generic_channel::{GenericOneshotSender, GenericSender};
-use base::id::{BrowsingContextId, WebViewId};
 use cookie::Cookie;
 use crossbeam_channel::Sender;
 use euclid::default::Rect as UntypedRect;
 use euclid::{Rect, Size2D};
 use hyper_serde::Serde;
 use image::RgbaImage;
-use ipc_channel::ipc::IpcSender;
 use malloc_size_of_derive::MallocSizeOf;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use servo_geometry::DeviceIndependentIntRect;
+use servo_base::generic_channel::{GenericOneshotSender, GenericSender};
+use servo_base::id::{BrowsingContextId, WebViewId};
+use servo_geometry::{DeviceIndependentIntRect, DeviceIndependentPixel};
 use style_traits::CSSPixel;
 use url::Url;
+use webdriver::command::SetPermissionState;
 use webdriver::error::ErrorStatus;
-use webrender_api::units::DevicePixel;
 
-use crate::{InputEvent, JSValue, JavaScriptEvaluationError, ScreenshotCaptureError, TraversalId};
+use crate::{InputEvent, JSValue, JavaScriptEvaluationError, LoadStatus, ScreenshotCaptureError};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum WebDriverUserPrompt {
@@ -79,21 +76,32 @@ pub enum CustomHandlersAutomationMode {
     None,
 }
 
+/// <https://w3c.github.io/webdriver/#new-window>
+#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum NewWindowTypeHint {
+    Auto,
+    Tab,
+    Window,
+}
+
 /// Messages to the constellation originating from the WebDriver server.
 #[derive(Debug)]
 pub enum WebDriverCommandMsg {
     /// Get the window rectangle.
     GetWindowRect(WebViewId, GenericOneshotSender<DeviceIndependentIntRect>),
     /// Get the viewport size.
-    GetViewportSize(WebViewId, GenericOneshotSender<Size2D<u32, DevicePixel>>),
+    GetViewportSize(
+        WebViewId,
+        GenericOneshotSender<Size2D<f32, DeviceIndependentPixel>>,
+    ),
     /// Load a URL in the top-level browsing context with the given ID.
-    LoadUrl(WebViewId, Url, GenericSender<WebDriverLoadStatus>),
+    LoadUrl(WebViewId, Url),
     /// Refresh the top-level browsing context with the given ID.
-    Refresh(WebViewId, GenericSender<WebDriverLoadStatus>),
+    Refresh(WebViewId),
     /// Navigate the webview with the given ID to the previous page in the browsing context's history.
-    GoBack(WebViewId, GenericSender<WebDriverLoadStatus>),
+    GoBack(WebViewId),
     /// Navigate the webview with the given ID to the next page in the browsing context's history.
-    GoForward(WebViewId, GenericSender<WebDriverLoadStatus>),
+    GoForward(WebViewId),
     /// Pass a webdriver command to the script thread of the current pipeline
     /// of a browsing context.
     ScriptCommand(BrowsingContextId, WebDriverScriptCommand),
@@ -117,23 +125,24 @@ pub enum WebDriverCommandMsg {
     ),
     /// Create a new webview that loads about:blank. The embedder will use
     /// the provided channels to return the top level browsing context id
-    /// associated with the new webview, and sets a "load status sender" if provided.
-    NewWebView(
-        GenericOneshotSender<WebViewId>,
-        Option<GenericSender<WebDriverLoadStatus>>,
-    ),
+    /// associated with the new webview.
+    NewWindow(NewWindowTypeHint, GenericOneshotSender<WebViewId>),
     /// Close the webview associated with the provided id.
     CloseWebView(WebViewId, GenericOneshotSender<()>),
-    /// Focus the webview associated with the provided id.
-    FocusWebView(WebViewId),
-    /// Get focused webview. For now, this is only used when start new session.
-    GetFocusedWebView(GenericOneshotSender<Option<WebViewId>>),
+    /// Make the given WebView the WebView to use for input event interaction.
+    SelectWebViewForInteraction(WebViewId),
+    /// Get the WebView selected for user interaction. For now, this is only used when
+    /// starting new sessions.
+    GetWebViewSelectedForInteraction(GenericOneshotSender<Option<WebViewId>>),
     /// Get webviews state
     GetAllWebViews(GenericOneshotSender<Vec<WebViewId>>),
     /// Check whether top-level browsing context is open.
     IsWebViewOpen(WebViewId, GenericOneshotSender<bool>),
     /// Check whether browsing context is open.
     IsBrowsingContextOpen(BrowsingContextId, GenericOneshotSender<bool>),
+    /// Check whether the given webview has a navigation attempt in progress. This is
+    /// ordered with navigation commands, so it also synchronizes the WebDriver server.
+    IsNavigationInProgress(WebViewId, GenericOneshotSender<bool>),
     CurrentUserPrompt(WebViewId, GenericOneshotSender<Option<WebDriverUserPrompt>>),
     HandleUserPrompt(
         WebViewId,
@@ -142,6 +151,8 @@ pub enum WebDriverCommandMsg {
     ),
     GetAlertText(WebViewId, GenericOneshotSender<Result<String, ()>>),
     SendAlertText(WebViewId, String),
+    AddLoadStatusSender(WebViewId, GenericSender<WebDriverLoadStatusMessage>),
+    RemoveLoadStatusSender(WebViewId),
     FocusBrowsingContext(BrowsingContextId),
     Shutdown,
     ResetAllCookies(Sender<()>),
@@ -155,77 +166,113 @@ pub enum WebDriverScriptCommand {
             serialize_with = "::hyper_serde::serialize"
         )]
         Cookie<'static>,
-        IpcSender<Result<(), ErrorStatus>>,
+        GenericSender<Result<(), ErrorStatus>>,
     ),
-    DeleteCookies(IpcSender<Result<(), ErrorStatus>>),
-    DeleteCookie(String, IpcSender<Result<(), ErrorStatus>>),
-    ElementClear(String, IpcSender<Result<(), ErrorStatus>>),
-    ExecuteScript(String, IpcSender<WebDriverJSResult>),
-    ExecuteAsyncScript(String, IpcSender<WebDriverJSResult>),
-    FindElementsCSSSelector(String, IpcSender<Result<Vec<String>, ErrorStatus>>),
-    FindElementsLinkText(String, bool, IpcSender<Result<Vec<String>, ErrorStatus>>),
-    FindElementsTagName(String, IpcSender<Result<Vec<String>, ErrorStatus>>),
-    FindElementsXpathSelector(String, IpcSender<Result<Vec<String>, ErrorStatus>>),
-    FindElementElementsCSSSelector(String, String, IpcSender<Result<Vec<String>, ErrorStatus>>),
+    DeleteCookies(GenericSender<Result<(), ErrorStatus>>),
+    DeleteCookie(String, GenericSender<Result<(), ErrorStatus>>),
+    ElementClear(String, GenericSender<Result<(), ErrorStatus>>),
+    ExecuteScriptWithCallback(String, GenericSender<WebDriverJSResult>),
+    FindElementsCSSSelector(String, GenericSender<Result<Vec<String>, ErrorStatus>>),
+    FindElementsLinkText(
+        String,
+        bool,
+        GenericSender<Result<Vec<String>, ErrorStatus>>,
+    ),
+    FindElementsTagName(String, GenericSender<Result<Vec<String>, ErrorStatus>>),
+    FindElementsXpathSelector(String, GenericSender<Result<Vec<String>, ErrorStatus>>),
+    FindElementElementsCSSSelector(
+        String,
+        String,
+        GenericSender<Result<Vec<String>, ErrorStatus>>,
+    ),
     FindElementElementsLinkText(
         String,
         String,
         bool,
-        IpcSender<Result<Vec<String>, ErrorStatus>>,
+        GenericSender<Result<Vec<String>, ErrorStatus>>,
     ),
-    FindElementElementsTagName(String, String, IpcSender<Result<Vec<String>, ErrorStatus>>),
-    FindElementElementsXPathSelector(String, String, IpcSender<Result<Vec<String>, ErrorStatus>>),
-    FindShadowElementsCSSSelector(String, String, IpcSender<Result<Vec<String>, ErrorStatus>>),
+    FindElementElementsTagName(
+        String,
+        String,
+        GenericSender<Result<Vec<String>, ErrorStatus>>,
+    ),
+    FindElementElementsXPathSelector(
+        String,
+        String,
+        GenericSender<Result<Vec<String>, ErrorStatus>>,
+    ),
+    FindShadowElementsCSSSelector(
+        String,
+        String,
+        GenericSender<Result<Vec<String>, ErrorStatus>>,
+    ),
     FindShadowElementsLinkText(
         String,
         String,
         bool,
-        IpcSender<Result<Vec<String>, ErrorStatus>>,
+        GenericSender<Result<Vec<String>, ErrorStatus>>,
     ),
-    FindShadowElementsTagName(String, String, IpcSender<Result<Vec<String>, ErrorStatus>>),
-    FindShadowElementsXPathSelector(String, String, IpcSender<Result<Vec<String>, ErrorStatus>>),
-    GetElementShadowRoot(String, IpcSender<Result<Option<String>, ErrorStatus>>),
-    ElementClick(String, IpcSender<Result<Option<String>, ErrorStatus>>),
-    GetKnownElement(String, IpcSender<Result<(), ErrorStatus>>),
-    GetKnownShadowRoot(String, IpcSender<Result<(), ErrorStatus>>),
-    GetKnownWindow(String, IpcSender<Result<(), ErrorStatus>>),
-    GetActiveElement(IpcSender<Option<String>>),
-    GetComputedRole(String, IpcSender<Result<Option<String>, ErrorStatus>>),
+    FindShadowElementsTagName(
+        String,
+        String,
+        GenericSender<Result<Vec<String>, ErrorStatus>>,
+    ),
+    FindShadowElementsXPathSelector(
+        String,
+        String,
+        GenericSender<Result<Vec<String>, ErrorStatus>>,
+    ),
+    GetElementShadowRoot(String, GenericSender<Result<Option<String>, ErrorStatus>>),
+    ElementClick(String, GenericSender<Result<Option<String>, ErrorStatus>>),
+    GetKnownElement(String, GenericSender<Result<(), ErrorStatus>>),
+    GetKnownShadowRoot(String, GenericSender<Result<(), ErrorStatus>>),
+    GetKnownWindow(String, GenericSender<Result<(), ErrorStatus>>),
+    GetActiveElement(GenericSender<Option<String>>),
+    GetComputedLabel(String, GenericSender<Result<String, ErrorStatus>>),
+    GetComputedRole(String, GenericSender<Result<Option<String>, ErrorStatus>>),
     GetCookie(
         String,
-        IpcSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>,
+        GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>,
     ),
-    GetCookies(IpcSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>),
+    GetCookies(GenericSender<Result<Vec<Serde<Cookie<'static>>>, ErrorStatus>>),
     GetElementAttribute(
         String,
         String,
-        IpcSender<Result<Option<String>, ErrorStatus>>,
+        GenericSender<Result<Option<String>, ErrorStatus>>,
     ),
-    GetElementProperty(String, String, IpcSender<Result<JSValue, ErrorStatus>>),
-    GetElementCSS(String, String, IpcSender<Result<String, ErrorStatus>>),
-    GetElementRect(String, IpcSender<Result<UntypedRect<f64>, ErrorStatus>>),
-    GetElementTagName(String, IpcSender<Result<String, ErrorStatus>>),
-    GetElementText(String, IpcSender<Result<String, ErrorStatus>>),
+    GetElementProperty(String, String, GenericSender<Result<JSValue, ErrorStatus>>),
+    GetElementCSS(String, String, GenericSender<Result<String, ErrorStatus>>),
+    GetElementRect(String, GenericSender<Result<UntypedRect<f64>, ErrorStatus>>),
+    GetElementTagName(String, GenericSender<Result<String, ErrorStatus>>),
+    GetElementText(String, GenericSender<Result<String, ErrorStatus>>),
     GetElementInViewCenterPoint(
         String,
         GenericOneshotSender<Result<Option<(i64, i64)>, ErrorStatus>>,
     ),
-    ScrollAndGetBoundingClientRect(String, IpcSender<Result<UntypedRect<f32>, ErrorStatus>>),
+    ScrollAndGetBoundingClientRect(String, GenericSender<Result<UntypedRect<f32>, ErrorStatus>>),
     GetBrowsingContextId(
         WebDriverFrameId,
-        IpcSender<Result<BrowsingContextId, ErrorStatus>>,
+        GenericSender<Result<BrowsingContextId, ErrorStatus>>,
     ),
-    GetParentFrameId(IpcSender<Result<BrowsingContextId, ErrorStatus>>),
-    GetUrl(IpcSender<String>),
-    GetPageSource(IpcSender<Result<String, ErrorStatus>>),
-    IsEnabled(String, IpcSender<Result<bool, ErrorStatus>>),
-    IsSelected(String, IpcSender<Result<bool, ErrorStatus>>),
-    GetTitle(IpcSender<String>),
+    GetParentFrameId(GenericSender<Result<BrowsingContextId, ErrorStatus>>),
+    GetUrl(GenericSender<String>),
+    GetPageSource(GenericSender<Result<String, ErrorStatus>>),
+    IsEnabled(String, GenericSender<Result<bool, ErrorStatus>>),
+    IsSelected(String, GenericSender<Result<bool, ErrorStatus>>),
+    GetTitle(GenericSender<String>),
     /// Deal with the case of input element for Element Send Keys, which does not send keys.
-    WillSendKeys(String, String, bool, IpcSender<Result<bool, ErrorStatus>>),
-    AddLoadStatusSender(WebViewId, GenericSender<WebDriverLoadStatus>),
-    RemoveLoadStatusSender(WebViewId),
+    WillSendKeys(
+        String,
+        String,
+        bool,
+        GenericSender<Result<bool, ErrorStatus>>,
+    ),
     SetProtocolHandlerAutomationMode(CustomHandlersAutomationMode),
+    SetPermission(
+        String,
+        SetPermissionState,
+        GenericOneshotSender<Result<(), ErrorStatus>>,
+    ),
 }
 
 pub type WebDriverJSResult = Result<JSValue, JavaScriptEvaluationError>;
@@ -236,24 +283,16 @@ pub enum WebDriverFrameId {
     Element(String),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub enum WebDriverLoadStatus {
-    NavigationStart,
-    // Navigation stops for any reason
-    NavigationStop,
-    // Document ready state is complete
-    Complete,
-    // Load timeout
-    Timeout,
-    // Navigation is blocked by a user prompt
-    Blocked,
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WebDriverLoadStatusMessage {
+    pub webview_id: WebViewId,
+    pub status: LoadStatus,
 }
 
-/// A collection of [`IpcSender`]s that are used to asynchronously communicate
+/// A collection of [`GenericSender`]s that are used to asynchronously communicate
 /// to a WebDriver server with information about application state.
 #[derive(Clone, Default)]
 pub struct WebDriverSenders {
-    pub load_status_senders: FxHashMap<WebViewId, GenericSender<WebDriverLoadStatus>>,
-    pub script_evaluation_interrupt_sender: Option<IpcSender<WebDriverJSResult>>,
-    pub pending_traversals: HashMap<TraversalId, GenericSender<WebDriverLoadStatus>>,
+    pub load_status_senders: FxHashMap<WebViewId, GenericSender<WebDriverLoadStatusMessage>>,
+    pub script_evaluation_interrupt_sender: Option<GenericSender<WebDriverJSResult>>,
 }

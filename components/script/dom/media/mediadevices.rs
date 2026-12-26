@@ -2,9 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::rc::Rc;
-
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use js::realm::CurrentRealm;
+use script_bindings::reflector::reflect_dom_object;
 use servo_media::ServoMedia;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::capture::{Constrain, ConstrainRange, MediaTrackConstraintSet};
@@ -17,16 +18,14 @@ use crate::dom::bindings::codegen::UnionTypes::{
     BooleanOrMediaTrackConstraints, ClampedUnsignedLongOrConstrainULongRange as ConstrainULong,
     DoubleOrConstrainDoubleRange as ConstrainDouble,
 };
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::media::mediadeviceinfo::MediaDeviceInfo;
 use crate::dom::media::mediastream::MediaStream;
 use crate::dom::media::mediastreamtrack::MediaStreamTrack;
-use crate::dom::promise::Promise;
-use crate::realms::{AlreadyInRealm, InRealm};
-use crate::script_runtime::CanGc;
+use crate::dom::promise::{Promise, RootedPromise};
 
 #[dom_struct]
 pub(crate) struct MediaDevices {
@@ -40,8 +39,8 @@ impl MediaDevices {
         }
     }
 
-    pub(crate) fn new(global: &GlobalScope, can_gc: CanGc) -> DomRoot<MediaDevices> {
-        reflect_dom_object(Box::new(MediaDevices::new_inherited()), global, can_gc)
+    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<MediaDevices> {
+        reflect_dom_object(cx, Box::new(MediaDevices::new_inherited()), global)
     }
 }
 
@@ -49,37 +48,34 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
     /// <https://w3c.github.io/mediacapture-main/#dom-mediadevices-getusermedia>
     fn GetUserMedia(
         &self,
+        cx: &mut CurrentRealm,
         constraints: &MediaStreamConstraints,
-        comp: InRealm,
-        can_gc: CanGc,
-    ) -> Rc<Promise> {
-        let p = Promise::new_in_current_realm(comp, can_gc);
+    ) -> RootedPromise {
+        let p = Promise::new_in_realm(cx);
         let media = ServoMedia::get();
-        let stream = MediaStream::new(&self.global(), can_gc);
-        if let Some(constraints) = convert_constraints(&constraints.audio) {
-            if let Some(audio) = media.create_audioinput_stream(constraints) {
-                let track =
-                    MediaStreamTrack::new(&self.global(), audio, MediaStreamType::Audio, can_gc);
-                stream.add_track(&track);
-            }
+        let stream = MediaStream::new(cx, &self.global());
+        if let Some(constraints) = convert_constraints(&constraints.audio) &&
+            let Some(audio) = media.create_audioinput_stream(constraints)
+        {
+            let track = MediaStreamTrack::new(cx, &self.global(), audio, MediaStreamType::Audio);
+            stream.add_track(&track);
         }
-        if let Some(constraints) = convert_constraints(&constraints.video) {
-            if let Some(video) = media.create_videoinput_stream(constraints) {
-                let track =
-                    MediaStreamTrack::new(&self.global(), video, MediaStreamType::Video, can_gc);
-                stream.add_track(&track);
-            }
+        if let Some(constraints) = convert_constraints(&constraints.video) &&
+            let Some(video) = media.create_videoinput_stream(constraints)
+        {
+            let track = MediaStreamTrack::new(cx, &self.global(), video, MediaStreamType::Video);
+            stream.add_track(&track);
         }
 
-        p.resolve_native(&stream, can_gc);
+        p.resolve_native(cx, &stream);
         p
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediadevices-enumeratedevices>
-    fn EnumerateDevices(&self, can_gc: CanGc) -> Rc<Promise> {
+    fn EnumerateDevices(&self, cx: &mut JSContext) -> RootedPromise {
         // Step 1.
-        let in_realm_proof = AlreadyInRealm::assert::<crate::DomTypeHolder>();
-        let p = Promise::new_in_current_realm(InRealm::Already(&in_realm_proof), can_gc);
+        let mut realm = CurrentRealm::assert(cx);
+        let p = Promise::new_in_realm(&mut realm);
 
         // Step 2.
         // XXX These steps should be run in parallel.
@@ -88,25 +84,27 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
         // Step 2.5
         let media = ServoMedia::get();
         let device_monitor = media.get_device_monitor();
-        let result_list = match device_monitor.enumerate_devices() {
-            Ok(devices) => devices
-                .iter()
-                .map(|device| {
-                    // XXX The media backend has no way to group devices yet.
-                    MediaDeviceInfo::new(
-                        &self.global(),
-                        &device.device_id,
-                        device.kind.convert(),
-                        &device.label,
-                        "",
-                        can_gc,
-                    )
-                })
-                .collect(),
-            Err(_) => Vec::new(),
-        };
+        let result_list = device_monitor
+            .enumerate_devices()
+            .map(|devices| {
+                devices
+                    .iter()
+                    .map(|device| {
+                        // XXX The media backend has no way to group devices yet.
+                        MediaDeviceInfo::new(
+                            cx,
+                            &self.global(),
+                            &device.device_id,
+                            device.kind.convert(),
+                            &device.label,
+                            "",
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
 
-        p.resolve_native(&result_list, can_gc);
+        p.resolve_native(cx, &result_list);
 
         // Step 3.
         p

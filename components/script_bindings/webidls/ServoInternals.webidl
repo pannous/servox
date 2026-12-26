@@ -11,7 +11,13 @@
 Func="ServoInternals::is_servo_internal"]
 interface ServoInternals {
     Promise<object> reportMemory();
+    undefined garbageCollectAllContexts();
+    undefined copyToClipboard(DOMString text);
 
+    sequence<USVString> preferenceList();
+    [Throws] USVString preferenceType(USVString name);
+    [Throws] any defaultPreferenceValue(USVString name);
+    [Throws] any getPreference(USVString name);
     [Throws] USVString getStringPreference(USVString name);
     [Throws] long long getIntPreference(USVString name);
     [Throws] boolean getBoolPreference(USVString name);

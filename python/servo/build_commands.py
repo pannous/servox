@@ -9,21 +9,20 @@
 
 import datetime
 import os
-from os import PathLike
 import os.path as path
 import pathlib
 import shutil
 import stat
 import subprocess
 import sys
-
+from os import PathLike
 from time import time
-from typing import Optional, Union, Any
+from typing import Any, Optional, Union
 
 from mach.decorators import (
+    Command,
     CommandArgument,
     CommandProvider,
-    Command,
 )
 from mach.registrar import Registrar
 
@@ -31,12 +30,10 @@ import servo.platform
 import servo.platform.macos
 import servo.util
 import servo.visual_studio
-
-from servo.command_base import BuildType, CommandBase, check_call
-from servo.gstreamer import windows_dlls, windows_plugins, package_gstreamer_dylibs
-from servo.platform.build_target import BuildTarget
-
 from python.servo.platform.build_target import SanitizerKind
+from servo.command_base import BuildType, CommandBase, check_call
+from servo.gstreamer import package_gstreamer_dylibs, windows_dlls, windows_plugins
+from servo.platform.build_target import BuildTarget
 
 SUPPORTED_ASAN_TARGETS = [
     "aarch64-apple-darwin",
@@ -122,7 +119,6 @@ class MachCommands(CommandBase):
 
         env = self.build_env()
         self.ensure_bootstrapped()
-        self.ensure_clobbered()
 
         host = servo.platform.host_triple()
         target_triple = self.target.triple()
@@ -142,7 +138,6 @@ class MachCommands(CommandBase):
 
         if sanitizer.is_some():
             self.build_sanitizer_env(env, opts, kwargs, target_triple, sanitizer)
-
         build_start = time()
 
         if host != target_triple and "windows" in target_triple:
@@ -164,7 +159,9 @@ class MachCommands(CommandBase):
             for key in env:
                 print((key, env[key]))
 
-        status = self.run_cargo_build_like_command("rustc", opts, env=env, verbose=verbose, **kwargs)
+        status = self.run_cargo_build_like_command(
+            "rustc", opts, env=env, verbose=verbose, build_type=build_type, **kwargs
+        )
 
         if status == 0:
             if not no_package and self.target.needs_packaging():
@@ -229,7 +226,7 @@ class MachCommands(CommandBase):
             # On the Mac, set a lovely icon. This makes it easier to pick out the Servo binary in tools
             # like Instruments.app.
             try:
-                import Cocoa  # pyrefly: ignore[import-error]
+                import Cocoa  # pyrefly: ignore[missing-import]
 
                 icon_path = path.join(self.get_top_dir(), "resources", "servo_1024.png")
                 icon = Cocoa.NSImage.alloc().initWithContentsOfFile_(icon_path)
@@ -281,23 +278,32 @@ class MachCommands(CommandBase):
         llvm_major: int = rustc_llvm_version[0]
         target_clang = f"clang-{llvm_major}"
         target_cxx = f"clang++-{llvm_major}"
+
+        # libasan can be compatible across multiple compiler versions and has a
+        # runtime check, which would fail if we used incompatible compilers, so
+        # we can try and fall back to the default clang.
         if shutil.which(target_clang) is None or shutil.which(target_cxx) is None:
-            env.setdefault("TARGET_CC", "clang")
-            env.setdefault("TARGET_CXX", "clang++")
-        else:
-            # libasan can be compatible across multiple compiler versions and has a
-            # runtime check, which would fail if we used incompatible compilers, so
-            # we can try and fallback to the default clang.
-            env.setdefault("TARGET_CC", target_clang)
-            env.setdefault("TARGET_CXX", target_cxx)
+            target_clang = "clang"
+            target_cxx = "clang++"
+
+        env.setdefault("TARGET_CC", target_clang)
+        env.setdefault("TARGET_CXX", target_cxx)
+        target_triple_env = target_triple.replace("-", "_")
+        env.setdefault(f"CC_{target_triple_env}", target_clang)
+        env.setdefault(f"CXX_{target_triple_env}", target_cxx)
+
         # By default, build mozjs from source to enable Sanitizers in mozjs.
         env.setdefault("MOZJS_FROM_SOURCE", "1")
 
-        # We need to use `TARGET_CFLAGS`, since we don't want to compile host dependencies with ASAN,
+        # We need to use target specific CFLAGS, since we don't want to compile host dependencies with ASAN,
         # since that causes issues when building build-scripts / proc macros.
+        # `TARGET_CFLAGS` is ignored by `cc-rs` when not cross-compiling.
         # The actual flags will be appended below depending on the sanitizer kind.
-        env.setdefault("TARGET_CFLAGS", "")
-        env.setdefault("TARGET_CXXFLAGS", "")
+        triple = self.target.triple().replace("-", "_")
+        cflags_target_var = f"CFLAGS_{triple}"
+        cxxflags_target_var = f"CXXFLAGS_{triple}"
+        env.setdefault(cflags_target_var, "")
+        env.setdefault(cxxflags_target_var, "")
         env.setdefault("RUSTFLAGS", "")
 
         if sanitizer.is_asan():
@@ -310,12 +316,9 @@ class MachCommands(CommandBase):
 
             # Enable asan
             env["RUSTFLAGS"] += " -Zsanitizer=address"
-            env["TARGET_CFLAGS"] += " -fsanitize=address"
-            env["TARGET_CXXFLAGS"] += " -fsanitize=address"
+            env[cflags_target_var] += " -fsanitize=address"
+            env[cxxflags_target_var] += " -fsanitize=address"
 
-            # asan replaces system allocator with asan allocator
-            # we need to make sure that we do not replace it with jemalloc
-            self.features.append("servo_allocator/use-system-allocator")
         elif sanitizer.is_tsan():
             if target_triple not in SUPPORTED_TSAN_TARGETS:
                 print(
@@ -324,8 +327,8 @@ class MachCommands(CommandBase):
                 )
                 sys.exit(1)
             env["RUSTFLAGS"] += " -Zsanitizer=thread"
-            env["TARGET_CFLAGS"] += " -fsanitize=thread"
-            env["TARGET_CXXFLAGS"] += " -fsanitize=thread"
+            env[cflags_target_var] += " -fsanitize=thread"
+            env[cxxflags_target_var] += " -fsanitize=thread"
 
 
 def copy_windows_dlls_to_build_directory(servo_binary: str, target: BuildTarget) -> bool:

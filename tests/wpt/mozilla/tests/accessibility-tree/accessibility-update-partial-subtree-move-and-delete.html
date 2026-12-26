@@ -1,0 +1,59 @@
+<!doctype html>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+
+<section>
+  <div id="div1">
+    <div id="div2">
+      <h1 id="h1">This is an h1</h1>
+      <p id="p">This is a paragraph</p>
+    </div>
+  </div>
+  <div id="div3"><h2 id="h2">This is an h2</h2></div>
+</section>
+
+<script>
+  setup({ explicit_done: true });
+  window.onload = () => {
+    test((t) => {
+      ServoTestUtils.ensureAccessibilityActive();
+      let initial = ServoTestUtils.forceAccessibilityUpdate();
+
+      assert_equals(initial.nodesUpdatedFromDom, 30, "nodesUpdatedFromDom");
+      assert_equals(initial.nodesUpdatedFromTree, 30, "nodesUpdatedFromTree");
+      // Bounds are refreshed for every visible element in the tree
+      assert_equals(initial.nodesUpdatedBounds, 10, "nodesUpdatedBounds");
+      assert_equals(initial.nodesInTreeUpdate, 30, "nodesInTreeUpdate");
+
+      div3.moveBefore(div2, h2);
+      div3.moveBefore(h1, div2);
+      p.remove();
+      div1.remove();
+
+      let update = ServoTestUtils.forceAccessibilityUpdate();
+
+      // Updated nodes:
+      // - <section> (div1 removed)
+      // - div2 (<p> and <h1> removed)
+      // - div3 (new children)
+      // But we need to walk all the elements to make sure we can update bounds.
+      assert_equals(update.nodesUpdatedFromDom, 11, "nodesUpdatedFromDom");
+
+      // Document, <html>, <body>, <section>, div3, div2
+      assert_equals(update.nodesUpdatedFromTree, 6, "nodesUpdatedFromTree");
+
+      // Bounds are refreshed for every visible node still in the tree. Gone are div1 and the <p>.
+      assert_equals(update.nodesUpdatedBounds, 7, "nodesUpdatedBounds");
+
+      // Changed nodes:
+      // - <section>, children changed (and it shrank, changing its bounds)
+      // - div2, children changed (and it is now empty, changing its bounds)
+      // - div3, children changed (and it now wraps more content, changing its bounds)
+      // - <h2>, which moved up when the <p> was removed, changing its bounds
+      // - <body> and <html>, whose heights shrank, changing their bounds
+      assert_equals(update.nodesInTreeUpdate, 6, "nodesInTreeUpdate");
+    }, "");
+
+    done();
+  };
+</script>

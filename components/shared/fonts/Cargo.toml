@@ -1,11 +1,13 @@
 [package]
-name = "fonts_traits"
+name = "servo-fonts-traits"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+description.workspace = true
 
 [lib]
 name = "fonts_traits"
@@ -13,20 +15,29 @@ path = "lib.rs"
 
 [dependencies]
 atomic_refcell = { workspace = true }
-base = { workspace = true }
-ipc-channel = { workspace = true }
+fontsan = { workspace = true }
+harfrust = { workspace = true }
 log = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
 memmap2 = { workspace = true }
+num-derive = { workspace = true }
+num-traits = { workspace = true }
 parking_lot = { workspace = true }
 profile_traits = { workspace = true }
-range = { path = "../../range" }
 read-fonts = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true }
-servo_url = { path = "../../url" }
+servo_arc = { workspace = true }
+servo-base = { workspace = true }
+servo-url = { workspace = true }
+skrifa = { workspace = true }
 stylo = { workspace = true }
+uuid = { workspace = true }
 webrender_api = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 dwrote = { workspace = true }
+
+[lints]
+workspace = true

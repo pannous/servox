@@ -3,14 +3,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 //@rustc-env:RUSTC_BOOTSTRAP=1
 
-#![allow(dead_code)]
+#![expect(dead_code)]
 
 use std::rc::Rc;
 
 trait TypeHolderTrait {
     #[crown::unrooted_must_root_lint::must_root]
     type F;
-    //~^ ERROR: Mismatched use of #[crown::unrooted_must_root_lint::allow_unrooted_interior_in_rc] between associated type declaration and impl definition. [crown::unrooted_must_root]
+    //~^ ERROR: mismatched use of #[crown::unrooted_must_root_lint::allow_unrooted_interior_in_rc] between associated type declaration and impl definition [crown::unrooted_must_root]
 }
 
 struct TypeHolder;
@@ -23,8 +23,12 @@ impl TypeHolderTrait for TypeHolder {
 struct Foo;
 
 fn foo<T: TypeHolderTrait>() -> Rc<T::F> {
-    //~^ ERROR: Type must be rooted. [crown::unrooted_must_root]
     unimplemented!()
+}
+
+fn bar<T: TypeHolderTrait>() {
+    let foo = foo::<T>();
+    //~^ ERROR: expression of type std::rc::Rc
 }
 
 fn main() {}

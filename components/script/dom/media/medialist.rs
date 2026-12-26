@@ -4,8 +4,10 @@
 
 use std::cell::RefCell;
 
-use cssparser::{Parser, ParserInput};
+use cssparser::Parser;
 use dom_struct::dom_struct;
+use js::context::{JSContext, NoGC};
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_arc::Arc;
 use style::media_queries::{MediaList as StyleMediaList, MediaQuery};
 use style::parser::ParserContext;
@@ -13,15 +15,16 @@ use style::shared_lock::{Locked, SharedRwLock};
 use style::stylesheets::{CssRuleType, CustomMediaEvaluator, Origin, UrlExtraData};
 use style_traits::{ParseError, ParsingMode, ToCss};
 
+use crate::css::css::parser_context_for_document;
 use crate::dom::bindings::codegen::Bindings::MediaListBinding::MediaListMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::document::Document;
+use crate::dom::node::NodeTraits;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct MediaList {
@@ -33,7 +36,6 @@ pub(crate) struct MediaList {
 }
 
 impl MediaList {
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     pub(crate) fn new_inherited(
         parent_stylesheet: &CSSStyleSheet,
         media_queries: Arc<Locked<StyleMediaList>>,
@@ -45,17 +47,16 @@ impl MediaList {
         }
     }
 
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     pub(crate) fn new(
+        cx: &mut JSContext,
         window: &Window,
         parent_stylesheet: &CSSStyleSheet,
         media_queries: Arc<Locked<StyleMediaList>>,
-        can_gc: CanGc,
     ) -> DomRoot<MediaList> {
         reflect_dom_object(
+            cx,
             Box::new(MediaList::new_inherited(parent_stylesheet, media_queries)),
             window,
-            can_gc,
         )
     }
 
@@ -68,44 +69,34 @@ impl MediaList {
         if value.is_empty() {
             return StyleMediaList::empty();
         }
-        let mut input = ParserInput::new(value);
-        let mut parser = Parser::new(&mut input);
-        let url_data = UrlExtraData(window.get_url().get_arc());
-        let quirks_mode = window.Document().quirks_mode();
+        let mut parser = Parser::new(value);
+        let document = window.Document();
+        let url_data = UrlExtraData(document.owner_global().api_base_url().get_arc());
         // FIXME(emilio): This looks somewhat fishy, since we use the context
         // only to parse the media query list, CssRuleType::Media doesn't make
         // much sense.
-        let context = ParserContext::new(
-            Origin::Author,
-            &url_data,
-            Some(CssRuleType::Media),
+        let mut context = parser_context_for_document(
+            &document,
+            CssRuleType::Media,
             ParsingMode::DEFAULT,
-            quirks_mode,
-            /* namespaces = */ Default::default(),
-            Some(window.css_error_reporter()),
-            None,
+            &url_data,
         );
-        StyleMediaList::parse(&context, &mut parser)
+        StyleMediaList::parse(&mut context, &mut parser)
     }
 
     /// <https://drafts.csswg.org/cssom/#parse-a-media-query>
-    pub(crate) fn parse_media_query<'i>(
-        value: &'i str,
+    pub(crate) fn parse_media_query(
+        value: &str,
         window: &Window,
-    ) -> Result<MediaQuery, ParseError<'i>> {
-        let mut input = ParserInput::new(value);
-        let mut parser = Parser::new(&mut input);
-        let url_data = UrlExtraData(window.get_url().get_arc());
-        let quirks_mode = window.Document().quirks_mode();
-        let context = ParserContext::new(
-            Origin::Author,
-            &url_data,
-            Some(CssRuleType::Media),
+    ) -> Result<MediaQuery, ParseError> {
+        let mut parser = Parser::new(value);
+        let document = window.Document();
+        let url_data = UrlExtraData(document.owner_global().api_base_url().get_arc());
+        let context = parser_context_for_document(
+            &document,
+            CssRuleType::Media,
             ParsingMode::DEFAULT,
-            quirks_mode,
-            /* namespaces = */ Default::default(),
-            Some(window.css_error_reporter()),
-            None,
+            &url_data,
         );
         MediaQuery::parse(&context, &mut parser)
     }
@@ -122,25 +113,25 @@ impl MediaList {
     /// <https://html.spec.whatwg.org/multipage/#matches-the-environment>
     pub(crate) fn matches_environment(document: &Document, media_query: &str) -> bool {
         let quirks_mode = document.quirks_mode();
-        let document_url_data = UrlExtraData(document.url().get_arc());
+        let url_data = UrlExtraData(document.owner_global().api_base_url().get_arc());
         // FIXME(emilio): This should do the same that we do for other media
         // lists regarding the rule type and such, though it doesn't really
         // matter right now...
         //
         // Also, ParsingMode::all() is wrong, and should be DEFAULT.
-        let context = ParserContext::new(
+        let mut context = ParserContext::new(
             Origin::Author,
-            &document_url_data,
+            &url_data,
             Some(CssRuleType::Style),
             ParsingMode::all(),
             quirks_mode,
             /* namespaces = */ Default::default(),
             None,
             None,
+            /* attr_taint = */ Default::default(),
         );
-        let mut parser_input = ParserInput::new(media_query);
-        let mut parser = Parser::new(&mut parser_input);
-        let media_list = StyleMediaList::parse(&context, &mut parser);
+        let mut parser = Parser::new(media_query);
+        let media_list = StyleMediaList::parse(&mut context, &mut parser);
         media_list.evaluate(
             document.window().layout().device(),
             quirks_mode,
@@ -162,14 +153,14 @@ impl MediaListMethods<crate::DomTypeHolder> for MediaList {
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-medialist-mediatext>
-    fn SetMediaText(&self, value: DOMString) {
-        self.parent_stylesheet.will_modify();
+    fn SetMediaText(&self, no_gc: &NoGC, value: DOMString) {
+        self.parent_stylesheet.will_modify(no_gc);
         let global = self.global();
         let mut guard = self.shared_lock().write();
         let media_queries_borrowed = self.media_queries.borrow();
         let media_queries = media_queries_borrowed.write_with(&mut guard);
         *media_queries = Self::parse_media_list(&value.str(), global.as_window());
-        self.parent_stylesheet.notify_invalidations();
+        self.parent_stylesheet.notify_invalidations(no_gc);
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-medialist-length>
@@ -199,7 +190,7 @@ impl MediaListMethods<crate::DomTypeHolder> for MediaList {
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-medialist-appendmedium>
-    fn AppendMedium(&self, medium: DOMString) {
+    fn AppendMedium(&self, no_gc: &NoGC, medium: DOMString) {
         // Step 1
         let global = self.global();
         let medium = medium.str();
@@ -224,18 +215,18 @@ impl MediaListMethods<crate::DomTypeHolder> for MediaList {
             }
         }
         // Step 4
-        self.parent_stylesheet.will_modify();
+        self.parent_stylesheet.will_modify(no_gc);
         let mut guard = self.shared_lock().write();
         self.media_queries
             .borrow()
             .write_with(&mut guard)
             .media_queries
             .push(m.unwrap());
-        self.parent_stylesheet.notify_invalidations();
+        self.parent_stylesheet.notify_invalidations(no_gc);
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-medialist-deletemedium>
-    fn DeleteMedium(&self, medium: DOMString) {
+    fn DeleteMedium(&self, no_gc: &NoGC, medium: DOMString) {
         // Step 1
         let global = self.global();
         let medium = medium.str();
@@ -245,7 +236,7 @@ impl MediaListMethods<crate::DomTypeHolder> for MediaList {
             return;
         }
         // Step 3
-        self.parent_stylesheet.will_modify();
+        self.parent_stylesheet.will_modify(no_gc);
         let m_serialized = m.unwrap().to_css_string();
         let mut guard = self.shared_lock().write();
         let media_queries_borrowed = self.media_queries.borrow();
@@ -256,6 +247,6 @@ impl MediaListMethods<crate::DomTypeHolder> for MediaList {
             .filter(|q| m_serialized != q.to_css_string())
             .collect();
         media_list.media_queries = new_vec;
-        self.parent_stylesheet.notify_invalidations();
+        self.parent_stylesheet.notify_invalidations(no_gc);
     }
 }

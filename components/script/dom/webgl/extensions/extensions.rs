@@ -4,25 +4,28 @@
 
 use std::collections::HashMap;
 use std::iter::FromIterator;
-use std::ptr::NonNull;
 
-use canvas_traits::webgl::{GlType, TexFormat, WebGLSLVersion, WebGLVersion};
-use js::jsapi::JSObject;
+use js::context::JSContext;
 use malloc_size_of::MallocSizeOf;
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::str::DOMString;
+use servo_canvas_traits::webgl::{GlType, TexFormat, WebGLSLVersion, WebGLVersion};
 type GLenum = u32;
 
+use js::rust::MutableHandleObject;
+use script_bindings::cell::DomRefCell;
+
 use super::wrapper::{TypedWebGLExtensionWrapper, WebGLExtensionWrapper};
-use super::{WebGLExtension, WebGLExtensionSpec, ext};
-use crate::dom::bindings::cell::DomRefCell;
+use super::{WebGLExtension, WebGLExtensionAvailability, ext};
 use crate::dom::bindings::codegen::Bindings::ANGLEInstancedArraysBinding::ANGLEInstancedArraysConstants;
 use crate::dom::bindings::codegen::Bindings::EXTTextureFilterAnisotropicBinding::EXTTextureFilterAnisotropicConstants;
 use crate::dom::bindings::codegen::Bindings::OESStandardDerivativesBinding::OESStandardDerivativesConstants;
 use crate::dom::bindings::codegen::Bindings::OESTextureHalfFloatBinding::OESTextureHalfFloatConstants;
 use crate::dom::bindings::codegen::Bindings::OESVertexArrayObjectBinding::OESVertexArrayObjectConstants;
+use crate::dom::bindings::codegen::Bindings::WEBGLDebugRendererInfoBinding::WEBGLDebugRendererInfoConstants;
 use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGLRenderingContextConstants as constants;
 use crate::dom::bindings::trace::JSTraceable;
+use crate::dom::webgl::extensions::extcolorbufferfloat::EXTColorBufferFloat;
 use crate::dom::webgl::extensions::extcolorbufferhalffloat::EXTColorBufferHalfFloat;
 use crate::dom::webgl::extensions::oestexturefloat::OESTextureFloat;
 use crate::dom::webgl::extensions::oestexturehalffloat::OESTextureHalfFloat;
@@ -49,17 +52,22 @@ const DEFAULT_NOT_FILTERABLE_TEX_TYPES: [GLenum; 2] = [
 // Param names that are implemented for glGetParameter in a WebGL 1.0 context
 // but must trigger a InvalidEnum error until the related WebGL Extensions are enabled.
 // Example: https://www.khronos.org/registry/webgl/extensions/OES_standard_derivatives/
-const DEFAULT_DISABLED_GET_PARAMETER_NAMES_WEBGL1: [GLenum; 3] = [
+const DEFAULT_DISABLED_GET_PARAMETER_NAMES_WEBGL1: [GLenum; 5] = [
     EXTTextureFilterAnisotropicConstants::MAX_TEXTURE_MAX_ANISOTROPY_EXT,
     OESStandardDerivativesConstants::FRAGMENT_SHADER_DERIVATIVE_HINT_OES,
     OESVertexArrayObjectConstants::VERTEX_ARRAY_BINDING_OES,
+    WEBGLDebugRendererInfoConstants::UNMASKED_VENDOR_WEBGL,
+    WEBGLDebugRendererInfoConstants::UNMASKED_RENDERER_WEBGL,
 ];
 
 // Param names that are implemented for glGetParameter in a WebGL 2.0 context
 // but must trigger a InvalidEnum error until the related WebGL Extensions are enabled.
 // Example: https://www.khronos.org/registry/webgl/extensions/EXT_texture_filter_anisotropic/
-const DEFAULT_DISABLED_GET_PARAMETER_NAMES_WEBGL2: [GLenum; 1] =
-    [EXTTextureFilterAnisotropicConstants::MAX_TEXTURE_MAX_ANISOTROPY_EXT];
+const DEFAULT_DISABLED_GET_PARAMETER_NAMES_WEBGL2: [GLenum; 3] = [
+    EXTTextureFilterAnisotropicConstants::MAX_TEXTURE_MAX_ANISOTROPY_EXT,
+    WEBGLDebugRendererInfoConstants::UNMASKED_VENDOR_WEBGL,
+    WEBGLDebugRendererInfoConstants::UNMASKED_RENDERER_WEBGL,
+];
 
 // Param names that are implemented for glGetTexParameter in a WebGL 1.0 context
 // but must trigger a InvalidEnum error until the related WebGL Extensions are enabled.
@@ -216,31 +224,26 @@ impl WebGLExtensions {
         self.extensions
             .borrow()
             .iter()
-            .filter(|v| {
-                if let WebGLExtensionSpec::Specific(version) = v.1.spec() {
-                    if self.webgl_version != version {
-                        return false;
-                    }
-                }
-                v.1.is_supported(self)
-            })
+            .filter(|v| self.is_supported_for_version(v.1.as_ref()))
             .map(|ref v| v.1.name())
             .collect()
     }
 
     pub(crate) fn get_or_init_extension(
         &self,
+        cx: &mut JSContext,
         name: &DOMString,
         ctx: &WebGLRenderingContext,
-    ) -> Option<NonNull<JSObject>> {
+        rval: MutableHandleObject,
+    ) {
         let name = name.to_uppercase();
-        self.extensions.borrow().get(&name).and_then(|extension| {
-            if extension.is_supported(self) {
-                Some(extension.instance_or_init(ctx, self))
-            } else {
-                None
-            }
-        })
+        let extensions = self.extensions.borrow();
+        let Some(extension) = extensions.get(&name) else {
+            return;
+        };
+        if self.is_supported_for_version(extension.as_ref()) {
+            extension.instance_or_init(cx, ctx, self, rval);
+        }
     }
 
     pub(crate) fn is_enabled<T>(&self) -> bool
@@ -305,6 +308,10 @@ impl WebGLExtensions {
         source_internal_format: TexFormat,
         source_data_type: u32,
     ) -> TexFormat {
+        // HALF_FLOAT_OES is valid only with unsized internal formats.
+        if self.effective_type(source_data_type) == OESTextureHalfFloatConstants::HALF_FLOAT_OES {
+            return source_internal_format;
+        }
         let format = TexFormatType(source_internal_format, source_data_type);
         *(self
             .features
@@ -414,6 +421,7 @@ impl WebGLExtensions {
     fn register_all_extensions(&self) {
         self.register::<ext::angleinstancedarrays::ANGLEInstancedArrays>();
         self.register::<ext::extblendminmax::EXTBlendMinmax>();
+        self.register::<ext::extcolorbufferfloat::EXTColorBufferFloat>();
         self.register::<ext::extcolorbufferhalffloat::EXTColorBufferHalfFloat>();
         self.register::<ext::extfragdepth::EXTFragDepth>();
         self.register::<ext::extshadertexturelod::EXTShaderTextureLod>();
@@ -428,6 +436,7 @@ impl WebGLExtensions {
         self.register::<ext::webglcolorbufferfloat::WEBGLColorBufferFloat>();
         self.register::<ext::webglcompressedtextureetc1::WEBGLCompressedTextureETC1>();
         self.register::<ext::webglcompressedtextures3tc::WEBGLCompressedTextureS3TC>();
+        self.register::<ext::webgldebugrendererinfo::WEBGLDebugRendererInfo>();
     }
 
     pub(crate) fn enable_element_index_uint(&self) {
@@ -458,17 +467,40 @@ impl WebGLExtensions {
         self.is_enabled::<EXTColorBufferHalfFloat>() || self.is_enabled::<OESTextureHalfFloat>()
     }
 
-    pub(crate) fn effective_type(&self, type_: u32) -> u32 {
-        if type_ == OESTextureHalfFloatConstants::HALF_FLOAT_OES &&
-            !self.supports_gl_extension("GL_OES_texture_half_float")
-        {
-            return glow::HALF_FLOAT;
+    /// Returns the formats EXT_color_buffer_float makes color-renderable;
+    /// empty unless it is enabled on WebGL 2.
+    pub(crate) fn color_buffer_float_formats(&self) -> &'static [u32] {
+        if self.webgl_version == WebGLVersion::WebGL2 && self.is_enabled::<EXTColorBufferFloat>() {
+            ext::extcolorbufferfloat::COLOR_RENDERABLE_FORMATS
+        } else {
+            &[]
         }
-        type_
+    }
+
+    pub(crate) fn effective_type(&self, type_: u32) -> u32 {
+        if type_ != OESTextureHalfFloatConstants::HALF_FLOAT_OES {
+            return type_;
+        }
+        match self.webgl_version {
+            WebGLVersion::WebGL1 if self.supports_gl_extension("GL_OES_texture_half_float") => {
+                type_
+            },
+            // WebGL 2 runs on GL 3 or GLES 3, whose sized half-float formats take HALF_FLOAT.
+            WebGLVersion::WebGL1 | WebGLVersion::WebGL2 => glow::HALF_FLOAT,
+        }
     }
 
     pub(crate) fn is_gles(&self) -> bool {
         self.api_type == GlType::Gles
+    }
+
+    pub(crate) fn is_supported_for_version(&self, ext: &dyn WebGLExtensionWrapper) -> bool {
+        if let WebGLExtensionAvailability::Specific(version) = ext.availability() &&
+            self.webgl_version != version
+        {
+            return false;
+        }
+        ext.is_supported(self)
     }
 }
 

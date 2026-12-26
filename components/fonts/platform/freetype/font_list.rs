@@ -5,7 +5,6 @@
 use std::ffi::{CStr, CString};
 use std::ptr;
 
-use base::text::{UnicodeBlock, UnicodeBlockMethod};
 use fontconfig_sys::constants::{
     FC_FAMILY, FC_FILE, FC_FONTFORMAT, FC_INDEX, FC_SLANT, FC_SLANT_ITALIC, FC_SLANT_OBLIQUE,
     FC_WEIGHT, FC_WEIGHT_BOLD, FC_WEIGHT_EXTRABLACK, FC_WEIGHT_REGULAR, FC_WIDTH,
@@ -20,11 +19,13 @@ use fontconfig_sys::{
     FcPatternDestroy, FcPatternGetInteger, FcPatternGetString, FcResultMatch, FcSetSystem,
 };
 use fonts_traits::{FontTemplate, FontTemplateDescriptor, LocalFontIdentifier};
+use icu_locale_core::subtags::language;
 use libc::{c_char, c_int};
 use log::debug;
+use servo_base::text::{UnicodeBlock, UnicodeBlockMethod};
 use style::Atom;
 use style::values::computed::font::GenericFontFamily;
-use style::values::computed::{FontStretch, FontStyle, FontWeight};
+use style::values::computed::{FontStyle, FontWeight, FontWidth};
 use unicode_script::Script;
 
 use crate::font::map_platform_values_to_style_values;
@@ -36,7 +37,7 @@ use crate::{
 
 pub(crate) fn for_each_available_family<F>(mut callback: F)
 where
-    F: FnMut(String),
+    F: FnMut(&str),
 {
     unsafe {
         let config = FcConfigGetCurrent();
@@ -70,7 +71,7 @@ where
                         continue;
                     },
                 };
-                callback(family_name.to_owned());
+                callback(family_name);
                 v += 1;
             }
         }
@@ -86,17 +87,32 @@ where
         let mut font_set = FcConfigGetFonts(config, FcSetSystem);
         let font_set_array_ptr = &mut font_set;
         let pattern = FcPatternCreate();
-        assert!(!pattern.is_null());
-        let family_name_cstr: CString = CString::new(family_name).unwrap();
+        debug_assert!(!pattern.is_null());
+        if pattern.is_null() {
+            log::error!("Failed to create FcPattern");
+            return;
+        }
+
+        let Ok(family_name_cstr) = CString::new(family_name) else {
+            return;
+        };
         let ok = FcPatternAddString(
             pattern,
             FC_FAMILY.as_ptr() as *mut c_char,
             family_name_cstr.as_ptr() as *const FcChar8,
         );
-        assert_ne!(ok, 0);
+        debug_assert_ne!(ok, 0);
+        if ok == 0 {
+            log::error!("Failed to create FcPattern");
+            return;
+        }
 
         let object_set = FcObjectSetCreate();
-        assert!(!object_set.is_null());
+        debug_assert!(!object_set.is_null());
+        if object_set.is_null() {
+            log::error!("Failed to create FcObjectSet");
+            return;
+        }
 
         FcObjectSetAdd(object_set, FC_FILE.as_ptr() as *mut c_char);
         FcObjectSetAdd(object_set, FC_INDEX.as_ptr() as *mut c_char);
@@ -122,7 +138,7 @@ where
             let Some(weight) = font_weight_from_fontconfig_pattern(*font) else {
                 continue;
             };
-            let Some(stretch) = font_stretch_from_fontconfig_pattern(*font) else {
+            let Some(width) = font_width_from_fontconfig_pattern(*font) else {
                 continue;
             };
             let Some(style) = font_style_from_fontconfig_pattern(*font) else {
@@ -143,12 +159,11 @@ where
                 face_index: (index & 0xFFFF) as u16,
                 named_instance_index: (index >> 16) as u16,
             };
-            let descriptor = FontTemplateDescriptor::new(weight, stretch, style);
+            let descriptor = FontTemplateDescriptor::new(weight, width, style);
 
             callback(FontTemplate::new(
                 FontIdentifier::Local(local_font_identifier),
                 descriptor,
-                None,
                 None,
             ))
         }
@@ -173,13 +188,13 @@ pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'st
             // In Japanese typography, it is not common to use different fonts
             // for Kanji(Han), Hiragana, and Katakana within the same document.
             // We uniformly fallback to Japanese fonts when the document language is Japanese.
-            _ if options.lang == Some(String::from("ja")) => {
+            _ if options.language == language!("ja") => {
                 families.push("TakaoPGothic");
             },
             _ if matches!(
                 Script::from(options.character),
                 Script::Bopomofo | Script::Han
-            ) && options.lang != Some(String::from("ja")) =>
+            ) && options.language != language!("ja") =>
             {
                 families.push("WenQuanYi Micro Hei");
             },
@@ -209,17 +224,15 @@ pub(crate) fn default_system_generic_font_family(
     generic: GenericFontFamily,
 ) -> LowercaseFontFamilyName {
     let generic_string = match generic {
-        GenericFontFamily::None | GenericFontFamily::Serif => "serif",
-        GenericFontFamily::SansSerif => "sans-serif",
-        GenericFontFamily::Monospace => "monospace",
-        GenericFontFamily::Cursive => "cursive",
-        GenericFontFamily::Fantasy => "fantasy",
-        GenericFontFamily::SystemUi => "sans-serif",
+        GenericFontFamily::None | GenericFontFamily::Serif => c"serif",
+        GenericFontFamily::SansSerif => c"sans-serif",
+        GenericFontFamily::Monospace => c"monospace",
+        GenericFontFamily::Cursive => c"cursive",
+        GenericFontFamily::Fantasy => c"fantasy",
+        GenericFontFamily::SystemUi => c"sans-serif",
     };
 
-    let generic_name_c = CString::new(generic_string).unwrap();
-    let generic_name_ptr = generic_name_c.as_ptr();
-
+    let generic_name_ptr = generic_string.as_ptr();
     unsafe {
         let pattern = FcNameParse(generic_name_ptr as *mut FcChar8);
         FcConfigSubstitute(ptr::null_mut(), pattern, FcMatchPattern);
@@ -276,7 +289,7 @@ fn font_style_from_fontconfig_pattern(pattern: *mut FcPattern) -> Option<FontSty
     })
 }
 
-fn font_stretch_from_fontconfig_pattern(pattern: *mut FcPattern) -> Option<FontStretch> {
+fn font_width_from_fontconfig_pattern(pattern: *mut FcPattern) -> Option<FontWidth> {
     let mut width: c_int = 0;
     unsafe {
         if FcResultMatch != FcPatternGetInteger(pattern, FC_WIDTH.as_ptr(), 0, &mut width) {
@@ -296,7 +309,7 @@ fn font_stretch_from_fontconfig_pattern(pattern: *mut FcPattern) -> Option<FontS
     ];
 
     let mapped_width = map_platform_values_to_style_values(&mapping, width as f64);
-    Some(FontStretch::from_percentage(mapped_width as f32))
+    Some(FontWidth::from_percentage(mapped_width as f32))
 }
 
 fn font_weight_from_fontconfig_pattern(pattern: *mut FcPattern) -> Option<FontWeight> {

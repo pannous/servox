@@ -7,17 +7,21 @@ use euclid::{Scale, Size2D};
 use selectors::parser::{AncestorHashes, Selector};
 use servo_arc::Arc;
 use style::context::QuirksMode;
+use style::device::Device;
+use style::device::servo::{FontMetricsProvider, MediaData};
 use style::font_metrics::FontMetrics;
-use style::media_queries::{Device, MediaType};
+use style::media_queries::MediaType;
 use style::properties::style_structs::Font;
 use style::properties::{
     ComputedValues, Importance, PropertyDeclaration, PropertyDeclarationBlock, longhands,
 };
-use style::queries::values::PrefersColorScheme;
-use style::rule_tree::StyleSource;
+use style::queries::values::{
+    PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
+};
+use style::rule_tree::{RuleCascadeFlags, StyleSource};
 use style::selector_map::SelectorMap;
 use style::selector_parser::{SelectorImpl, SelectorParser};
-use style::servo::media_queries::FontMetricsProvider;
+use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::StyleRule;
 use style::stylist::{
@@ -85,7 +89,7 @@ fn get_mock_rules(css_selectors: &[&str]) -> (Vec<Vec<Rule>>, SharedRwLock) {
                             i as u32,
                             LayerId::root(),
                             ContainerConditionId::none(),
-                            /* in_starting_style = */ false,
+                            RuleCascadeFlags::empty(),
                             ScopeConditionId::none(),
                         )
                     })
@@ -165,9 +169,6 @@ fn test_revalidation_selectors() {
     .collect::<Vec<_>>();
 
     let reference = parse_selectors(&[
-        // ID selectors.
-        "#foo3 > span",
-        "#foo1 > span",
         // Attribute selectors.
         "div[foo]",
         "div:not([foo])",
@@ -199,10 +200,7 @@ fn test_revalidation_selectors() {
     .into_iter()
     .collect::<Vec<_>>();
 
-    assert_eq!(test.len(), reference.len());
-    for (t, r) in test.into_iter().zip(reference.into_iter()) {
-        assert_eq!(t, r)
-    }
+    assert_eq!(test, reference);
 }
 
 #[test]
@@ -253,13 +251,23 @@ fn test_insert() {
 fn mock_stylist() -> Stylist {
     let initial_style = ComputedValues::initial_values_with_font_override(Font::initial_values());
     let device = Device::new(
-        MediaType::screen(),
-        QuirksMode::NoQuirks,
-        Size2D::new(0f32, 0f32),
-        Scale::new(1.0),
-        Box::new(DummyMetricsProvider),
         initial_style,
-        PrefersColorScheme::Light,
+        Box::new(DummyMetricsProvider),
+        Box::from("Submit"),
+        (0, 0), /* document_random_hasher_key */
+        MediaData {
+            media_type: MediaType::screen(),
+            quirks_mode: QuirksMode::NoQuirks,
+            viewport_size: Size2D::new(0f32, 0f32),
+            device_size: Size2D::new(0f32, 0f32),
+            device_pixel_ratio: Scale::new(1.0),
+            prefers_color_scheme: PrefersColorScheme::Light,
+            prefers_contrast: PrefersContrast::NoPreference,
+            prefers_reduced_motion: PrefersReducedMotion::NoPreference,
+            prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
+            primary_pointer_capabilities: PointerCapabilities::default(),
+            all_pointer_capabilities: PointerCapabilities::default(),
+        },
     );
     Stylist::new(device, QuirksMode::NoQuirks)
 }

@@ -1,5 +1,15 @@
+function assert_numeric_type_equals(type, expectedType) {
+  const baseTypes = [
+    'length', 'angle', 'time', 'frequency', 'resolution', 'flex', 'percent'
+  ];
+  for (const baseType of baseTypes) {
+    assert_equals(type[baseType], expectedType[baseType], baseType);
+  }
+  assert_equals(type.percentHint, expectedType.percentHint);
+}
+
 function assert_color_channel_approx_equals(a, b) {
-  // Color is is limited to 32bit RGBA, thus channels are values within 0-255.
+  // Color is limited to 32bit RGBA, thus channels are values within 0-255.
   // Our epsilon needs to reflect this relatively limited precision.
   const EPSILON = 1/255;
 
@@ -40,9 +50,9 @@ function assert_color_channel_approx_equals(a, b) {
   }
 }
 
-// Compares two CSSStyleValues to check if they're the same type
-// and have the same attributes.
-function assert_style_value_equals(a, b) {
+// Compares two CSSStyleValues to check if they're the same type, have the same
+// attributes, and for CSSNumericValue objects, have the same numeric type.
+function assert_style_value_equals(a, b, epsilon) {
   if (a == null || b == null) {
     assert_equals(a, b);
     return;
@@ -58,7 +68,7 @@ function assert_style_value_equals(a, b) {
       assert_equals(a.value, b.value);
       break;
     case 'CSSUnitValue':
-      assert_approx_equals(a.value, b.value, 1e-6);
+      assert_approx_equals(a.value, b.value, epsilon ? epsilon : 1e-5);
       assert_equals(a.unit, b.unit);
       break;
     case 'CSSMathSum':
@@ -117,6 +127,15 @@ function assert_style_value_equals(a, b) {
     default:
       assert_equals(a, b);
       break;
+  }
+
+  // For numeric values, also verify that the numeric type is preserved.
+  // This is especially useful for parsing and reification tests, where the
+  // parsed or reified value is compared against an explicitly constructed
+  // object, and numeric type computation may follow a different code path from
+  // explicit object construction.
+  if (a instanceof CSSNumericValue) {
+    assert_numeric_type_equals(a.type(), b.type());
   }
 }
 

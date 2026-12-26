@@ -1,7 +1,7 @@
-# Command line arguments
+# Command line arguments  
 
-Moved to the Servo book:
+Moved to the Servo book:  
 
-- [Running servoshell](https://book.servo.org/running-servoshell.html)
-- Hacking on Servo
-  - [Running servoshell](https://book.servo.org/hacking/running-servoshell.html)
+- [Running servoshell](https://book.servo.org/trying/running-servoshell.html)  
+- Hacking on Servo  
+  - [Running servoshell](https://book.servo.org/building/building.html#running-servoshell)  

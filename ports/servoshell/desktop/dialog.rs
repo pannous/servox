@@ -2,30 +2,33 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::path::Path;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
-use egui::{
-    Area, Button, CornerRadius, Frame, Id, Modal, Order, RichText, Sense, Stroke, Vec2, pos2,
-};
-use egui_file_dialog::{DialogState, FileDialog as EguiFileDialog};
-use euclid::Length;
-use log::warn;
+use egui::{Button, CornerRadius, Id, Modal, RichText, Sense, Stroke, Vec2};
+use itertools::Either;
+use log::{error, warn};
+use rfd::AsyncFileDialog;
 use servo::{
-    AlertDialog, AuthenticationRequest, ColorPicker, ConfirmDialog, ContextMenu, ContextMenuItem,
-    DeviceIndependentPixel, EmbedderControlId, FilePicker, GenericSender, PermissionRequest,
-    PromptDialog, RgbColor, SelectElement, SelectElementOption, SelectElementOptionOrOptgroup,
-    SimpleDialog,
+    AlertDialog, AuthenticationRequest, BluetoothDeviceSelectionRequest, ColorPicker,
+    ConfirmDialog, ContextMenu, ContextMenuItem, DeviceIntRect, EmbedderControlId, FilePicker,
+    PermissionRequest, PromptDialog, RgbColor, SelectElement, SelectElementOption,
+    SelectElementOptionOrOptgroup, SimpleDialog,
 };
+use winit::window::Window as WinitWindow;
+
+use crate::desktop::event_loop::RepaintEventLoopWaker;
 
 /// The minimum width of many UI elements including dialog boxes and menus,
 /// for the sake of consistency.
 const MINIMUM_UI_ELEMENT_WIDTH: f32 = 150.0;
 
-#[allow(clippy::large_enum_variant)]
 pub enum Dialog {
     File {
-        dialog: EguiFileDialog,
+        future: Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>,
+        waker: Waker,
         maybe_picker: Option<FilePicker>,
     },
     Alert(Option<AlertDialog>),
@@ -41,47 +44,66 @@ pub enum Dialog {
         request: Option<PermissionRequest>,
     },
     SelectDevice {
-        devices: Vec<String>,
+        request: Option<BluetoothDeviceSelectionRequest>,
         selected_device_index: usize,
-        response_sender: GenericSender<Option<String>>,
     },
     SelectElement {
         maybe_prompt: Option<SelectElement>,
-        toolbar_offset: Length<f32, DeviceIndependentPixel>,
     },
     ColorPicker {
         current_color: egui::Color32,
         maybe_prompt: Option<ColorPicker>,
-        toolbar_offset: Length<f32, DeviceIndependentPixel>,
     },
     ContextMenu {
         menu: Option<ContextMenu>,
-        toolbar_offset: Length<f32, DeviceIndependentPixel>,
     },
 }
 
 impl Dialog {
-    pub fn new_file_dialog(file_picker: FilePicker) -> Self {
-        let mut dialog = EguiFileDialog::new();
+    pub fn new_file_dialog(
+        file_picker: FilePicker,
+        window: &WinitWindow,
+        waker: RepaintEventLoopWaker,
+    ) -> Self {
+        let mut dialog = AsyncFileDialog::new().set_parent(&window);
         if !file_picker.filter_patterns().is_empty() {
-            let filter_patterns = file_picker.filter_patterns().to_owned();
-            dialog = dialog
-                .add_file_filter(
-                    "All Supported Types",
-                    Arc::new(move |path: &Path| {
-                        path.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| {
-                                let ext = ext.to_lowercase();
-                                filter_patterns.iter().any(|pattern| ext == pattern.0)
-                            })
-                    }),
-                )
-                .default_file_filter("All Supported Types");
+            let filters: Vec<_> = file_picker
+                .filter_patterns()
+                .iter()
+                .map(|pattern| pattern.0.clone())
+                .collect();
+            dialog = dialog.add_filter("All Supported Types", &filters);
         }
 
+        // We need to call `pick_files` / pick_file` outside of the closure here
+        // in order to ensure they are called at least one time to trigger the
+        // dialog properly.
+        // `webkitdirectory` only allows selecting one folder.
+        let future = if file_picker.select_directory() {
+            Either::Right(Either::Left(dialog.pick_folder()))
+        } else if file_picker.allow_select_multiple() {
+            Either::Left(dialog.pick_files())
+        } else {
+            Either::Right(Either::Right(dialog.pick_file()))
+        };
+
+        let future = Box::pin(async move {
+            let handles = match future {
+                Either::Left(future) => future.await,
+                Either::Right(Either::Left(folder)) => folder.await.map(|handle| vec![handle]),
+                Either::Right(Either::Right(file)) => file.await.map(|handle| vec![handle]),
+            };
+            handles.map(|handles| {
+                handles
+                    .iter()
+                    .map(|handle| handle.path().to_owned())
+                    .collect::<Vec<_>>()
+            })
+        });
+
         Dialog::File {
-            dialog,
+            future,
+            waker: Waker::from(Arc::new(waker)),
             maybe_picker: Some(file_picker),
         }
     }
@@ -113,31 +135,20 @@ impl Dialog {
         }
     }
 
-    pub fn new_device_selection_dialog(
-        devices: Vec<String>,
-        response_sender: GenericSender<Option<String>>,
-    ) -> Self {
+    pub fn new_device_selection_dialog(request: BluetoothDeviceSelectionRequest) -> Self {
         Dialog::SelectDevice {
-            devices,
+            request: Some(request),
             selected_device_index: 0,
-            response_sender,
         }
     }
 
-    pub fn new_select_element_dialog(
-        prompt: SelectElement,
-        toolbar_offset: Length<f32, DeviceIndependentPixel>,
-    ) -> Self {
+    pub fn new_select_element_dialog(prompt: SelectElement) -> Self {
         Dialog::SelectElement {
             maybe_prompt: Some(prompt),
-            toolbar_offset,
         }
     }
 
-    pub fn new_color_picker_dialog(
-        prompt: ColorPicker,
-        toolbar_offset: Length<f32, DeviceIndependentPixel>,
-    ) -> Self {
+    pub fn new_color_picker_dialog(prompt: ColorPicker) -> Self {
         let current_color = prompt
             .current_color()
             .map(|color| egui::Color32::from_rgb(color.red, color.green, color.blue))
@@ -145,12 +156,11 @@ impl Dialog {
         Dialog::ColorPicker {
             current_color,
             maybe_prompt: Some(prompt),
-            toolbar_offset,
         }
     }
 
     /// Returns false if the dialog has been closed, or true otherwise.
-    pub fn update(&mut self, ctx: &egui::Context) -> bool {
+    pub fn update(&mut self, ctx: &egui::Context, webview_rect: egui::Rect) -> bool {
         enum DialogAction {
             Dismiss,
             Submit,
@@ -159,36 +169,24 @@ impl Dialog {
 
         match self {
             Dialog::File {
-                dialog,
+                future,
+                waker,
                 maybe_picker,
             } => {
-                let action = maybe_picker
-                    .as_mut()
-                    .map(|picker| {
-                        if *dialog.state() == DialogState::Closed {
-                            if picker.allow_select_multiple() {
-                                dialog.pick_multiple();
-                            } else {
-                                dialog.pick_file();
-                            }
-                        }
-
-                        let state = dialog.update(ctx).state();
-                        match state {
-                            DialogState::Open => DialogAction::Continue,
-                            DialogState::Picked(path) => {
-                                let paths = std::slice::from_ref(path);
-                                picker.select(paths);
+                let action = match maybe_picker.as_mut() {
+                    Some(picker) => {
+                        let mut context = Context::from_waker(waker);
+                        match future.as_mut().poll(&mut context) {
+                            Poll::Ready(Some(file_paths)) => {
+                                picker.select(&file_paths);
                                 DialogAction::Submit
                             },
-                            DialogState::PickedMultiple(paths) => {
-                                picker.select(paths);
-                                DialogAction::Submit
-                            },
-                            DialogState::Cancelled | DialogState::Closed => DialogAction::Dismiss,
+                            Poll::Ready(None) => DialogAction::Dismiss,
+                            Poll::Pending => DialogAction::Continue,
                         }
-                    })
-                    .unwrap_or(DialogAction::Dismiss);
+                    },
+                    None => DialogAction::Dismiss,
+                };
 
                 match action {
                     DialogAction::Dismiss => {
@@ -211,7 +209,7 @@ impl Dialog {
                 };
 
                 let mut is_open = true;
-                Modal::new("Alert".into()).show(ctx, |ui| {
+                Modal::new(Id::unique("Alert")).show(ctx, |ui| {
                     make_dialog_label(alert_dialog.message(), ui, None);
                     egui::Sides::new().show(
                         ui,
@@ -226,10 +224,8 @@ impl Dialog {
                     );
                 });
 
-                if !is_open {
-                    if let Some(alert_dialog) = maybe_alert_dialog.take() {
-                        alert_dialog.confirm();
-                    }
+                if !is_open && let Some(alert_dialog) = maybe_alert_dialog.take() {
+                    alert_dialog.confirm();
                 }
                 is_open
             },
@@ -239,7 +235,7 @@ impl Dialog {
                 };
 
                 let mut dialog_action = DialogAction::Continue;
-                Modal::new("Confirm".into()).show(ctx, |ui| {
+                Modal::new(Id::unique("Confirm")).show(ctx, |ui| {
                     make_dialog_label(confirm_dialog.message(), ui, None);
                     egui::Sides::new().show(
                         ui,
@@ -281,7 +277,7 @@ impl Dialog {
                 };
 
                 let mut dialog_action = DialogAction::Continue;
-                Modal::new("Prompt".into()).show(ctx, |ui| {
+                Modal::new(Id::unique("Prompt")).show(ctx, |ui| {
                     let mut prompt_text = prompt_dialog.current_value().to_owned();
                     make_dialog_label(prompt_dialog.message(), ui, Some(&mut prompt_text));
                     egui::Sides::new().show(
@@ -325,7 +321,7 @@ impl Dialog {
                 request,
             } => {
                 let mut is_open = true;
-                Modal::new("authentication".into()).show(ctx, |ui| {
+                Modal::new(Id::unique("authentication")).show(ctx, |ui| {
                     let mut frame = egui::Frame::default().inner_margin(10.0).begin(ui);
                     frame.content_ui.set_min_width(MINIMUM_UI_ELEMENT_WIDTH);
 
@@ -377,7 +373,7 @@ impl Dialog {
             },
             Dialog::Permission { message, request } => {
                 let mut is_open = true;
-                let modal = Modal::new("permission".into());
+                let modal = Modal::new(Id::unique("permission"));
                 modal.show(ctx, |ui| {
                     make_dialog_label(message, ui, None);
                     egui::Sides::new().show(
@@ -406,49 +402,66 @@ impl Dialog {
                 is_open
             },
             Dialog::SelectDevice {
-                devices,
+                request,
                 selected_device_index,
-                response_sender,
             } => {
                 let mut is_open = true;
-                let modal = Modal::new("device_picker".into());
+                let modal = Modal::new(Id::unique("device_picker"));
                 modal.show(ctx, |ui| {
-                    let mut frame = egui::Frame::default().inner_margin(10.0).begin(ui);
-                    frame.content_ui.set_min_width(MINIMUM_UI_ELEMENT_WIDTH);
+                    if let Some(request) = request {
+                        let mut frame = egui::Frame::default().inner_margin(10.0).begin(ui);
+                        frame.content_ui.set_min_width(MINIMUM_UI_ELEMENT_WIDTH);
 
-                    frame.content_ui.heading("Choose a Device");
-                    frame.content_ui.add_space(10.0);
+                        frame.content_ui.heading("Choose a Device");
+                        frame.content_ui.add_space(10.0);
 
-                    egui::ComboBox::from_label("")
-                        .selected_text(&devices[*selected_device_index + 1])
-                        .show_ui(&mut frame.content_ui, |ui| {
-                            for i in (0..devices.len() - 1).step_by(2) {
-                                let device_name = &devices[i + 1];
-                                ui.selectable_value(selected_device_index, i, device_name);
+                        let devices = request.devices();
+                        let combo_box =
+                            if let Some(selected_device) = devices.get(*selected_device_index) {
+                                egui::ComboBox::from_label("")
+                                    .selected_text(selected_device.name.clone())
+                            } else {
+                                egui::ComboBox::from_label("")
+                            };
+
+                        combo_box.show_ui(&mut frame.content_ui, |ui| {
+                            for (i, device) in devices.iter().enumerate() {
+                                ui.selectable_value(selected_device_index, i, device.name.clone());
                             }
                         });
 
-                    frame.end(ui);
+                        frame.end(ui);
+                    } else {
+                        error!("Unexpected: None SelectDevice while the dialog is open");
+                    }
 
                     egui::Sides::new().show(
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Ok").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            let ok_button = egui::Button::new("Ok");
+                            let has_selected_device = request.as_ref().is_some_and(|request| {
+                                request.devices().get(*selected_device_index).is_some()
+                            });
+                            if ui.add_enabled(has_selected_device, ok_button).clicked() ||
+                                (has_selected_device &&
+                                    ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
-                                if let Err(e) = response_sender
-                                    .send(Some(devices[*selected_device_index].clone()))
-                                {
-                                    warn!("Failed to send device selection: {}", e);
+                                let request =
+                                    request.take().expect("non-None until dialog is closed");
+                                let choice = &request.devices()[*selected_device_index].clone();
+                                if let Err(error) = request.pick_device(choice) {
+                                    warn!("Failed to send device selection: {error}");
                                 }
                                 is_open = false;
                             }
                             if ui.button("Cancel").clicked() ||
                                 ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
-                                if let Err(e) = response_sender.send(None) {
-                                    warn!("Failed to send cancellation: {}", e);
+                                let request =
+                                    request.take().expect("non-None until dialog is closed");
+                                if let Err(error) = request.cancel() {
+                                    warn!("Failed to send cancellation: {error}");
                                 }
                                 is_open = false;
                             }
@@ -457,33 +470,19 @@ impl Dialog {
                 });
                 is_open
             },
-            Dialog::SelectElement {
-                maybe_prompt,
-                toolbar_offset,
-            } => {
+            Dialog::SelectElement { maybe_prompt } => {
                 let Some(prompt) = maybe_prompt else {
-                    // Prompt was dismissed, so the dialog should be closed too.
                     return false;
                 };
-                let mut is_open = true;
-
-                let mut position = prompt.position();
-                position.min.y += toolbar_offset.0 as i32;
-                position.max.y += toolbar_offset.0 as i32;
-                let area = egui::Area::new(egui::Id::new("select-window"))
-                    .fixed_pos(egui::pos2(position.min.x as f32, position.max.y as f32));
-
-                let mut selected_option = prompt.selected_option();
-
+                let mut selected_options = prompt.selected_options();
                 fn display_option(
                     ui: &mut egui::Ui,
                     option: &SelectElementOption,
-                    selected_option: &mut Option<usize>,
-                    is_open: &mut bool,
+                    selected_options: &mut Vec<usize>,
                     in_group: bool,
+                    allow_multiple: bool,
                 ) {
-                    let is_checked =
-                        selected_option.is_some_and(|selected_index| selected_index == option.id);
+                    let is_checked = selected_options.contains(&option.id);
 
                     // TODO: Surely there's a better way to align text in a selectable label in egui.
                     let label_text = if in_group {
@@ -505,22 +504,38 @@ impl Dialog {
                         .inner;
 
                     if clickable_area.clicked() && !option.is_disabled {
-                        *selected_option = Some(option.id);
-                        *is_open = false;
+                        if allow_multiple {
+                            if let Some(position) =
+                                selected_options.iter().position(|id| *id == option.id)
+                            {
+                                selected_options.remove(position);
+                            } else {
+                                selected_options.push(option.id);
+                            }
+                        } else {
+                            selected_options.clear();
+                            selected_options.push(option.id);
+                        }
+                        if !allow_multiple {
+                            ui.close();
+                        }
                     }
 
                     if clickable_area.hovered() && option.is_disabled {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                     }
-
-                    if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
-                        *is_open = false;
-                    }
                 }
 
-                let modal = Modal::new("select_element_picker".into()).area(area);
-                let backdrop_response = modal
-                    .show(ctx, |ui| {
+                let rect = Self::webview_rect_to_egui_rect(ctx, webview_rect, prompt.position());
+                let is_open = show_popup(
+                    ctx,
+                    Id::unique("select-dropdown"),
+                    rect,
+                    rect.width(),
+                    |ui| {
+                        // Prevent menu options from wrapping.
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             for option_or_optgroup in prompt.options() {
                                 match &option_or_optgroup {
@@ -528,9 +543,9 @@ impl Dialog {
                                         display_option(
                                             ui,
                                             option,
-                                            &mut selected_option,
-                                            &mut is_open,
+                                            &mut selected_options,
                                             false,
+                                            prompt.allow_select_multiple(),
                                         );
                                     },
                                     SelectElementOptionOrOptgroup::Optgroup { label, options } => {
@@ -540,25 +555,19 @@ impl Dialog {
                                             display_option(
                                                 ui,
                                                 option,
-                                                &mut selected_option,
-                                                &mut is_open,
+                                                &mut selected_options,
                                                 true,
+                                                prompt.allow_select_multiple(),
                                             );
                                         }
                                     },
                                 }
                             }
                         });
-                    })
-                    .backdrop_response;
+                    },
+                );
 
-                // FIXME: Doesn't update until you move your mouse or press a key - why?
-                if backdrop_response.clicked() {
-                    is_open = false;
-                }
-
-                prompt.select(selected_option);
-
+                prompt.select(selected_options);
                 if !is_open {
                     maybe_prompt.take().unwrap().submit();
                 }
@@ -568,23 +577,18 @@ impl Dialog {
             Dialog::ColorPicker {
                 current_color,
                 maybe_prompt,
-                toolbar_offset,
             } => {
                 let Some(prompt) = maybe_prompt else {
-                    // Prompt was dismissed, so the dialog should be closed too.
                     return false;
                 };
-                let mut is_open = true;
 
-                let mut position = prompt.position();
-                position.min.y += toolbar_offset.0 as i32;
-                position.max.y += toolbar_offset.0 as i32;
-                let area = egui::Area::new(egui::Id::new("select-window"))
-                    .fixed_pos(egui::pos2(position.min.x as f32, position.max.y as f32));
-
-                let modal = Modal::new("select_element_picker".into()).area(area);
-                let backdrop_response = modal
-                    .show(ctx, |ui| {
+                let rect = Self::webview_rect_to_egui_rect(ctx, webview_rect, prompt.position());
+                let is_open = show_popup(
+                    ctx,
+                    Id::unique("color-picker"),
+                    rect,
+                    MINIMUM_UI_ELEMENT_WIDTH,
+                    |ui| {
                         egui::widgets::color_picker::color_picker_color32(
                             ui,
                             current_color,
@@ -596,11 +600,11 @@ impl Dialog {
                         if ui.button("Dismiss").clicked() ||
                             ui.input(|i| i.key_pressed(egui::Key::Escape))
                         {
-                            is_open = false;
+                            ui.close();
                             prompt.select(None);
                         }
                         if ui.button("Select").clicked() {
-                            is_open = false;
+                            ui.close();
                             let selected_color = RgbColor {
                                 red: current_color.r(),
                                 green: current_color.g(),
@@ -608,88 +612,81 @@ impl Dialog {
                             };
                             prompt.select(Some(selected_color));
                         }
-                    })
-                    .backdrop_response;
+                    },
+                );
 
-                // FIXME: Doesn't update until you move your mouse or press a key - why?
-                if backdrop_response.clicked() {
-                    is_open = false;
+                if !is_open {
+                    prompt.select(prompt.current_color());
                 }
-
                 is_open
             },
-            Dialog::ContextMenu {
-                menu,
-                toolbar_offset,
-            } => {
-                let mut is_open = true;
-                if let Some(context_menu) = menu {
-                    let mut selected_action = None;
-                    let mut position = context_menu.position();
-                    position.min.y += toolbar_offset.0 as i32;
-                    position.max.y += toolbar_offset.0 as i32;
+            Dialog::ContextMenu { menu } => {
+                let Some(context_menu) = menu else {
+                    return false;
+                };
+                let mut selected_action = None;
+                let rect =
+                    Self::webview_rect_to_egui_rect(ctx, webview_rect, context_menu.position());
+                let is_open = show_popup(
+                    ctx,
+                    Id::unique("context-menu"),
+                    rect,
+                    MINIMUM_UI_ELEMENT_WIDTH,
+                    |ui| {
+                        for item in context_menu.items() {
+                            match item {
+                                ContextMenuItem::Item {
+                                    label,
+                                    action,
+                                    enabled,
+                                } => {
+                                    let (color, sense) = match enabled {
+                                        true => (ui.visuals().strong_text_color(), Sense::click()),
+                                        false => (ui.visuals().weak_text_color(), Sense::empty()),
+                                    };
 
-                    let response = Area::new(Id::new("context_menu"))
-                        .fixed_pos(pos2(position.min.x as f32, position.min.y as f32))
-                        .order(Order::Foreground)
-                        .show(ctx, |ui| {
-                            Frame::popup(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(MINIMUM_UI_ELEMENT_WIDTH);
-                                for item in context_menu.items() {
-                                    match item {
-                                        ContextMenuItem::Item {
-                                            label,
-                                            action,
-                                            enabled,
-                                        } => {
-                                            let (color, sense) = match enabled {
-                                                true => (
-                                                    ui.visuals().strong_text_color(),
-                                                    Sense::click(),
-                                                ),
-                                                false => {
-                                                    (ui.visuals().weak_text_color(), Sense::empty())
-                                                },
-                                            };
+                                    {
+                                        let panel_fill = ui.visuals().panel_fill;
+                                        let style = ui.style_mut();
+                                        let widgets = &mut style.visuals.widgets;
 
-                                            ui.style_mut().visuals.widgets.inactive.weak_bg_fill =
-                                                ui.visuals().panel_fill;
-                                            ui.style_mut().visuals.widgets.inactive.bg_fill =
-                                                ui.visuals().panel_fill;
-                                            let button =
-                                                Button::new(RichText::new(label).color(color))
-                                                    .sense(sense)
-                                                    .corner_radius(CornerRadius::ZERO)
-                                                    .stroke(Stroke::NONE)
-                                                    .wrap_mode(egui::TextWrapMode::Extend)
-                                                    .min_size(Vec2 {
-                                                        x: MINIMUM_UI_ELEMENT_WIDTH,
-                                                        y: 0.0,
-                                                    });
+                                        widgets.inactive.weak_bg_fill = panel_fill;
+                                        widgets.inactive.bg_fill = panel_fill;
 
-                                            if ui.add(button).clicked() {
-                                                selected_action = Some(*action);
-                                                ui.close();
-                                            }
-                                        },
-                                        ContextMenuItem::Separator => {
-                                            ui.separator();
-                                        },
+                                        // Disable stroke for all button types in the menu.
+                                        widgets.active.bg_stroke = Stroke::NONE;
+                                        widgets.inactive.bg_stroke = Stroke::NONE;
+                                        widgets.hovered.bg_stroke = Stroke::NONE;
+                                        widgets.noninteractive.bg_stroke = Stroke::NONE;
                                     }
-                                }
-                            })
-                        });
 
-                    if response.response.clicked_elsewhere() {
-                        is_open = false;
-                    }
+                                    let button = Button::new(RichText::new(label).color(color))
+                                        .sense(sense)
+                                        .corner_radius(CornerRadius::ZERO)
+                                        .wrap_mode(egui::TextWrapMode::Extend)
+                                        .min_size(Vec2 {
+                                            x: MINIMUM_UI_ELEMENT_WIDTH,
+                                            y: 0.0,
+                                        });
 
-                    if let Some(action) = selected_action {
-                        if let Some(context_menu) = menu.take() {
-                            context_menu.select(action);
-                            return false;
+                                    if ui.add(button).clicked() {
+                                        selected_action = Some(*action);
+                                        ui.close();
+                                    }
+                                },
+                                ContextMenuItem::Separator => {
+                                    ui.separator();
+                                },
+                            }
                         }
-                    }
+                    },
+                );
+
+                if let Some(action) = selected_action &&
+                    let Some(context_menu) = menu.take()
+                {
+                    context_menu.select(action);
+                    return false;
                 }
                 is_open
             },
@@ -704,18 +701,26 @@ impl Dialog {
             Dialog::ColorPicker { maybe_prompt, .. } => {
                 maybe_prompt.as_ref().map(|element| element.id())
             },
+            Dialog::ContextMenu { menu, .. } => menu.as_ref().map(|menu| menu.id()),
             _ => None,
         }
     }
 
-    pub(crate) fn new_context_menu(
-        menu: ContextMenu,
-        toolbar_offset: Length<f32, DeviceIndependentPixel>,
-    ) -> Dialog {
-        Dialog::ContextMenu {
-            menu: Some(menu),
-            toolbar_offset,
-        }
+    pub(crate) fn new_context_menu(menu: ContextMenu) -> Dialog {
+        Dialog::ContextMenu { menu: Some(menu) }
+    }
+
+    fn webview_rect_to_egui_rect(
+        context: &egui::Context,
+        webview_rect: egui::Rect,
+        rect: DeviceIntRect,
+    ) -> egui::Rect {
+        let rect = rect.to_f32() / context.pixels_per_point();
+        egui::Rect::from_min_max(
+            egui::Pos2::new(rect.min.x, rect.min.y),
+            egui::Pos2::new(rect.max.x, rect.max.y),
+        )
+        .translate(webview_rect.min.to_vec2())
     }
 }
 
@@ -727,4 +732,25 @@ fn make_dialog_label(message: &str, ui: &mut egui::Ui, input_text: Option<&mut S
         frame.content_ui.text_edit_singleline(input_text);
     }
     frame.end(ui);
+}
+
+fn show_popup(
+    ctx: &egui::Context,
+    id: Id,
+    anchor: egui::Rect,
+    min_width: f32,
+    content: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut is_open = true;
+    egui::Popup::new(id, ctx.clone(), anchor, egui::LayerId::background())
+        .open_bool(&mut is_open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .align(egui::RectAlign::BOTTOM_START)
+        .align_alternatives(&[egui::RectAlign::TOP_START])
+        .width(min_width)
+        .show(|ui| {
+            ui.set_min_width(min_width);
+            content(ui);
+        });
+    is_open
 }

@@ -6,15 +6,15 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::time::Duration;
 
-use base::cross_process_instant::CrossProcessInstant;
-use compositing_traits::largest_contentful_paint_candidate::LargestContentfulPaintType;
 use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::time::{
     ProfilerCategory, ProfilerChan, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
     send_profile_data,
 };
 use script_traits::ProgressiveWebMetricType;
-use servo_config::opts;
+use servo_base::cross_process_instant::CrossProcessInstant;
+use servo_base::id::LCPCandidateID;
+use servo_config::opts::{self, DiagnosticsLoggingOption};
 use servo_url::ServoUrl;
 
 /// TODO make this configurable
@@ -53,17 +53,15 @@ fn set_metric(
         metric_time,
     );
 
-    // Print the metric to console if the print-pwm option was given.
-    if opts::get().print_pwm {
+    if opts::get()
+        .debug
+        .is_enabled(DiagnosticsLoggingOption::ProgressiveWebMetrics)
+    {
         let navigation_start = pwm
             .navigation_start()
             .unwrap_or_else(CrossProcessInstant::epoch);
-        println!(
-            "{:?} {:?} {:?}",
-            url,
-            metric_type,
-            (metric_time - navigation_start).as_seconds_f64()
-        );
+        let duration = (metric_time - navigation_start).as_seconds_f64();
+        println!("{url:?} {metric_type:?} {duration:?}s");
     }
 }
 
@@ -101,7 +99,6 @@ pub struct ProgressiveWebMetrics {
     ///
     /// See <https://www.w3.org/TR/largest-contentful-paint/>
     largest_contentful_paint: Cell<Option<CrossProcessInstant>>,
-    #[ignore_malloc_size_of = "can't measure channels"]
     time_profiler_chan: ProfilerChan,
     url: ServoUrl,
 }
@@ -208,22 +205,7 @@ impl ProgressiveWebMetrics {
         self.main_thread_available.get()
     }
 
-    pub fn set_performance_paint_metric(
-        &self,
-        paint_time: CrossProcessInstant,
-        first_reflow: bool,
-        metric_type: ProgressiveWebMetricType,
-    ) {
-        match metric_type {
-            ProgressiveWebMetricType::FirstPaint => self.set_first_paint(paint_time, first_reflow),
-            ProgressiveWebMetricType::FirstContentfulPaint => {
-                self.set_first_contentful_paint(paint_time, first_reflow)
-            },
-            _ => {},
-        }
-    }
-
-    fn set_first_paint(&self, paint_time: CrossProcessInstant, first_reflow: bool) {
+    pub fn set_first_paint(&self, paint_time: CrossProcessInstant, first_reflow: bool) {
         set_metric(
             self,
             Some(self.make_metadata(first_reflow)),
@@ -235,7 +217,7 @@ impl ProgressiveWebMetrics {
         );
     }
 
-    fn set_first_contentful_paint(&self, paint_time: CrossProcessInstant, first_reflow: bool) {
+    pub fn set_first_contentful_paint(&self, paint_time: CrossProcessInstant, first_reflow: bool) {
         set_metric(
             self,
             Some(self.make_metadata(first_reflow)),
@@ -249,14 +231,13 @@ impl ProgressiveWebMetrics {
 
     pub fn set_largest_contentful_paint(
         &self,
+        id: LCPCandidateID,
         paint_time: CrossProcessInstant,
-        area: usize,
-        lcp_type: LargestContentfulPaintType,
     ) {
         set_metric(
             self,
             Some(self.make_metadata(false)),
-            ProgressiveWebMetricType::LargestContentfulPaint { area, lcp_type },
+            ProgressiveWebMetricType::LargestContentfulPaint { id },
             ProfilerCategory::TimeToLargestContentfulPaint,
             &self.largest_contentful_paint,
             paint_time,
@@ -320,10 +301,12 @@ impl ProgressiveWebMetrics {
 
 #[cfg(test)]
 mod test {
+    use servo_base::generic_channel;
+
     use super::*;
 
     fn test_metrics() -> ProgressiveWebMetrics {
-        let (sender, _) = ipc_channel::ipc::channel().unwrap();
+        let (sender, _) = generic_channel::channel().unwrap();
         let profiler_chan = ProfilerChan(Some(sender));
         let mut metrics = ProgressiveWebMetrics::new(
             profiler_chan,

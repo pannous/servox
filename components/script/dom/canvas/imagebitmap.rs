@@ -3,31 +3,30 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, Ref};
-use std::rc::Rc;
 
-use base::id::{ImageBitmapId, ImageBitmapIndex};
-use constellation_traits::SerializableImageBitmap;
 use dom_struct::dom_struct;
 use euclid::default::{Point2D, Rect, Size2D};
-use pixels::{CorsStatus, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+use js::context::{JSContext, NoGC};
+use js::realm::CurrentRealm;
+use pixels::{DecodedRasterImage, Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use rustc_hash::FxHashMap;
+use script_bindings::cell::DomRefCell;
 use script_bindings::error::{Error, Fallible};
-use script_bindings::realms::{AlreadyInRealm, InRealm};
+use script_bindings::reflector::{Reflector, reflect_dom_object};
+use script_bindings::serializable::Serializable;
+use script_bindings::structuredclone::StructuredData;
+use servo_base::id::{ImageBitmapId, ImageBitmapIndex};
+use servo_constellation_traits::SerializableImageBitmap;
 
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
     ImageBitmapMethods, ImageBitmapOptions, ImageBitmapSource, ImageOrientation, PremultiplyAlpha,
     ResizeQuality,
 };
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
-use crate::dom::bindings::reflector::{Reflector, reflect_dom_object};
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::bindings::serializable::Serializable;
-use crate::dom::bindings::structuredclone::StructuredData;
 use crate::dom::bindings::transferable::Transferable;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::types::Promise;
-use crate::script_runtime::CanGc;
+use crate::dom::promise::{Promise, RootedPromise};
 
 #[dom_struct]
 pub(crate) struct ImageBitmap {
@@ -51,14 +50,14 @@ impl ImageBitmap {
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         bitmap_data: Snapshot,
-        can_gc: CanGc,
     ) -> DomRoot<ImageBitmap> {
         reflect_dom_object(
+            cx,
             Box::new(ImageBitmap::new_inherited(bitmap_data)),
             global,
-            can_gc,
         )
     }
 
@@ -275,7 +274,7 @@ impl ImageBitmap {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-createimagebitmap>
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn create_image_bitmap(
         global_scope: &GlobalScope,
         image: ImageBitmapSource,
@@ -284,24 +283,24 @@ impl ImageBitmap {
         sw: Option<i32>,
         sh: Option<i32>,
         options: &ImageBitmapOptions,
-        can_gc: CanGc,
-    ) -> Rc<Promise> {
-        let in_realm_proof = AlreadyInRealm::assert::<crate::DomTypeHolder>();
-        let p = Promise::new_in_current_realm(InRealm::Already(&in_realm_proof), can_gc);
+        realm: &mut CurrentRealm,
+        decode_image: impl Fn(&[u8]) -> Option<DecodedRasterImage>,
+    ) -> RootedPromise {
+        let p = Promise::new_in_realm(realm);
 
         // Step 1. If either sw or sh is given and is 0, then return a promise rejected with a RangeError.
         if sw.is_some_and(|w| w == 0) {
             p.reject_error(
-                Error::Range("'sw' must be a non-zero value".to_owned()),
-                can_gc,
+                realm,
+                Error::Range(c"'sw' must be a non-zero value".to_owned()),
             );
             return p;
         }
 
         if sh.is_some_and(|h| h == 0) {
             p.reject_error(
-                Error::Range("'sh' must be a non-zero value".to_owned()),
-                can_gc,
+                realm,
+                Error::Range(c"'sh' must be a non-zero value".to_owned()),
             );
             return p;
         }
@@ -309,44 +308,43 @@ impl ImageBitmap {
         // Step 2. If either options's resizeWidth or options's resizeHeight is present and is 0,
         // then return a promise rejected with an "InvalidStateError" DOMException.
         if options.resizeWidth.is_some_and(|w| w == 0) {
-            p.reject_error(Error::InvalidState(None), can_gc);
+            p.reject_error(realm, Error::InvalidState(None));
             return p;
         }
 
         if options.resizeHeight.is_some_and(|h| h == 0) {
-            p.reject_error(Error::InvalidState(None), can_gc);
+            p.reject_error(realm, Error::InvalidState(None));
             return p;
         }
 
         // The promise with image bitmap should be fulfilled on the bitmap task source.
         let fullfill_promise_on_bitmap_task_source =
-            |promise: &Rc<Promise>, image_bitmap: &ImageBitmap| {
-                let trusted_promise = TrustedPromise::new(promise.clone());
+            |promise: &RootedPromise, image_bitmap: &ImageBitmap| {
+                let trusted_promise = TrustedPromise::from(promise);
                 let trusted_image_bitmap = Trusted::new(image_bitmap);
 
                 global_scope.task_manager().bitmap_task_source().queue(
-                    task!(resolve_promise: move || {
-                        let promise = trusted_promise.root();
+                    task!(resolve_promise: move |cx| {
+                        let promise = trusted_promise.root(cx);
                         let image_bitmap = trusted_image_bitmap.root();
 
-                        promise.resolve_native(&image_bitmap, CanGc::note());
+                        promise.resolve_native(cx, &image_bitmap);
                     }),
                 );
             };
 
         // The promise with "InvalidStateError" DOMException should be rejected
         // on the bitmap task source.
-        let reject_promise_on_bitmap_task_source = |promise: &Rc<Promise>| {
-            let trusted_promise = TrustedPromise::new(promise.clone());
+        let reject_promise_on_bitmap_task_source = |promise: &RootedPromise| {
+            let trusted_promise = TrustedPromise::from(promise);
 
-            global_scope
-                .task_manager()
-                .bitmap_task_source()
-                .queue(task!(reject_promise: move || {
-                    let promise = trusted_promise.root();
+            global_scope.task_manager().bitmap_task_source().queue(
+                task!(reject_promise: move |cx| {
+                    let promise = trusted_promise.root(cx);
 
-                    promise.reject_error(Error::InvalidState(None), CanGc::note());
-                }));
+                    promise.reject_error(cx, Error::InvalidState(None));
+                }),
+            );
         };
 
         // Step 3. Check the usability of the image argument. If this throws an exception or returns bad,
@@ -356,14 +354,14 @@ impl ImageBitmap {
             ImageBitmapSource::HTMLImageElement(ref image) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if !image.is_usable().is_ok_and(|u| u) {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 }
 
                 // If no ImageBitmap object can be constructed, then the promise
                 // is rejected instead.
                 let Some(snapshot) = image.get_raster_image_data() else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
@@ -372,14 +370,14 @@ impl ImageBitmap {
                 let Some(bitmap_data) =
                     ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
                 else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
-                let image_bitmap = Self::new(global_scope, bitmap_data, can_gc);
+                let image_bitmap = Self::new(realm, global_scope, bitmap_data);
                 // Step 6.4. If image is not origin-clean, then set the origin-clean flag
                 // of imageBitmap's bitmap to false.
-                image_bitmap.set_origin_clean(image.same_origin(GlobalScope::entry().origin()));
+                image_bitmap.set_origin_clean(image.same_origin(&GlobalScope::entry().origin()));
 
                 // Step 6.5. Queue a global task, using the bitmap task source,
                 // to resolve promise with imageBitmap.
@@ -388,20 +386,20 @@ impl ImageBitmap {
             ImageBitmapSource::HTMLVideoElement(ref video) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if !video.is_usable() {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 }
 
                 // Step 6.1. If image's networkState attribute is NETWORK_EMPTY, then return
                 // a promise rejected with an "InvalidStateError" DOMException.
                 if video.is_network_state_empty() {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 }
 
                 // If no ImageBitmap object can be constructed, then the promise is rejected instead.
                 let Some(snapshot) = video.get_current_frame_data() else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
@@ -412,11 +410,11 @@ impl ImageBitmap {
                 let Some(bitmap_data) =
                     ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
                 else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
-                let image_bitmap = Self::new(global_scope, bitmap_data, can_gc);
+                let image_bitmap = Self::new(realm, global_scope, bitmap_data);
                 // Step 6.3. If image is not origin-clean, then set the origin-clean flag
                 // of imageBitmap's bitmap to false.
                 image_bitmap.set_origin_clean(video.origin_is_clean());
@@ -428,13 +426,13 @@ impl ImageBitmap {
             ImageBitmapSource::HTMLCanvasElement(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if canvas.get_size().is_empty() {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 }
 
                 // If no ImageBitmap object can be constructed, then the promise is rejected instead.
                 let Some(snapshot) = canvas.get_image_data() else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
@@ -443,11 +441,11 @@ impl ImageBitmap {
                 let Some(bitmap_data) =
                     ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
                 else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
-                let image_bitmap = Self::new(global_scope, bitmap_data, can_gc);
+                let image_bitmap = Self::new(realm, global_scope, bitmap_data);
                 // Step 6.2. Set the origin-clean flag of the imageBitmap's bitmap to the same value
                 // as the origin-clean flag of image's bitmap.
                 image_bitmap.set_origin_clean(canvas.origin_is_clean());
@@ -459,13 +457,13 @@ impl ImageBitmap {
             ImageBitmapSource::ImageBitmap(ref bitmap) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if bitmap.is_detached() {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 }
 
                 // If no ImageBitmap object can be constructed, then the promise is rejected instead.
                 let Some(snapshot) = bitmap.bitmap_data().clone() else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
@@ -474,11 +472,11 @@ impl ImageBitmap {
                 let Some(bitmap_data) =
                     ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
                 else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
-                let image_bitmap = Self::new(global_scope, bitmap_data, can_gc);
+                let image_bitmap = Self::new(realm, global_scope, bitmap_data);
                 // Step 6.2. Set the origin-clean flag of imageBitmap's bitmap to the same value
                 // as the origin-clean flag of image's bitmap.
                 image_bitmap.set_origin_clean(bitmap.origin_is_clean());
@@ -490,13 +488,13 @@ impl ImageBitmap {
             ImageBitmapSource::OffscreenCanvas(ref canvas) => {
                 // <https://html.spec.whatwg.org/multipage/#check-the-usability-of-the-image-argument>
                 if canvas.get_size().is_empty() {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 }
 
                 // If no ImageBitmap object can be constructed, then the promise is rejected instead.
                 let Some(snapshot) = canvas.get_image_data() else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
@@ -505,11 +503,11 @@ impl ImageBitmap {
                 let Some(bitmap_data) =
                     ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
                 else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
-                let image_bitmap = Self::new(global_scope, bitmap_data, can_gc);
+                let image_bitmap = Self::new(realm, global_scope, bitmap_data);
                 // Step 6.2. Set the origin-clean flag of the imageBitmap's bitmap to the same value
                 // as the origin-clean flag of image's bitmap.
                 image_bitmap.set_origin_clean(canvas.origin_is_clean());
@@ -537,14 +535,17 @@ impl ImageBitmap {
                 // (e.g., a vector graphic with no natural size), then queue
                 // a global task, using the bitmap task source, to reject promise
                 // with an "InvalidStateError" DOMException and abort these steps.
-                let Some(raster_image) = pixels::load_from_memory(&bytes, CorsStatus::Safe) else {
+                let Some(image) = decode_image(&bytes) else {
                     reject_promise_on_bitmap_task_source(&p);
                     return p;
                 };
 
                 // Step 6.4. Set imageBitmap's bitmap data to imageData, cropped
                 // to the source rectangle with formatting.
-                let snapshot = raster_image.as_snapshot();
+                let Ok(snapshot) = image.try_into() else {
+                    reject_promise_on_bitmap_task_source(&p);
+                    return p;
+                };
                 let Some(bitmap_data) =
                     ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
                 else {
@@ -552,7 +553,7 @@ impl ImageBitmap {
                     return p;
                 };
 
-                let image_bitmap = Self::new(global_scope, bitmap_data, can_gc);
+                let image_bitmap = Self::new(realm, global_scope, bitmap_data);
 
                 // Step 6.5. Queue a global task, using the bitmap task source,
                 // to resolve promise with imageBitmap.
@@ -562,8 +563,8 @@ impl ImageBitmap {
                 // Step 6.1. Let buffer be image's data attribute value's [[ViewedArrayBuffer]] internal slot.
                 // Step 6.2. If IsDetachedBuffer(buffer) is true, then return a promise rejected
                 // with an "InvalidStateError" DOMException.
-                if image_data.is_detached() {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                if image_data.is_detached(realm) {
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 }
 
@@ -575,7 +576,7 @@ impl ImageBitmap {
                     image_data.get_size().cast(),
                     SnapshotPixelFormat::RGBA,
                     alpha_mode,
-                    image_data.to_vec(),
+                    image_data.to_vec(realm.no_gc()),
                 );
 
                 // Step 6.3. Set imageBitmap's bitmap data to image's image data,
@@ -583,11 +584,11 @@ impl ImageBitmap {
                 let Some(bitmap_data) =
                     ImageBitmap::crop_and_transform_bitmap_data(snapshot, sx, sy, sw, sh, options)
                 else {
-                    p.reject_error(Error::InvalidState(None), can_gc);
+                    p.reject_error(realm, Error::InvalidState(None));
                     return p;
                 };
 
-                let image_bitmap = Self::new(global_scope, bitmap_data, can_gc);
+                let image_bitmap = Self::new(realm, global_scope, bitmap_data);
 
                 // Step 6.4. Queue a global task, using the bitmap task source,
                 // to resolve promise with imageBitmap.
@@ -596,7 +597,7 @@ impl ImageBitmap {
             ImageBitmapSource::CSSStyleValue(_) => {
                 // TODO: CSSStyleValue is not part of ImageBitmapSource
                 // <https://html.spec.whatwg.org/multipage/#imagebitmapsource>
-                p.reject_error(Error::NotSupported(None), can_gc);
+                p.reject_error(realm, Error::NotSupported(None));
             },
         }
 
@@ -605,12 +606,12 @@ impl ImageBitmap {
     }
 }
 
-impl Serializable for ImageBitmap {
+impl Serializable<crate::DomTypeHolder> for ImageBitmap {
     type Index = ImageBitmapIndex;
     type Data = SerializableImageBitmap;
 
     /// <https://html.spec.whatwg.org/multipage/#the-imagebitmap-interface:serialization-steps>
-    fn serialize(&self) -> Result<(ImageBitmapId, Self::Data), ()> {
+    fn serialize(&self, _no_gc: &NoGC) -> Result<(ImageBitmapId, Self::Data), ()> {
         // <https://html.spec.whatwg.org/multipage/#structuredserializeinternal>
         // Step 19.1. If value has a [[Detached]] internal slot whose value is
         // true, then throw a "DataCloneError" DOMException.
@@ -638,15 +639,15 @@ impl Serializable for ImageBitmap {
 
     /// <https://html.spec.whatwg.org/multipage/#the-imagebitmap-interface:deserialization-steps>
     fn deserialize(
+        cx: &mut JSContext,
         owner: &GlobalScope,
         serialized: Self::Data,
-        can_gc: CanGc,
     ) -> Result<DomRoot<Self>, ()> {
         // Step 1. Set value's bitmap data to serialized.[[BitmapData]].
         Ok(ImageBitmap::new(
+            cx,
             owner,
             serialized.bitmap_data.to_owned(),
-            can_gc,
         ))
     }
 
@@ -665,7 +666,7 @@ impl Transferable for ImageBitmap {
     type Data = SerializableImageBitmap;
 
     /// <https://html.spec.whatwg.org/multipage/#the-imagebitmap-interface:transfer-steps>
-    fn transfer(&self) -> Fallible<(ImageBitmapId, SerializableImageBitmap)> {
+    fn transfer(&self, cx: &mut JSContext) -> Fallible<(ImageBitmapId, SerializableImageBitmap)> {
         // <https://html.spec.whatwg.org/multipage/#structuredserializewithtransfer>
         // Step 5.2. If transferable has a [[Detached]] internal slot and
         // transferable.[[Detached]] is true, then throw a "DataCloneError"
@@ -680,14 +681,14 @@ impl Transferable for ImageBitmap {
             return Err(Error::DataClone(None));
         }
 
-        let Some(bitmap_data) = self.bitmap_data.borrow_mut().take() else {
+        let Some(bitmap_data) = self.bitmap_data.safe_borrow_mut(cx.no_gc()).take() else {
             return Err(Error::DataClone(None));
         };
 
         // Step 2. Set dataHolder.[[BitmapData]] to value's bitmap data.
         // Step 3. Unset value's bitmap data.
         let transferred = SerializableImageBitmap {
-            bitmap_data: bitmap_data.to_shared(),
+            bitmap_data: bitmap_data.into_shared(),
         };
 
         Ok((ImageBitmapId::new(), transferred))
@@ -695,15 +696,16 @@ impl Transferable for ImageBitmap {
 
     /// <https://html.spec.whatwg.org/multipage/#the-imagebitmap-interface:transfer-receiving-steps>
     fn transfer_receive(
+        cx: &mut JSContext,
         owner: &GlobalScope,
         _: ImageBitmapId,
         transferred: SerializableImageBitmap,
     ) -> Result<DomRoot<Self>, ()> {
         // Step 1. Set value's bitmap data to serialized.[[BitmapData]].
         Ok(ImageBitmap::new(
+            cx,
             owner,
             transferred.bitmap_data.to_owned(),
-            CanGc::note(),
         ))
     }
 

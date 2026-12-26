@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>CSS Mixins: CSSOM support</title>
+    <link rel="help" href="https://drafts.csswg.org/css-mixins/#cssom">
+    <script src="/resources/testharness.js"></script>
+    <script src="/resources/testharnessreport.js"></script>
+  </head>
+  <body>
+    <style id=style1>
+      @mixin --m1() {
+        color: green;
+        & {
+          --foo: bar;
+        }
+      }
+    </style>
+    <script>
+      test(() => {
+        let ss = style1.sheet;
+        assert_equals(ss.cssRules.length, 1);
+        assert_equals(ss.cssRules[0].cssText,
+`@mixin --m1 {
+  color: green;
+  & { --foo: bar; }
+}`);
+       }, 'serialization of @mixin');
+    </script>
+
+
+    <style id=style2>
+       #foo {
+         @apply --m1;
+       }
+    </style>
+    <script>
+      test(() => {
+        let ss = style2.sheet;
+        assert_equals(ss.cssRules[0].cssText,
+`#foo {
+  @apply --m1;
+}`);
+      }, 'serialization of rule with @apply');
+    </script>
+
+
+    <style id=style3>
+      @mixin --m2() {
+        @contents
+      }
+    </style>
+    <script>
+      test(() => {
+        let ss = style3.sheet;
+        assert_equals(ss.cssRules[0].cssText,
+`@mixin --m2 {
+  @contents;
+}`);
+      }, 'serialization of @mixin with @contents');
+    </script>
+
+
+    <style id=style4>
+      #foo {
+        color: red;
+        @apply --m2 { color: green; }
+      }
+    </style>
+    <script>
+      test(() => {
+        let ss = style4.sheet;
+        assert_equals(ss.cssRules[0].cssText,
+`#foo {
+  color: red;
+  @apply --m2 { color: green; }
+}`);
+        }, 'serialization of rule with @apply and contents argument');
+    </script>
+
+
+    <style id=style5>
+    </style>
+    <script>
+      test(() => {
+        assert_throws_dom('SyntaxError', () => {
+          let ss = style5.sheet;
+          ss.insertRule('@apply --m1();');
+        });
+      }, '@apply is not legal at top level');
+    </script>
+
+
+    <style id=style6>
+      @mixin --m3(--arg type(<length>): 1em, --other-arg) {
+        margin-left: var(--arg);
+      }
+    </style>
+    <script>
+      test(() => {
+        let ss = style6.sheet;
+        assert_equals(ss.cssRules[0].cssText,
+`@mixin --m3(--arg <length>: 1em, --other-arg) {
+  margin-left: var(--arg);
+}`);
+      }, 'serialization of @mixin with parameters');
+    </script>
+
+
+    <style id=style7>
+      @mixin --m4 {
+        color: green;
+      }
+    </style>
+    <script>
+      test(() => {
+        let ss = style7.sheet;
+        assert_equals(ss.cssRules[0].cssText,
+`@mixin --m4 {
+  color: green;
+}`);
+      }, 'serialization of @mixin defined without a parameter list');
+    </script>
+
+
+    <style id=style8>
+      @mixin --m5() {
+        color: green;
+      }
+      #foo {
+        @apply --m5 { }
+      }
+    </style>
+    <script>
+      test(() => {
+        let ss = style8.sheet;
+        assert_equals(ss.cssRules[1].cssText,
+`#foo {
+  @apply --m5 { }
+}`);
+      }, 'serialization of @apply with an empty contents block');
+    </script>
+    <script>
+      for (const parameters of [
+        '--untyped',
+        '--typed <length>',
+        '--union type(<length> | auto): 10px',
+        '--default: var(--color, red)',
+        '--braces: {color: red}',
+        '--empty: ',
+        '--escaped\\ name: red',
+        '--first <length>: 1em, --second, --third: blue',
+      ]) {
+        test(() => {
+          const sheet = new CSSStyleSheet();
+          sheet.replaceSync(
+              '@function --f(' + parameters + ') { } ' +
+              '@mixin --m(' + parameters + ') { }');
+          assert_equals(sheet.cssRules.length, 2);
+          const functionText = '@function --f(' + parameters + ') { }';
+          const mixinText = '@mixin --m(' + parameters + ') {\n}';
+          assert_equals(sheet.cssRules[0].cssText, functionText);
+          assert_equals(sheet.cssRules[1].cssText, mixinText);
+          sheet.replaceSync(functionText + '\n' + mixinText);
+          assert_equals(sheet.cssRules.length, 2);
+          assert_equals(sheet.cssRules[0].cssText, functionText);
+          assert_equals(sheet.cssRules[1].cssText, mixinText);
+        }, '@function and @mixin serialize parameters consistently: ' +
+           parameters);
+      }
+
+      test(() => {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('#foo { @apply --m1(red, var(--shade)); }');
+        assert_equals(sheet.cssRules[0].cssRules[0].cssText,
+                      '@apply --m1(red, var(--shade));');
+      }, 'serialization of @apply preserves arguments');
+
+      test(() => {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('#foo { @apply --m1({red, blue}); }');
+        assert_equals(sheet.cssRules[0].cssRules[0].cssText,
+                      '@apply --m1({ red, blue });');
+      }, 'serialization of @apply preserves an argument containing a comma');
+
+      for (const [argument, expected] of [
+        ['{--custom: red}', '{ --custom: red }'],
+        ['{{color: red}}', '{ {color: red} }'],
+        ['var(--shade, red)', 'var(--shade, red)'],
+        ["'red'", "'red'"],
+        ['"red', '"red"'],
+        ["'red", '"red"'],
+        ['"red\\"', '"red\\""'],
+        ['"red\\', '"red"'],
+        ["'red\\", '"red"'],
+        ['red\\\\', 'red\\\\'],
+        ['url(https://example.test/red', 'url(https\\:\\/\\/example\\.test\\/red)'],
+        ['url(red\\)', 'url(red\\))'],
+        ['var(--shade, [red', 'var(--shade, [red])'],
+        ['{red, var(--shade, [blue', '{ red, var(--shade, [blue]) }'],
+        ['{{color: red', '{ {color: red} }'],
+        ['red/* comment', 'red'],
+        ['var(--shade, red/* comment', 'var(--shade, red/* comment*/)'],
+        ['red\\', 'red\uFFFD'],
+      ]) {
+        test(() => {
+          const sheet = new CSSStyleSheet();
+          sheet.replaceSync('#foo { @apply --m1(' + argument);
+          const serialized = sheet.cssRules[0].cssRules[0].cssText;
+          assert_equals(serialized, '@apply --m1(' + expected + ');');
+          sheet.replaceSync('#foo { ' + serialized + ' @apply --sentinel; }');
+          assert_equals(sheet.cssRules[0].cssRules.length, 2);
+          assert_equals(sheet.cssRules[0].cssRules[0].cssText, serialized);
+          assert_equals(sheet.cssRules[0].cssRules[1].cssText,
+                        '@apply --sentinel;');
+        }, 'serialization of @apply round-trips argument ' +
+           JSON.stringify(argument));
+      }
+
+      test(() => {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('@mixin --fallback { @contents { color: green; } }');
+        assert_true(sheet.cssRules[0].cssText.includes(
+                        '@contents { color: green; }'));
+      }, 'serialization of @contents preserves fallback declarations');
+    </script>
+  </body>
+</html>

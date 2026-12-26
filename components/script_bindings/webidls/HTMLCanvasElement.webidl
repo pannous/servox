@@ -5,9 +5,14 @@
 // https://html.spec.whatwg.org/multipage/#htmlcanvaselement
 typedef (CanvasRenderingContext2D
   or ImageBitmapRenderingContext
+  // skip-unless CARGO_FEATURE_WEBGL begin
   or WebGLRenderingContext
   or WebGL2RenderingContext
-  or GPUCanvasContext) RenderingContext;
+  // skip-unless CARGO_FEATURE_WEBGL end
+  // skip-unless CARGO_FEATURE_WEBGPU begin
+  or GPUCanvasContext
+  // skip-unless CARGO_FEATURE_WEBGPU end
+) RenderingContext;
 
 [Exposed=Window]
 interface HTMLCanvasElement : HTMLElement {

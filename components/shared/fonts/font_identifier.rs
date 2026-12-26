@@ -6,23 +6,25 @@ use malloc_size_of_derive::MallocSizeOf;
 pub use platform::LocalFontIdentifier;
 use serde::{Deserialize, Serialize};
 use servo_url::ServoUrl;
+use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
 pub enum FontIdentifier {
     Local(LocalFontIdentifier),
     Web(ServoUrl),
+    ArrayBuffer(Uuid),
 }
 
 impl FontIdentifier {
     pub fn index(&self) -> u32 {
         match *self {
             Self::Local(ref local_font_identifier) => local_font_identifier.index(),
-            Self::Web(_) => 0,
+            Self::Web(_) | Self::ArrayBuffer(_) => 0,
         }
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod platform {
     use std::fs::File;
     use std::path::{Path, PathBuf};
@@ -68,10 +70,9 @@ mod platform {
         pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
             let file = File::open(Path::new(&*self.path)).ok()?;
             let mmap = unsafe { Mmap::map(&file).ok()? };
-            let data = FontData::from_bytes(&mmap);
 
             Some(FontDataAndIndex {
-                data,
+                data: FontData::from_mmap(mmap),
                 index: self.face_index as u32,
             })
         }
@@ -136,7 +137,7 @@ mod platform {
             let index = ttc_index_from_postscript_name(file_ref, &self.postscript_name);
 
             Some(FontDataAndIndex {
-                data: FontData::from_bytes(&mmap),
+                data: FontData::from_mmap(mmap),
                 index,
             })
         }
@@ -228,7 +229,6 @@ mod platform {
                 .and_then(|files| files.first().cloned())
                 .expect("Could not get FontFace files")
                 .font_file_path()
-                .ok()
                 .expect("Could not get FontFace files path");
             NativeFontHandle {
                 path,

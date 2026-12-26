@@ -6,27 +6,28 @@
 # <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 # option. This file may not be copied, modified, or distributed
 # except according to those terms.
-import pathlib
-import subprocess
-import tempfile
-from os import PathLike
 import hashlib
+import functools
+import json
 import os
 import os.path
+import pathlib
 import shutil
 import stat
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import zipfile
-from subprocess import CompletedProcess
-from zipfile import ZipInfo
-from typing import Union, Any, Optional
 from collections.abc import Callable
-
 from io import BufferedIOBase, BytesIO
+from os import PathLike
 from socket import error as socket_error
+from subprocess import CompletedProcess
+from typing import Any, Optional, Union
+from zipfile import ZipInfo
 
 SCRIPT_PATH = os.path.abspath(os.path.dirname(__file__))
 SERVO_ROOT = os.path.abspath(os.path.join(SCRIPT_PATH, "..", ".."))
@@ -214,8 +215,15 @@ def prepend_paths_to_env(env: dict[str, str], key: str, paths: Union[str, list[s
     env[key] = new_value
 
 
+@functools.cache
 def get_target_dir() -> str:
-    return os.environ.get("CARGO_TARGET_DIR", os.path.join(SERVO_ROOT, "target"))
+    """The target directory that cargo uses, which users can set in the environment or a cargo config."""
+    if "CARGO_TARGET_DIR" in os.environ:
+        return os.environ["CARGO_TARGET_DIR"]
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=SERVO_ROOT, text=True
+    )
+    return json.loads(metadata)["target_directory"]
 
 
 class HarmonyDeviceConnector:

@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use canvas_traits::gl_enums;
 use serde::{Deserialize, Serialize};
+use servo_canvas_traits::gl_enums;
 
 use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants as constants;
 
@@ -24,7 +24,18 @@ gl_enums! {
 
 impl TexImageTarget {
     pub(crate) fn is_cubic(&self) -> bool {
-        !matches!(*self, TexImageTarget::Texture2D)
+        match self {
+            TexImageTarget::CubeMap |
+            TexImageTarget::CubeMapPositiveX |
+            TexImageTarget::CubeMapNegativeX |
+            TexImageTarget::CubeMapPositiveY |
+            TexImageTarget::CubeMapNegativeY |
+            TexImageTarget::CubeMapPositiveZ |
+            TexImageTarget::CubeMapNegativeZ => true,
+            TexImageTarget::Texture2D |
+            TexImageTarget::Texture2DArray |
+            TexImageTarget::Texture3D => false,
+        }
     }
 
     pub(crate) fn dimensions(self) -> u8 {

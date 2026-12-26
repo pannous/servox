@@ -2,21 +2,21 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use canvas_traits::canvas::{FillOrStrokeStyle, RepetitionStyle, SurfaceStyle};
 use dom_struct::dom_struct;
 use euclid::default::{Size2D, Transform2D};
+use js::context::JSContext;
 use pixels::{SharedSnapshot, Snapshot};
+use script_bindings::cell::DomRefCell;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
+use servo_canvas_traits::canvas::{FillOrStrokeStyle, RepetitionStyle, SurfaceStyle};
 
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::CanvasPatternMethods;
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::error::ErrorResult;
-use crate::dom::bindings::reflector::{Reflector, reflect_dom_object};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::canvasgradient::ToFillOrStrokeStyle;
 use crate::dom::dommatrixreadonly::dommatrix2dinit_to_matrix;
 use crate::dom::globalscope::GlobalScope;
-use crate::script_runtime::CanGc;
 
 /// <https://html.spec.whatwg.org/multipage/#canvaspattern>
 #[dom_struct]
@@ -49,7 +49,7 @@ impl CanvasPattern {
 
         CanvasPattern {
             reflector_: Reflector::new(),
-            surface_data: surface_data.to_shared(),
+            surface_data: surface_data.into_shared(),
             surface_size,
             repeat_x: x,
             repeat_y: y,
@@ -58,14 +58,15 @@ impl CanvasPattern {
         }
     }
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         surface_data: Snapshot,
         surface_size: Size2D<u32>,
         repeat: RepetitionStyle,
         origin_clean: bool,
-        can_gc: CanGc,
     ) -> DomRoot<CanvasPattern> {
         reflect_dom_object(
+            cx,
             Box::new(CanvasPattern::new_inherited(
                 surface_data,
                 surface_size,
@@ -73,7 +74,6 @@ impl CanvasPattern {
                 origin_clean,
             )),
             global,
-            can_gc,
         )
     }
     pub(crate) fn origin_is_clean(&self) -> bool {

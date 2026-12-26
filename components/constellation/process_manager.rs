@@ -7,6 +7,7 @@ use std::process::Child;
 use crossbeam_channel::{Receiver, Select};
 use log::{debug, warn};
 use profile_traits::mem::{ProfilerChan, ProfilerMsg};
+use servo_base::generic_channel::SendError;
 
 pub enum Process {
     Unsandboxed(Child),
@@ -34,7 +35,7 @@ impl Process {
     }
 }
 
-type ProcessReceiver = Receiver<Result<(), ipc_channel::Error>>;
+type ProcessReceiver = Receiver<Result<(), SendError>>;
 
 pub(crate) struct ProcessManager {
     processes: Vec<(Process, ProcessReceiver)>,
@@ -65,8 +66,13 @@ impl ProcessManager {
         receiver
     }
 
+    #[servo_tracing::instrument(skip_all)]
     pub fn remove(&mut self, index: usize) {
-        let (mut process, _) = self.processes.swap_remove(index);
+        let (process, _) = self.processes.swap_remove(index);
+        self.reap(process);
+    }
+
+    pub(crate) fn reap(&self, mut process: Process) {
         debug!("Removing process pid={}", process.pid());
         // Unregister this process system memory profiler
         self.mem_profiler_chan

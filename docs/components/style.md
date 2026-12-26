@@ -1,6 +1,6 @@
-# Servo's style system overview
+# Servo's style system overview  
 
-Moved to the Servo book:
+Moved to the Servo book:  
 
-- Servo’s architecture
-  - [Style](https://book.servo.org/architecture/style.html)
+- Servo’s architecture  
+  - [Style](https://book.servo.org/design-documentation/style.html)  

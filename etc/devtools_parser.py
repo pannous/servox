@@ -15,7 +15,7 @@
 # Linux (Debian based):       apt install tshark
 # Linux (Arch based):         pacman -Sy wireshark-cli
 # MacOS (With homebrew):      brew install --cask wireshark
-# Windows (With chocolatey):  choco install wireshark
+# Windows (With winget):      winget install --exact WiresharkFoundation.Wireshark
 #
 # To use it, launch Servo or Firefox in devtools mode:
 #
@@ -40,7 +40,7 @@ import json
 import signal
 import sys
 from argparse import ArgumentParser
-from subprocess import Popen, PIPE
+from subprocess import PIPE, Popen
 
 try:
     from termcolor import colored

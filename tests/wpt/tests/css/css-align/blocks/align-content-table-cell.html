@@ -5,7 +5,7 @@
 
 <style>
 @import "/fonts/ahem.css";
-body {
+#target, #ref {
   font: 10px/1 Ahem;
 }
 
@@ -35,9 +35,6 @@ td:nth-child(2) {
   vertical-align: bottom;
   height: 10px;
 }
-.valign-baseline td {
-  vertical-align: baseline;
-}
 
 .alignc-start td {
   align-content: start;
@@ -56,9 +53,6 @@ td:nth-child(2) {
   align-content: unsafe end;
   height: 10px;
 }
-.alignc-baseline td {
-  align-content: baseline;
-}
 
 .alignc-safe-center td {
   align-content: safe center;
@@ -76,7 +70,7 @@ td:nth-child(2) {
 }
 </style>
 
-<table border="0" id="ref" class="valign-baseline">
+<table border="0" id="ref" class="valign-top">
 <tr>
 <td><div class="content1">first<br>second</div></td>
 <td><div class="content2">first<br>second</div></td>
@@ -84,7 +78,7 @@ td:nth-child(2) {
 </tr>
 </table>
 
-<table border="0" id="target" class="alignc-baseline">
+<table border="0" id="target" class="alignc-start">
 <tr>
 <td><div class="content1">first<br>second</div></td>
 <td><div class="content2">first<br>second</div></td>
@@ -110,14 +104,16 @@ const TALL = 50;
 const SHORT = 40;
 const C1HEIGHT = 10 * 2;
 
-test(() => {
+promise_setup(() => document.fonts.ready);
+
+promise_test(async () => {
   ref.className = 'valign-top';
   target.className = 'alignc-start';
   testEquivalence(target, ref);
   assert_equals(target.querySelector('.content1').offsetTop, 0);
 }, 'vertical-align:top and align-content:start are equivalent');
 
-test(() => {
+promise_test(async () => {
   ref.className = 'valign-middle';
   target.className = 'alignc-center';
   testEquivalence(target, ref);
@@ -129,7 +125,7 @@ test(() => {
   assert_equals(target.querySelector('.content1').offsetTop, (SHORT - C1HEIGHT) / 2);
 }, 'vertical-align:middle and `align-content:unsafe center` are equivalent');
 
-test(() => {
+promise_test(async () => {
   ref.className = 'valign-bottom';
   target.className = 'alignc-end';
   testEquivalence(target, ref);
@@ -141,33 +137,27 @@ test(() => {
   assert_equals(target.querySelector('.content1').offsetTop, SHORT - C1HEIGHT);
 }, 'vertical-align:bottom and `align-content:unsafe end` are equivalent');
 
-test(() => {
-  ref.className = 'valign-baseline';
-  target.className = 'alignc-baseline';
-  testEquivalence(target, ref);
-}, 'vertical-align:baseline and align-content:baseline are equivalent');
-
-test(() => {
+promise_test(async () => {
   ref.className = 'valign-middle';
   target.className = 'alignc-safe-center';
   testEquivalence(target, ref);
   assert_equals(target.querySelector('.content1').offsetTop, (TALL - C1HEIGHT) / 2);
 }, 'vertical-align:middle and `align-content:safe center` are equivalent if the container is tall');
 
-test(() => {
+promise_test(async () => {
   ref.className = 'valign-bottom';
   target.className = 'alignc-safe-end';
   testEquivalence(target, ref);
   assert_equals(target.querySelector('.content1').offsetTop, TALL - C1HEIGHT);
 }, 'vertical-align:bottom and `align-content:safe end` are equivalent if the container is tall');
 
-test(() => {
+promise_test(async () => {
   ref.className = 'alignc-center-short';
   target.className = 'alignc-safe-center-short';
   testEquivalence(target, ref);
 }, '`align-content:safe center` is equivalent to `unsafe center` even if the specified `height` is short');
 
-test(() => {
+promise_test(async () => {
   ref.className = 'alignc-end-short';
   target.className = 'alignc-safe-end-short';
 }, '`align-content:safe end` is equivalent to `unsafe end` even if the specified `height` is short');

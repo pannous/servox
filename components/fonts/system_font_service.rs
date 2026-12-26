@@ -8,23 +8,25 @@ use std::collections::HashMap;
 use std::thread;
 
 use app_units::Au;
-use base::id::PainterId;
-use compositing_traits::CrossProcessPaintApi;
 use fonts_traits::{
     FontDescriptor, FontIdentifier, FontTemplate, FontTemplateRef, LowercaseFontFamilyName,
     SystemFontServiceMessage, SystemFontServiceProxySender,
 };
-use ipc_channel::ipc::{self, IpcReceiver};
 use malloc_size_of::MallocSizeOf as MallocSizeOfTrait;
 use malloc_size_of_derive::MallocSizeOf;
+use paint_api::CrossProcessPaintApi;
 use profile_traits::mem::{
     ProcessReports, ProfilerChan, Report, ReportKind, ReportsChan, perform_memory_report,
 };
 use profile_traits::path;
 use rustc_hash::FxHashMap;
+use servo_base::generic_channel::{self, GenericReceiver};
+use servo_base::id::PainterId;
 use servo_config::pref;
 use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
-use webrender_api::{FontInstanceFlags, FontInstanceKey, FontKey, FontVariation};
+use webrender_api::{
+    FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
+};
 
 use crate::font_store::FontStore;
 use crate::platform::font_list::{
@@ -48,7 +50,8 @@ struct FontInstancesMapKey {
     pt_size: Au,
     variations: Vec<FontVariation>,
     painter_id: PainterId,
-    flags: FontInstanceFlags,
+    font_instance_options: FontInstanceOptions,
+    font_instance_platform_options: FontInstancePlatformOptions,
 }
 
 /// The system font service. There is one of these for every Servo instance. This is a thread,
@@ -56,7 +59,7 @@ struct FontInstancesMapKey {
 /// them, and ensuring that only one copy of system font data is loaded at a time.
 #[derive(MallocSizeOf)]
 pub struct SystemFontService {
-    port: IpcReceiver<SystemFontServiceMessage>,
+    port: GenericReceiver<SystemFontServiceMessage>,
     local_families: FontStore,
     paint_api: CrossProcessPaintApi,
     // keys already have the IdNamespace for webrender
@@ -83,13 +86,12 @@ impl SystemFontService {
         paint_api: CrossProcessPaintApi,
         memory_profiler_sender: ProfilerChan,
     ) -> SystemFontServiceProxySender {
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let memory_reporter_sender = sender.clone();
 
         thread::Builder::new()
             .name("SystemFontService".to_owned())
             .spawn(move || {
-                #[allow(clippy::default_constructed_unit_structs)]
                 let mut cache = SystemFontService {
                     port: receiver,
                     local_families: Default::default(),
@@ -133,13 +135,19 @@ impl SystemFontService {
                     painter_id,
                     identifier,
                     pt_size,
-                    flags,
+                    font_instance_options,
+                    font_instance_platform_options,
                     variations,
                     result,
                 ) => {
-                    let _ = result.send(
-                        self.get_font_instance(painter_id, identifier, pt_size, flags, variations),
-                    );
+                    let _ = result.send(self.get_font_instance(
+                        painter_id,
+                        identifier,
+                        pt_size,
+                        font_instance_options,
+                        font_instance_platform_options,
+                        variations,
+                    ));
                 },
                 SystemFontServiceMessage::GetFontKey(painter_id, result_sender) => {
                     self.fetch_font_keys_if_needed(painter_id);
@@ -227,7 +235,7 @@ impl SystemFontService {
         for_each_available_family(|family_name| {
             self.local_families
                 .families
-                .entry(family_name.as_str().into())
+                .entry(family_name.into())
                 .or_default();
         });
     }
@@ -262,7 +270,8 @@ impl SystemFontService {
         painter_id: PainterId,
         identifier: FontIdentifier,
         pt_size: Au,
-        flags: FontInstanceFlags,
+        font_instance_options: FontInstanceOptions,
+        font_instance_platform_options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
     ) -> FontInstanceKey {
         self.fetch_font_keys_if_needed(painter_id);
@@ -291,7 +300,8 @@ impl SystemFontService {
             pt_size,
             variations: variations.clone(),
             painter_id,
-            flags,
+            font_instance_options,
+            font_instance_platform_options,
         };
         *self.font_instances.entry(entry_key).or_insert_with(|| {
             let font_instance_key = self
@@ -304,7 +314,8 @@ impl SystemFontService {
                 font_instance_key,
                 font_key,
                 pt_size.to_f32_px(),
-                flags,
+                font_instance_options,
+                font_instance_platform_options,
                 variations,
             );
             font_instance_key

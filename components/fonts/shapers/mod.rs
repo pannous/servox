@@ -2,24 +2,41 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-mod harfbuzz;
-use std::cmp;
-
 use app_units::Au;
-use base::text::is_bidi_control;
 use euclid::default::Point2D;
-use fonts_traits::ByteIndex;
-pub(crate) use harfbuzz::Shaper;
-use log::debug;
-use num_traits::Zero as _;
+use fonts_traits::tag::{
+    AFRC, CALT, CLIG, CWSH, DLIG, FRAC, FWID, HIST, HLIG, JP04, JP78, JP83, JP90, KERN, LIGA, LNUM,
+    NALT, ONUM, ORDN, ORNM, PNUM, PWID, RUBY, SALT, SMCP, SMPL, SUBS, SUPS, SWSH, TNUM, TRAD, VKRN,
+    ZERO,
+};
+use read_fonts::types::Tag;
+use smallvec::SmallVec;
+use style::computed_values::font_variant_position::T as FontVariantPosition;
+use style::values::computed::{
+    FontVariantCaps, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
+};
 
-const NO_GLYPH: i32 = -1;
+use crate::{Font, GlyphId, ShapingFlags, ShapingOptions};
 
-use crate::{Font, GlyphData, GlyphId, GlyphStore, ShapingOptions, advance_for_shaped_glyph};
+mod harfrust;
+pub(crate) use harfrust::Shaper;
 
-/// Utility function to convert a `unicode_script::Script` enum into the corresponding `c_uint` tag that
-/// harfbuzz uses to represent unicode scipts.
-fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> u32 {
+/// The highest acceptable value for `styleset` values in `font-variant-alternates`.
+///
+/// <https://drafts.csswg.org/css-fonts/#font-variant-alternates-prop>:
+/// > OpenType currently defines ss01 through ss20
+const HIGHEST_DEFINED_STYLESET_INDEX: u32 = 20;
+
+/// The highest acceptable value for `character-variant` values in
+/// `font-variant-alternates`.
+///
+/// <https://drafts.csswg.org/css-fonts/#font-variant-alternates-prop>:
+/// > OpenType currently defines cv01 through cv99
+const HIGHEST_DEFINED_CHARACTER_VARIANT_INDEX: u32 = 99;
+
+/// Utility function to convert a `unicode_script::Script` enum into the corresponding [`Tag`] that
+/// HarfRust uses to represent Unicode scripts.
+pub(crate) fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> Tag {
     let bytes: [u8; 4] = match script {
         unicode_script::Script::Unknown => *b"Zzzz",
         _ => {
@@ -28,192 +45,275 @@ fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> u32 {
         },
     };
 
-    u32::from_be_bytes(bytes)
+    Tag::new(&bytes)
 }
 
-struct ShapedGlyphEntry {
-    codepoint: GlyphId,
-    advance: Au,
-    offset: Option<Point2D<Au>>,
+#[derive(Debug, PartialEq)]
+pub(crate) struct ShapedGlyph {
+    /// The actual glyph to render for this [`ShapedGlyph`].
+    pub glyph_id: GlyphId,
+    /// The original byte offset in the input buffer of the character that this
+    /// glyph belongs to. More than one glyph can share the same character and
+    /// one character can produce multiple glyphs.
+    pub string_byte_offset: usize,
+    /// The advance the direction of the writing mode that this glyph needs.
+    pub advance: Au,
+    /// An offset that should be applied when rendering this glyph.
+    pub offset: Option<Point2D<Au>>,
 }
 
 /// Holds the results of shaping. Abstracts over HarfBuzz and HarfRust which return data in very similar
 /// form but with different types
-trait HarfBuzzShapedGlyphData {
+pub(crate) trait GlyphShapingResult {
     /// The number of shaped glyphs
     fn len(&self) -> usize;
-    /// The byte offset of the shaped glyph in the souce text
-    fn byte_offset_of_glyph(&self, i: usize) -> u32;
-    /// Returns shaped glyph data for one glyph, and updates the y-position of the pen.
-    fn entry_for_glyph(&self, i: usize, y_pos: &mut Au) -> ShapedGlyphEntry;
+    /// Whether or not the result is right-to-left.
+    fn is_rtl(&self) -> bool;
+    /// An iterator of the shaped glyphs of this data.
+    fn iter(&self) -> impl Iterator<Item = ShapedGlyph>;
 }
 
-/// Shape text using an `impl HarfBuzzShaper`
-fn shape_text_harfbuzz<ShapedGlyphData: HarfBuzzShapedGlyphData>(
-    glyph_data: &ShapedGlyphData,
+/// Determine which OpenType features are applied for the font.
+///
+/// The order of precedence for resolving font-specific font feature properties is specified in
+/// <https://drafts.csswg.org/css-fonts-4/#apply-font-matching-variations>.
+pub(crate) fn compute_used_font_features(
     font: &Font,
-    text: &str,
     options: &ShapingOptions,
-    glyphs: &mut GlyphStore,
-) {
-    let glyph_count = glyph_data.len();
-    let byte_max = text.len();
+) -> impl Iterator<Item = (Tag, u32)> {
+    let template = font.template.borrow();
+    let font_face_rule = template.font_face_rule.as_deref();
+    let mut features: SmallVec<[(Tag, u32); 8]> = SmallVec::new();
 
-    debug!(
-        "Shaped text[byte count={}], got back {} glyph info records.",
-        byte_max, glyph_count
-    );
+    let mut add_feature = |tag, value| match features.iter_mut().find(|(set, _)| *set == tag) {
+        Some(feature) => feature.1 = value,
+        None => features.push((tag, value)),
+    };
 
-    // make map of what chars have glyphs
-    let mut byte_to_glyph = vec![NO_GLYPH; byte_max];
+    // Step 1. Font features enabled by default are applied, including features required
+    // for a given script. See § 7.1 Default features for a description of these.
+    add_feature(LIGA, 1);
+    add_feature(CLIG, 1);
 
-    debug!("(glyph idx) -> (text byte offset)");
-    for i in 0..glyph_data.len() {
-        let loc = glyph_data.byte_offset_of_glyph(i) as usize;
-        if loc < byte_max {
-            byte_to_glyph[loc] = i as i32;
-        } else {
-            debug!(
-                "ERROR: tried to set out of range byte_to_glyph: idx={}, glyph idx={}",
-                loc, i
-            );
+    // Step 7. If the font is defined via an @font-face rule, the font features implied
+    // by the font-feature-settings descriptor in the @font-face rule are applied.
+    if let Some(font_feature_settings) =
+        font_face_rule.and_then(|rule| rule.descriptors.font_feature_settings.as_ref())
+    {
+        for feature_setting in font_feature_settings.0.iter() {
+            add_feature(
+                Tag::from_u32(feature_setting.tag.0),
+                feature_setting.value.resolve().expect(
+                    "The value is enforced to be resolvable at parse time \
+                    (see FontFeatureSettings::parse_for_font_face_rule).",
+                ) as u32,
+            )
         }
-        debug!("{} -> {}", i, loc);
     }
 
-    debug!("text: {:?}", text);
-    debug!("(char idx): char->(glyph index):");
-    for (i, ch) in text.char_indices() {
-        debug!("{}: {:?} --> {}", i, ch, byte_to_glyph[i]);
+    // Step 10. Font features implied by the value of the font-variant property,
+    // the related font-variant subproperties and any other CSS property that uses
+    // OpenType features (e.g. the font-kerning property) are applied.
+    if font.descriptor.variant == FontVariantCaps::SmallCaps {
+        add_feature(SMCP, 1);
     }
 
-    let mut glyph_span = 0..0;
-    let mut byte_range = 0..0;
-
-    let mut y_pos = Au::zero();
-
-    // main loop over each glyph. each iteration usually processes 1 glyph and 1+ chars.
-    // in cases with complex glyph-character associations, 2+ glyphs and 1+ chars can be
-    // processed.
-    while glyph_span.start < glyph_count {
-        debug!("Processing glyph at idx={}", glyph_span.start);
-        glyph_span.end = glyph_span.start;
-        byte_range.end = glyph_data.byte_offset_of_glyph(glyph_span.start) as usize;
-
-        while byte_range.end < byte_max {
-            byte_range.end += 1;
-            // Extend the byte range to include any following byte without its own glyph.
-            while byte_range.end < byte_max && byte_to_glyph[byte_range.end] == NO_GLYPH {
-                byte_range.end += 1;
-            }
-
-            // Extend the glyph range to include all glyphs covered by bytes processed so far.
-            let mut max_glyph_idx = glyph_span.end;
-            for glyph_idx in &byte_to_glyph[byte_range.clone()] {
-                if *glyph_idx != NO_GLYPH {
-                    max_glyph_idx = cmp::max(*glyph_idx as usize + 1, max_glyph_idx);
-                }
-            }
-            if max_glyph_idx > glyph_span.end {
-                glyph_span.end = max_glyph_idx;
-                debug!("Extended glyph span to {:?}", glyph_span);
-            }
-
-            // if there's just one glyph, then we don't need further checks.
-            if glyph_span.len() == 1 {
-                break;
-            }
-
-            // if no glyphs were found yet, extend the char byte range more.
-            if glyph_span.is_empty() {
-                continue;
-            }
-
-            // If byte_range now includes all the byte offsets found in glyph_span, then we
-            // have found a contiguous "cluster" and can stop extending it.
-            let mut all_glyphs_are_within_cluster: bool = true;
-            for j in glyph_span.clone() {
-                let loc = glyph_data.byte_offset_of_glyph(j) as usize;
-                if !(byte_range.start <= loc && loc < byte_range.end) {
-                    all_glyphs_are_within_cluster = false;
-                    break;
-                }
-            }
-            if all_glyphs_are_within_cluster {
-                break;
-            }
-
-            // Otherwise, the bytes we have seen so far correspond to a non-contiguous set of
-            // glyphs.  Keep extending byte_range until we fill in all the holes in the glyph
-            // span or reach the end of the text.
+    if options.ligatures == FontVariantLigatures::NONE {
+        add_feature(LIGA, 0);
+        add_feature(CLIG, 0);
+        add_feature(DLIG, 0);
+        add_feature(HLIG, 0);
+        add_feature(CALT, 0);
+    } else {
+        if options
+            .ligatures
+            .contains(FontVariantLigatures::COMMON_LIGATURES)
+        {
+            add_feature(LIGA, 1);
+            add_feature(CLIG, 1);
+        } else if options
+            .ligatures
+            .contains(FontVariantLigatures::NO_COMMON_LIGATURES)
+        {
+            add_feature(LIGA, 0);
+            add_feature(CLIG, 0);
         }
 
-        assert!(!byte_range.is_empty());
-        assert!(!glyph_span.is_empty());
-
-        // Now byte_range is the ligature clump formed by the glyphs in glyph_span.
-        // We will save these glyphs to the glyph store at the index of the first byte.
-        let byte_idx = ByteIndex(byte_range.start as isize);
-
-        if glyph_span.len() == 1 {
-            // Fast path: 1-to-1 mapping of byte offset to single glyph.
-            //
-            // TODO(Issue #214): cluster ranges need to be computed before
-            // shaping, and then consulted here.
-            // for now, just pretend that every character is a cluster start.
-            // (i.e., pretend there are no combining character sequences).
-            // 1-to-1 mapping of character to glyph also treated as ligature start.
-            //
-            // NB: When we acquire the ability to handle ligatures that cross word boundaries,
-            // we'll need to do something special to handle `word-spacing` properly.
-            let character = text[byte_range.clone()].chars().next().unwrap();
-            if is_bidi_control(character) {
-                // Don't add any glyphs for bidi control chars
-            } else {
-                let (glyph_id, advance, offset) = if character == '\t' {
-                    // Treat tabs in pre-formatted text as a fixed number of spaces. The glyph id does
-                    // not matter here as Servo doesn't render any glyphs for whitespace.
-                    //
-                    // TODO: Proper tab stops. This should happen in layout and be based on the
-                    // size of the space character of the inline formatting context.
-                    (
-                        font.glyph_index(' ').unwrap_or(0),
-                        font.metrics.space_advance * 8,
-                        Default::default(),
-                    )
-                } else {
-                    let shape = glyph_data.entry_for_glyph(glyph_span.start, &mut y_pos);
-                    let advance = advance_for_shaped_glyph(shape.advance, character, options);
-                    (shape.codepoint, advance, shape.offset)
-                };
-
-                let data = GlyphData::new(glyph_id, advance, offset, true, true);
-                glyphs.add_glyph_for_byte_index(byte_idx, character, &data);
-            }
-        } else {
-            // collect all glyphs to be assigned to the first character.
-            let mut datas = vec![];
-
-            for glyph_i in glyph_span.clone() {
-                let shape = glyph_data.entry_for_glyph(glyph_i, &mut y_pos);
-                datas.push(GlyphData::new(
-                    shape.codepoint,
-                    shape.advance,
-                    shape.offset,
-                    true, // treat as cluster start
-                    glyph_i > glyph_span.start,
-                ));
-                // all but first are ligature continuations
-            }
-            // now add the detailed glyph entry.
-            glyphs.add_glyphs_for_byte_index(byte_idx, &datas);
+        if options
+            .ligatures
+            .contains(FontVariantLigatures::DISCRETIONARY_LIGATURES)
+        {
+            add_feature(DLIG, 1);
+        } else if options
+            .ligatures
+            .contains(FontVariantLigatures::NO_DISCRETIONARY_LIGATURES)
+        {
+            add_feature(DLIG, 0);
         }
 
-        glyph_span.start = glyph_span.end;
-        byte_range.start = byte_range.end;
+        if options
+            .ligatures
+            .contains(FontVariantLigatures::HISTORICAL_LIGATURES)
+        {
+            add_feature(HLIG, 1);
+        } else if options
+            .ligatures
+            .contains(FontVariantLigatures::NO_HISTORICAL_LIGATURES)
+        {
+            add_feature(HLIG, 0);
+        }
+
+        if options.ligatures.contains(FontVariantLigatures::CONTEXTUAL) {
+            add_feature(CALT, 1);
+        } else if options
+            .ligatures
+            .contains(FontVariantLigatures::NO_CONTEXTUAL)
+        {
+            add_feature(CALT, 0);
+        }
     }
 
-    // this must be called after adding all glyph data; it sorts the
-    // lookup table for finding detailed glyphs by associated char index.
-    glyphs.finalize_changes();
+    if options.numeric != FontVariantNumeric::NORMAL {
+        if options.numeric.contains(FontVariantNumeric::LINING_NUMS) {
+            add_feature(LNUM, 1);
+        } else if options.numeric.contains(FontVariantNumeric::OLDSTYLE_NUMS) {
+            add_feature(ONUM, 1);
+        }
+        if options
+            .numeric
+            .contains(FontVariantNumeric::PROPORTIONAL_NUMS)
+        {
+            add_feature(PNUM, 1);
+        } else if options.numeric.contains(FontVariantNumeric::TABULAR_NUMS) {
+            add_feature(TNUM, 1);
+        }
+        if options
+            .numeric
+            .contains(FontVariantNumeric::DIAGONAL_FRACTIONS)
+        {
+            add_feature(FRAC, 1);
+        } else if options
+            .numeric
+            .contains(FontVariantNumeric::STACKED_FRACTIONS)
+        {
+            add_feature(AFRC, 1);
+        }
+        if options.numeric.contains(FontVariantNumeric::ORDINAL) {
+            add_feature(ORDN, 1);
+        }
+        if options.numeric.contains(FontVariantNumeric::SLASHED_ZERO) {
+            add_feature(ZERO, 1);
+        }
+    }
+
+    if options.east_asian != FontVariantEastAsian::NORMAL {
+        if options.east_asian.contains(FontVariantEastAsian::JIS78) {
+            add_feature(JP78, 1);
+        } else if options.east_asian.contains(FontVariantEastAsian::JIS83) {
+            add_feature(JP83, 1);
+        } else if options.east_asian.contains(FontVariantEastAsian::JIS90) {
+            add_feature(JP90, 1);
+        } else if options.east_asian.contains(FontVariantEastAsian::JIS04) {
+            add_feature(JP04, 1);
+        } else if options
+            .east_asian
+            .contains(FontVariantEastAsian::SIMPLIFIED)
+        {
+            add_feature(SMPL, 1);
+        } else if options
+            .east_asian
+            .contains(FontVariantEastAsian::TRADITIONAL)
+        {
+            add_feature(TRAD, 1);
+        }
+
+        if options
+            .east_asian
+            .contains(FontVariantEastAsian::FULL_WIDTH)
+        {
+            add_feature(FWID, 1);
+        } else if options
+            .east_asian
+            .contains(FontVariantEastAsian::PROPORTIONAL_WIDTH)
+        {
+            add_feature(PWID, 1);
+        }
+
+        if options.east_asian.contains(FontVariantEastAsian::RUBY) {
+            add_feature(RUBY, 1);
+        }
+    }
+
+    match options.position {
+        FontVariantPosition::Normal => {},
+        FontVariantPosition::Sub => add_feature(SUBS, 1),
+        FontVariantPosition::Super => add_feature(SUPS, 1),
+    }
+
+    if options.alternates.historical_forms {
+        add_feature(HIST, 1);
+    }
+
+    if let Some(stylistic) = &options.alternates.stylistic {
+        add_feature(SALT, stylistic.0);
+    }
+
+    for styleset in &options.alternates.styleset {
+        if *styleset > HIGHEST_DEFINED_STYLESET_INDEX {
+            continue;
+        }
+
+        let tag = Tag::new(&[
+            b's',
+            b's',
+            b'0' + (*styleset / 10) as u8,
+            b'0' + (*styleset % 10) as u8,
+        ]);
+        add_feature(tag, 1);
+    }
+
+    for character_variant in &options.alternates.character_variant {
+        if character_variant.0 > HIGHEST_DEFINED_CHARACTER_VARIANT_INDEX {
+            continue;
+        }
+
+        let tag = Tag::new(&[
+            b'c',
+            b'v',
+            b'0' + (character_variant.0 / 10) as u8,
+            b'0' + (character_variant.0 % 10) as u8,
+        ]);
+        add_feature(tag, character_variant.1.unwrap_or(1));
+    }
+
+    if let Some(swash) = &options.alternates.swash {
+        add_feature(SWSH, swash.0);
+        add_feature(CWSH, swash.0);
+    }
+
+    if let Some(ornaments) = &options.alternates.ornaments {
+        add_feature(ORNM, ornaments.0);
+    }
+
+    if let Some(annotation) = &options.alternates.annotation {
+        add_feature(NALT, annotation.0);
+    }
+
+    if options
+        .flags
+        .contains(ShapingFlags::DISABLE_KERNING_SHAPING_FLAG)
+    {
+        add_feature(KERN, 0);
+        add_feature(VKRN, 0);
+    }
+
+    // Step 13. Font features implied by the value of font-feature-settings property are applied.
+    for feature_setting in options.feature_settings.0.iter() {
+        add_feature(
+            Tag::from_u32(feature_setting.tag.0),
+            feature_setting.value as u32,
+        )
+    }
+
+    features.into_iter()
 }

@@ -3,11 +3,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use js::rust::HandleObject;
-use servo_media::audio::node::AudioNodeInit;
+use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_media::audio::audio_node::AudioNodeInit;
+use servo_media::audio::graph::NodeId;
 
 use crate::dom::audio::audionode::{AudioNode, AudioNodeOptionsHelper, MAX_CHANNEL_COUNT};
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
+use crate::dom::audionode::UnwrappedAudioNodeOptions;
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
     ChannelCountMode, ChannelInterpretation,
 };
@@ -15,10 +19,8 @@ use crate::dom::bindings::codegen::Bindings::ChannelSplitterNodeBinding::{
     ChannelSplitterNodeMethods, ChannelSplitterOptions,
 };
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::reflector::reflect_dom_object_with_proto;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct ChannelSplitterNode {
@@ -26,14 +28,37 @@ pub(crate) struct ChannelSplitterNode {
 }
 
 impl ChannelSplitterNode {
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    pub(crate) fn new_inherited(
-        _: &Window,
+    fn new_inherited(
+        node_id: Option<NodeId>,
+        context: &BaseAudioContext,
+        node_options: UnwrappedAudioNodeOptions,
+        number_of_outputs: u32,
+    ) -> Self {
+        ChannelSplitterNode {
+            node: AudioNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                1,                 // inputs
+                number_of_outputs, // outputs
+            ),
+        }
+    }
+}
+
+impl ChannelSplitterNodeMethods<crate::DomTypeHolder> for ChannelSplitterNode {
+    /// <https://webaudio.github.io/web-audio-api/#dom-channelsplitternode-channelsplitternode>
+    fn Constructor(
+        cx: &mut JSContext,
+        window: &Window,
+        proto: Option<HandleObject>,
         context: &BaseAudioContext,
         options: &ChannelSplitterOptions,
-    ) -> Fallible<ChannelSplitterNode> {
+    ) -> Fallible<DomRoot<ChannelSplitterNode>> {
         if options.numberOfOutputs < 1 || options.numberOfOutputs > MAX_CHANNEL_COUNT {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "numberOfOutputs is out of range".into(),
+            )));
         }
 
         let node_options = options.parent.unwrap_or(
@@ -42,59 +67,35 @@ impl ChannelSplitterNode {
             ChannelInterpretation::Discrete,
         );
 
+        if AudioNode::channel_count_check(node_options.count) {
+            return Err(Error::NotSupported(Some(String::from(
+                "Channel count not supported",
+            ))));
+        }
+
         if node_options.count != options.numberOfOutputs ||
             node_options.mode != ChannelCountMode::Explicit ||
             node_options.interpretation != ChannelInterpretation::Discrete
         {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some(
+                "Invalid channel options for ChannelSplitterNode".into(),
+            )));
         }
 
-        let node = AudioNode::new_inherited(
-            AudioNodeInit::ChannelSplitterNode,
-            context,
-            node_options,
-            1,                       // inputs
-            options.numberOfOutputs, // outputs
-        )?;
-        Ok(ChannelSplitterNode { node })
-    }
+        let audio_node_init = AudioNodeInit::ChannelSplitterNode;
+        let node_id =
+            AudioNode::generate_audio_node_id(cx, &node_options, audio_node_init, context);
 
-    pub(crate) fn new(
-        window: &Window,
-        context: &BaseAudioContext,
-        options: &ChannelSplitterOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<ChannelSplitterNode>> {
-        Self::new_with_proto(window, None, context, options, can_gc)
-    }
-
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    fn new_with_proto(
-        window: &Window,
-        proto: Option<HandleObject>,
-        context: &BaseAudioContext,
-        options: &ChannelSplitterOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<ChannelSplitterNode>> {
-        let node = ChannelSplitterNode::new_inherited(window, context, options)?;
         Ok(reflect_dom_object_with_proto(
-            Box::new(node),
+            cx,
+            Box::new(ChannelSplitterNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                options.numberOfOutputs, // outputs
+            )),
             window,
             proto,
-            can_gc,
         ))
-    }
-}
-
-impl ChannelSplitterNodeMethods<crate::DomTypeHolder> for ChannelSplitterNode {
-    /// <https://webaudio.github.io/web-audio-api/#dom-channelsplitternode-channelsplitternode>
-    fn Constructor(
-        window: &Window,
-        proto: Option<HandleObject>,
-        can_gc: CanGc,
-        context: &BaseAudioContext,
-        options: &ChannelSplitterOptions,
-    ) -> Fallible<DomRoot<ChannelSplitterNode>> {
-        ChannelSplitterNode::new_with_proto(window, proto, context, options, can_gc)
     }
 }

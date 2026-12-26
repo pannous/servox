@@ -5,8 +5,6 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 
-use base::IpcSend;
-use base::id::{PipelineId, WebViewId};
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{
@@ -15,20 +13,24 @@ use html5ever::tokenizer::{
 use html5ever::{Attribute, LocalName, local_name};
 use js::jsapi::JSTracer;
 use markup5ever::TokenizerResult;
-use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
-    CorsSettings, CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer,
+    CorsSettings, CredentialsMode, Destination, ParserMetadata, Referrer, RequestClient,
 };
 use net_traits::{CoreResourceMsg, FetchChannels, ReferrerPolicy, ResourceThreads};
-use servo_url::{ImmutableOrigin, ServoUrl};
+use script_bindings::root::Dom;
+use servo_base::generic_channel::GenericSend;
+use servo_base::id::{PipelineId, WebViewId};
+use servo_url::ServoUrl;
 
+use crate::dom::GlobalScope;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::trace::{CustomTraceable, JSTraceable};
 use crate::dom::document::Document;
 use crate::dom::html::htmlscriptelement::script_fetch_request;
 use crate::dom::processingoptions::determine_cors_settings_for_token;
-use crate::fetch::create_a_potential_cors_request;
-use crate::script_module::ScriptFetchOptions;
+use crate::fetch::fetch::create_a_potential_cors_request;
+use crate::scripting::fetching_options::ScriptFetchOptions;
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -37,6 +39,7 @@ pub(crate) struct Tokenizer {
     inner: TraceableTokenizer,
 }
 
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct TraceableTokenizer(HtmlTokenizer<PrefetchSink>);
 
 impl Deref for TraceableTokenizer {
@@ -63,26 +66,27 @@ unsafe impl CustomTraceable for PrefetchSink {
 impl Tokenizer {
     pub(crate) fn new(document: &Document) -> Self {
         let global = document.global();
-        let sink = PrefetchSink {
-            origin: document.origin().immutable().clone(),
-            pipeline_id: global.pipeline_id(),
-            webview_id: document.webview_id(),
-            base_url: RefCell::new(None),
-            document_url: document.url(),
-            referrer: global.get_referrer(),
-            referrer_policy: document.get_referrer_policy(),
-            resource_threads: document.loader().resource_threads().clone(),
-            // Initially we set prefetching to false, and only set it
-            // true after the first script tag, since that is what will
-            // block the main parser.
-            prefetching: Cell::new(false),
-            insecure_requests_policy: document.insecure_requests_policy(),
-            has_trustworthy_ancestor_origin: document.has_trustworthy_ancestor_or_current_origin(),
-            policy_container: global.policy_container(),
-        };
         let options = Default::default();
-        let inner = TraceableTokenizer(HtmlTokenizer::new(sink, options));
-        Tokenizer { inner }
+        Tokenizer {
+            inner: TraceableTokenizer(HtmlTokenizer::new(
+                PrefetchSink {
+                    pipeline_id: global.pipeline_id(),
+                    webview_id: document.webview_id(),
+                    base_url: RefCell::new(None),
+                    document_url: document.url(),
+                    referrer: global.get_referrer(),
+                    referrer_policy: document.get_referrer_policy(),
+                    resource_threads: document.loader().resource_threads().clone(),
+                    // Initially we set prefetching to false, and only set it
+                    // true after the first script tag, since that is what will
+                    // block the main parser.
+                    prefetching: Cell::new(false),
+                    request_client: global.request_client(None),
+                    global: global.as_traced(),
+                },
+                options,
+            )),
+        }
     }
 
     pub(crate) fn feed(&self, input: &BufferQueue) {
@@ -91,9 +95,8 @@ impl Tokenizer {
 }
 
 #[derive(JSTraceable)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct PrefetchSink {
-    #[no_trace]
-    origin: ImmutableOrigin,
     #[no_trace]
     pipeline_id: PipelineId,
     #[no_trace]
@@ -110,10 +113,8 @@ struct PrefetchSink {
     resource_threads: ResourceThreads,
     prefetching: Cell<bool>,
     #[no_trace]
-    insecure_requests_policy: InsecureRequestsPolicy,
-    has_trustworthy_ancestor_origin: bool,
-    #[no_trace]
-    policy_container: PolicyContainer,
+    request_client: RequestClient,
+    global: Dom<GlobalScope>,
 }
 
 /// The prefetch tokenizer produces trivial results
@@ -142,22 +143,21 @@ impl TokenSink for PrefetchSink {
                         .unwrap_or_default();
                     let request = script_fetch_request(
                         self.webview_id,
-                        url,
+                        ensure_blob_referenced_by_url_is_kept_alive(&self.global, url),
                         cors_setting,
-                        self.origin.clone(),
-                        self.pipeline_id,
                         ScriptFetchOptions {
-                            referrer: self.referrer.clone(),
                             referrer_policy: self.referrer_policy,
                             integrity_metadata,
                             cryptographic_nonce,
+                            fetch_priority: Default::default(),
                             credentials_mode: CredentialsMode::CredentialsSameOrigin,
                             parser_metadata: ParserMetadata::ParserInserted,
+                            render_blocking: false,
                         },
-                        self.insecure_requests_policy,
-                        self.has_trustworthy_ancestor_origin,
-                        self.policy_container.clone(),
-                    );
+                        self.referrer.clone(),
+                    )
+                    .client(self.request_client.clone())
+                    .pipeline_id(Some(self.pipeline_id));
                     let _ = self
                         .resource_threads
                         .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
@@ -165,6 +165,12 @@ impl TokenSink for PrefetchSink {
                 TokenSinkResult::RawData(RawKind::ScriptData)
             },
             (TagKind::StartTag, &local_name!("img")) if self.prefetching.get() => {
+                // Lazy images are fetched on viewport proximity.
+                if let Some(loading) = self.get_attr(tag, local_name!("loading")) &&
+                    loading.value.eq_ignore_ascii_case("lazy")
+                {
+                    return TokenSinkResult::Continue;
+                }
                 if let Some(url) = self.get_url(tag, local_name!("src")) {
                     debug!("Prefetch {} {}", tag.name, url);
                     let request = create_a_potential_cors_request(
@@ -174,11 +180,8 @@ impl TokenSink for PrefetchSink {
                         self.get_cors_settings(tag, local_name!("crossorigin")),
                         None,
                         self.referrer.clone(),
-                        self.insecure_requests_policy,
-                        self.has_trustworthy_ancestor_origin,
-                        self.policy_container.clone(),
                     )
-                    .origin(self.origin.clone())
+                    .client(self.request_client.clone())
                     .pipeline_id(Some(self.pipeline_id))
                     .referrer_policy(self.get_referrer_policy(tag, local_name!("referrerpolicy")));
 
@@ -189,41 +192,36 @@ impl TokenSink for PrefetchSink {
                 TokenSinkResult::Continue
             },
             (TagKind::StartTag, &local_name!("link")) if self.prefetching.get() => {
-                if let Some(rel) = self.get_attr(tag, local_name!("rel")) {
-                    if rel.value.eq_ignore_ascii_case("stylesheet") {
-                        if let Some(url) = self.get_url(tag, local_name!("href")) {
-                            debug!("Prefetch {} {}", tag.name, url);
-                            let cors_setting =
-                                self.get_cors_settings(tag, local_name!("crossorigin"));
-                            let referrer_policy =
-                                self.get_referrer_policy(tag, local_name!("referrerpolicy"));
-                            let integrity_metadata = self
-                                .get_attr(tag, local_name!("integrity"))
-                                .map(|attr| String::from(&attr.value))
-                                .unwrap_or_default();
+                if let Some(rel) = self.get_attr(tag, local_name!("rel")) &&
+                    rel.value.eq_ignore_ascii_case("stylesheet") &&
+                    let Some(url) = self.get_url(tag, local_name!("href"))
+                {
+                    debug!("Prefetch {} {}", tag.name, url);
+                    let cors_setting = self.get_cors_settings(tag, local_name!("crossorigin"));
+                    let referrer_policy =
+                        self.get_referrer_policy(tag, local_name!("referrerpolicy"));
+                    let integrity_metadata = self
+                        .get_attr(tag, local_name!("integrity"))
+                        .map(|attr| String::from(&attr.value))
+                        .unwrap_or_default();
 
-                            // https://html.spec.whatwg.org/multipage/#default-fetch-and-process-the-linked-resource
-                            let request = create_a_potential_cors_request(
-                                Some(self.webview_id),
-                                url,
-                                Destination::Style,
-                                cors_setting,
-                                None,
-                                self.referrer.clone(),
-                                self.insecure_requests_policy,
-                                self.has_trustworthy_ancestor_origin,
-                                self.policy_container.clone(),
-                            )
-                            .origin(self.origin.clone())
-                            .pipeline_id(Some(self.pipeline_id))
-                            .referrer_policy(referrer_policy)
-                            .integrity_metadata(integrity_metadata);
+                    // https://html.spec.whatwg.org/multipage/#default-fetch-and-process-the-linked-resource
+                    let request = create_a_potential_cors_request(
+                        Some(self.webview_id),
+                        url,
+                        Destination::Style,
+                        cors_setting,
+                        None,
+                        self.referrer.clone(),
+                    )
+                    .client(self.request_client.clone())
+                    .pipeline_id(Some(self.pipeline_id))
+                    .referrer_policy(referrer_policy)
+                    .integrity_metadata(integrity_metadata);
 
-                            let _ = self
-                                .resource_threads
-                                .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
-                        }
-                    }
+                    let _ = self
+                        .resource_threads
+                        .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
                 }
                 TokenSinkResult::Continue
             },
@@ -236,11 +234,11 @@ impl TokenSink for PrefetchSink {
                 TokenSinkResult::Script(PrefetchHandle)
             },
             (TagKind::StartTag, &local_name!("base")) => {
-                if let Some(url) = self.get_url(tag, local_name!("href")) {
-                    if self.base_url.borrow().is_none() {
-                        debug!("Setting base {}", url);
-                        *self.base_url.borrow_mut() = Some(url);
-                    }
+                if let Some(url) = self.get_url(tag, local_name!("href")) &&
+                    self.base_url.borrow().is_none()
+                {
+                    debug!("Setting base {}", url);
+                    *self.base_url.borrow_mut() = Some(url);
                 }
                 TokenSinkResult::Continue
             },

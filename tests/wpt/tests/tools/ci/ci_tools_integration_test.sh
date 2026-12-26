@@ -7,17 +7,19 @@ cd $WPT_ROOT
 
 main() {
     git fetch --quiet --unshallow https://github.com/web-platform-tests/wpt.git +refs/heads/*:refs/remotes/origin/*
-    pip install --user -U tox
 
     # wpt commands integration tests
-    cd tools/wpt
-    tox
+    # Run tox from the root, not tools/wpt: for py39, tox runs the
+    # virtualenv set in virtualenv_spec as `python -m virtualenv` in the
+    # current directory, where tools/wpt/virtualenv.py would shadow it.
     cd $WPT_ROOT
+    pip install -U tox
+    tox -c tools/wpt
 
     # WMAS test runner integration tests
-    cd tools/wave
+    cd $WPT_ROOT/tools/wave
+    pip install -U tox
     tox
-    cd $WPT_ROOT
 }
 
 main

@@ -9,13 +9,12 @@
 //! of `assert!` for test assertions. `ensure!` will produce a `Result::Err` in
 //! place of panicking.
 
-#[expect(dead_code)]
 mod common;
 
 use std::rc::Rc;
 
 use common::{ServoTest, WebViewDelegateImpl, evaluate_javascript};
-use servo::{JSValue, WebViewBuilder, run_content_process};
+use servo::{ContentProcessParameters, JSValue, WebViewBuilder, run_content_process};
 use servo_config::{opts, prefs};
 
 fn test_multiprocess_preference_observer() {
@@ -30,7 +29,7 @@ fn test_multiprocess_preference_observer() {
         .delegate(delegate.clone())
         .build();
 
-    let result = evaluate_javascript(&servo_test, webview.clone(), "window.gc");
+    let result = evaluate_javascript(&servo_test, webview.clone(), "window.ServoTestUtils");
     assert_eq!(result, Ok(JSValue::Undefined));
 
     let mut prefs = prefs::get().clone();
@@ -41,7 +40,7 @@ fn test_multiprocess_preference_observer() {
     webview.reload();
     servo_test.spin(move || !delegate.load_status_changed.get());
 
-    let result = evaluate_javascript(&servo_test, webview.clone(), "window.gc");
+    let result = evaluate_javascript(&servo_test, webview.clone(), "window.ServoTestUtils");
     assert!(matches!(result, Ok(JSValue::Object(..))));
 }
 
@@ -59,7 +58,7 @@ fn main() {
     }
 
     if let Some(token) = token {
-        return run_content_process(token);
+        return run_content_process(token, ContentProcessParameters::default());
     }
 
     // See nextest custom test harness requirements:

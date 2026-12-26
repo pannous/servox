@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    .container {
+      display: flex;
+      align-items: baseline;
+      gap: 20px;
+      border: 2px solid darkblue;
+      padding: 10px;
+      font: 16px/1 monospace;
+      width: 600px;
+      text-decoration: underline;
+    }
+
+    .tracks {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      border: 1px solid red;
+      background: #f0f0f0;
+    }
+
+    .track {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      width: 100px;
+    }
+
+    .baseline-track {
+      align-self: baseline;
+    }
+
+    .item {
+      border: 1px solid navy;
+      font-size: 14px;
+      display: flex;
+      align-items: flex-end;
+      padding: 4px;
+    }
+
+    .top {
+      align-items: flex-start;
+    }
+
+    .text-reference {
+      background: yellow;
+      padding: 8px;
+    }
+
+    .short {
+      height: 30px;
+      background: lightcoral;
+    }
+
+    .tall {
+      height: 80px;
+      background: lightgreen;
+    }
+
+    .medium {
+      height: 50px;
+      background: lightblue;
+    }
+
+    .tallest {
+      height: 90px;
+      background: lightpink;
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+  <div class="text-reference">Reference Text</div>
+  <div class="tracks">
+    <div class="track">
+      <div class="item short"></div>
+      <div class="item medium top">Medium</div>
+    </div>
+    <div class="track baseline-track">
+      <div class="item tall">Tall</div>
+      <div class="item tallest">Tallest</div>
+    </div>
+  </div>
+  <div class="text-reference">Reference Text</div>
+</div>
+<div class="container">
+  <div class="text-reference">Reference Text</div>
+  <div class="tracks">
+    <div class="track baseline-track">
+      <div class="item short"></div>
+      <div class="item medium">Medium</div>
+    </div>
+    <div class="track">
+      <div class="item tall"></div>
+      <div class="item tallest">Tallest</div>
+    </div>
+  </div>
+  <div class="text-reference">Reference Text</div>
+</div>
+</body>
+</html>

@@ -18,15 +18,16 @@ from __future__ import annotations
 import logging
 import os
 import textwrap
+from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar
 
-from typing import TYPE_CHECKING, Generic, Optional, TypeVar, Callable, Any
-
-from .common import COULD_NOT_APPLY_CHANGES_DOWNSTREAM_COMMENT
-from .common import COULD_NOT_APPLY_CHANGES_UPSTREAM_COMMENT
-from .common import COULD_NOT_MERGE_CHANGES_DOWNSTREAM_COMMENT
-from .common import COULD_NOT_MERGE_CHANGES_UPSTREAM_COMMENT
-from .common import UPSTREAMABLE_PATH
-from .common import wpt_branch_name_from_servo_pr_number
+from .common import (
+    COULD_NOT_APPLY_CHANGES_DOWNSTREAM_COMMENT,
+    COULD_NOT_APPLY_CHANGES_UPSTREAM_COMMENT,
+    COULD_NOT_MERGE_CHANGES_DOWNSTREAM_COMMENT,
+    COULD_NOT_MERGE_CHANGES_UPSTREAM_COMMENT,
+    UPSTREAMABLE_PATH,
+    wpt_branch_name_from_servo_pr_number,
+)
 from .github import GithubBranch, GithubRepository, PullRequest
 
 if TYPE_CHECKING:
@@ -111,10 +112,10 @@ class CreateOrUpdateBranchForPRStep(Step):
             # TODO: If we could cleverly parse and manipulate the full commit diff
             # we could avoid cloning the servo repository altogether and only
             # have to fetch the commit diffs from GitHub.
-            # NB: The output of git show might include binary files or non-UTF8 text,
+            # NB: The output of git might include binary files or non-UTF8 text,
             # so store the content of the diff as a `bytes`.
             diff = local_servo_repo.run_without_encoding(
-                "show", "--binary", "--format=%b", sha, "--", UPSTREAMABLE_PATH
+                "diff-tree", "--binary", "--no-commit-id", "-p", sha, "--", UPSTREAMABLE_PATH
             )
 
             # Retrieve the diff of any changes to files that are relevant

@@ -3,14 +3,14 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::dom::bindings::codegen::Bindings::BluetoothCharacteristicPropertiesBinding::BluetoothCharacteristicPropertiesMethods;
-use crate::dom::bindings::reflector::{Reflector, reflect_dom_object};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
-use crate::script_runtime::CanGc;
 
-// https://webbluetoothcg.github.io/web-bluetooth/#characteristicproperties
+/// <https://webbluetoothcg.github.io/web-bluetooth/#characteristicproperties>
 #[dom_struct]
 pub(crate) struct BluetoothCharacteristicProperties {
     reflector_: Reflector,
@@ -27,7 +27,7 @@ pub(crate) struct BluetoothCharacteristicProperties {
 
 #[expect(non_snake_case)]
 impl BluetoothCharacteristicProperties {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new_inherited(
         broadcast: bool,
         read: bool,
@@ -53,8 +53,9 @@ impl BluetoothCharacteristicProperties {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         broadcast: bool,
         read: bool,
@@ -65,9 +66,9 @@ impl BluetoothCharacteristicProperties {
         authenticatedSignedWrites: bool,
         reliableWrite: bool,
         writableAuxiliaries: bool,
-        can_gc: CanGc,
     ) -> DomRoot<BluetoothCharacteristicProperties> {
         reflect_dom_object(
+            cx,
             Box::new(BluetoothCharacteristicProperties::new_inherited(
                 broadcast,
                 read,
@@ -80,7 +81,6 @@ impl BluetoothCharacteristicProperties {
                 writableAuxiliaries,
             )),
             global,
-            can_gc,
         )
     }
 }

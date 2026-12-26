@@ -1,7 +1,5 @@
-/assets/
-/bin/
-/gen/
-/libs/
+.gradle/
+.kotlin
 /local.properties
 /obj/
-/proguard-project.txt
+build

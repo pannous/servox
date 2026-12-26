@@ -11,88 +11,84 @@ use std::slice::from_raw_parts;
 #[cfg(feature = "js_backtrace")]
 use backtrace::Backtrace;
 use embedder_traits::JavaScriptErrorInfo;
-use js::conversions::jsstr_to_string;
+use js::context::JSContext;
+use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::error::{throw_range_error, throw_type_error};
+use js::gc::{HandleObject, HandleValue, MutableHandleValue};
+use js::jsapi::ExceptionStackBehavior;
 #[cfg(feature = "js_backtrace")]
 use js::jsapi::StackFormat as JSStackFormat;
-use js::jsapi::{
-    ExceptionStackBehavior, JS_ClearPendingException, JS_GetProperty, JS_IsExceptionPending,
-};
 use js::jsval::UndefinedValue;
-use js::rust::wrappers::{JS_ErrorFromException, JS_GetPendingException, JS_SetPendingException};
-use js::rust::{HandleObject, HandleValue, MutableHandleValue, describe_scripted_caller};
+use js::realm::CurrentRealm;
+use js::rust::wrappers2::{
+    JS_ClearPendingException, JS_ErrorFromException, JS_GetPendingException,
+};
+use js::rust::{describe_scripted_caller, error_info_from_exception_stack};
 use libc::c_uint;
-use script_bindings::conversions::SafeToJSValConvertible;
+#[cfg(feature = "js_backtrace")]
+use script_bindings::cell::DomRefCell;
 pub(crate) use script_bindings::error::*;
+use script_bindings::js::{JS_GetProperty, JS_IsExceptionPending, JS_SetPendingException};
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 
-#[cfg(feature = "js_backtrace")]
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::conversions::{
-    ConversionResult, SafeFromJSValConvertible, root_from_object,
+    ConversionResult, FromJSValConvertible, root_from_handleobject,
 };
 use crate::dom::bindings::str::USVString;
 use crate::dom::domexception::{DOMErrorName, DOMException};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::types::QuotaExceededError;
-use crate::realms::InRealm;
-use crate::script_runtime::{CanGc, JSContext as SafeJSContext};
 
 #[cfg(feature = "js_backtrace")]
 thread_local! {
     /// An optional stringified JS backtrace and stringified native backtrace from the
     /// the last DOM exception that was reported.
-    static LAST_EXCEPTION_BACKTRACE: DomRefCell<Option<(Option<String>, String)>> = DomRefCell::new(None);
+    pub(crate) static LAST_EXCEPTION_BACKTRACE: DomRefCell<Option<(Option<String>, String)>> = DomRefCell::new(None);
 }
 
 /// Error values that have no equivalent DOMException representation.
 pub(crate) enum JsEngineError {
     /// An EMCAScript TypeError.
-    Type(String),
+    Type(CString),
     /// An ECMAScript RangeError.
-    Range(String),
+    Range(CString),
     /// The JS engine reported a thrown exception.
     JSFailed,
 }
 
 /// Set a pending exception for the given `result` on `cx`.
-pub(crate) fn throw_dom_exception(
-    cx: SafeJSContext,
-    global: &GlobalScope,
-    result: Error,
-    can_gc: CanGc,
-) {
+pub(crate) fn throw_dom_exception(cx: &mut JSContext, global: &GlobalScope, result: Error) {
     #[cfg(feature = "js_backtrace")]
     unsafe {
-        capture_stack!(in(*cx) let stack);
-        let js_stack = stack.and_then(|s| s.as_string(None, JSStackFormat::Default));
+        capture_stack!(&in(cx) let stack);
+        let js_stack = stack.and_then(|stack| stack.as_string(None, JSStackFormat::Default));
         let rust_stack = Backtrace::new();
         LAST_EXCEPTION_BACKTRACE.with(|backtrace| {
             *backtrace.borrow_mut() = Some((js_stack, format!("{:?}", rust_stack)));
         });
     }
 
-    match create_dom_exception(global, result, can_gc) {
-        Ok(exception) => unsafe {
-            assert!(!JS_IsExceptionPending(*cx));
-            rooted!(in(*cx) let mut thrown = UndefinedValue());
-            exception.safe_to_jsval(cx, thrown.handle_mut(), can_gc);
-            JS_SetPendingException(*cx, thrown.handle(), ExceptionStackBehavior::Capture);
+    match create_dom_exception(cx, global, result) {
+        Ok(exception) => {
+            assert!(!JS_IsExceptionPending(cx));
+            rooted!(&in(cx) let mut thrown = UndefinedValue());
+            exception.to_jsval(cx, thrown.handle_mut());
+            JS_SetPendingException(cx, thrown.handle(), ExceptionStackBehavior::Capture);
         },
 
-        Err(JsEngineError::Type(message)) => unsafe {
-            assert!(!JS_IsExceptionPending(*cx));
-            throw_type_error(*cx, &message);
+        Err(JsEngineError::Type(message)) => {
+            assert!(!JS_IsExceptionPending(cx));
+            throw_type_error(cx, &message);
         },
 
-        Err(JsEngineError::Range(message)) => unsafe {
-            assert!(!JS_IsExceptionPending(*cx));
-            throw_range_error(*cx, &message);
+        Err(JsEngineError::Range(message)) => {
+            assert!(!JS_IsExceptionPending(cx));
+            throw_range_error(cx, &message);
         },
 
-        Err(JsEngineError::JSFailed) => unsafe {
-            assert!(JS_IsExceptionPending(*cx));
+        Err(JsEngineError::JSFailed) => {
+            assert!(JS_IsExceptionPending(cx));
         },
     }
 }
@@ -101,13 +97,13 @@ pub(crate) fn throw_dom_exception(
 /// If no such DOMException exists, return a subset of the original error values
 /// that may need additional handling.
 pub(crate) fn create_dom_exception(
+    cx: &mut JSContext,
     global: &GlobalScope,
     result: Error,
-    can_gc: CanGc,
 ) -> Result<DomRoot<DOMException>, JsEngineError> {
-    let new_custom_exception = |error_name, message| {
+    let mut new_custom_exception = |error_name, message| {
         Ok(DOMException::new_with_custom_message(
-            global, error_name, message, can_gc,
+            cx, global, error_name, message,
         ))
     };
 
@@ -202,11 +198,11 @@ pub(crate) fn create_dom_exception(
         Error::NoModificationAllowed(None) => DOMErrorName::NoModificationAllowedError,
         Error::QuotaExceeded { quota, requested } => {
             return Ok(DomRoot::upcast(QuotaExceededError::new(
+                cx,
                 global,
                 DOMString::new(),
                 quota,
                 requested,
-                can_gc,
             )));
         },
         Error::TypeMismatch(Some(custom_message)) => {
@@ -241,7 +237,7 @@ pub(crate) fn create_dom_exception(
         Error::Range(message) => return Err(JsEngineError::Range(message)),
         Error::JSFailed => return Err(JsEngineError::JSFailed),
     };
-    Ok(DOMException::new(global, code, can_gc))
+    Ok(DOMException::new(cx, global, code))
 }
 
 /// A struct encapsulating information about a runtime script error.
@@ -255,86 +251,93 @@ pub(crate) struct ErrorInfo {
     pub(crate) lineno: c_uint,
     /// The column number.
     pub(crate) column: c_uint,
+    /// Whether this error should be muted.
+    pub(crate) muted: bool,
 }
 
 impl ErrorInfo {
-    fn from_native_error(object: HandleObject, cx: SafeJSContext) -> Option<ErrorInfo> {
-        let report = unsafe { JS_ErrorFromException(*cx, object) };
-        if report.is_null() {
-            return None;
-        }
-
-        let filename = {
-            let filename = unsafe { (*report)._base.filename.data_ as *const u8 };
-            if !filename.is_null() {
-                let filename = unsafe {
-                    let length = (0..).find(|idx| *filename.offset(*idx) == 0).unwrap();
-                    from_raw_parts(filename, length as usize)
-                };
-                String::from_utf8_lossy(filename).into_owned()
-            } else {
-                "none".to_string()
+    fn from_native_error(cx: &JSContext, object: HandleObject) -> Option<ErrorInfo> {
+        js::rust::borrowed_error_report(cx, |cx, report| {
+            let success = unsafe { JS_ErrorFromException(cx, object, report) };
+            if !success {
+                return None;
             }
-        };
-
-        let lineno = unsafe { (*report)._base.lineno };
-        let column = unsafe { (*report)._base.column._base };
-
-        let message = {
-            let message = unsafe { (*report)._base.message_.data_ as *const u8 };
-            let message = unsafe {
-                let length = (0..).find(|idx| *message.offset(*idx) == 0).unwrap();
-                from_raw_parts(message, length as usize)
+            let report = report.report_;
+            let filename = {
+                let filename = unsafe { (*report)._base.filename.data_ as *const u8 };
+                if !filename.is_null() {
+                    let filename = unsafe {
+                        let length = (0..).find(|idx| *filename.offset(*idx) == 0).unwrap();
+                        from_raw_parts(filename, length as usize)
+                    };
+                    String::from_utf8_lossy(filename).into_owned()
+                } else {
+                    "none".to_string()
+                }
             };
-            String::from_utf8_lossy(message).into_owned()
-        };
 
-        Some(ErrorInfo {
-            filename,
-            message,
-            lineno,
-            column,
+            let lineno = unsafe { (*report)._base.lineno };
+            let column = unsafe { (*report)._base.column._base };
+
+            let message = {
+                let message = unsafe { (*report)._base.message_.data_ as *const u8 };
+                let message = unsafe {
+                    let length = (0..).find(|idx| *message.offset(*idx) == 0).unwrap();
+                    from_raw_parts(message, length as usize)
+                };
+                String::from_utf8_lossy(message).into_owned()
+            };
+
+            Some(ErrorInfo {
+                filename,
+                message,
+                lineno,
+                column,
+                muted: false,
+            })
         })
     }
 
-    fn from_dom_exception(object: HandleObject, cx: SafeJSContext) -> Option<ErrorInfo> {
-        let exception = unsafe { root_from_object::<DOMException>(object.get(), *cx).ok()? };
-        let scripted_caller = unsafe { describe_scripted_caller(*cx) }.unwrap_or_default();
+    fn from_dom_exception(cx: &mut JSContext, object: HandleObject) -> Option<ErrorInfo> {
+        let exception = root_from_handleobject::<DOMException>(cx, object).ok()?;
+        let scripted_caller = describe_scripted_caller(cx).unwrap_or_default();
         Some(ErrorInfo {
             message: exception.stringifier().into(),
             filename: scripted_caller.filename,
             lineno: scripted_caller.line,
             column: scripted_caller.col + 1,
+            muted: false,
         })
     }
 
-    fn from_object(object: HandleObject, cx: SafeJSContext) -> Option<ErrorInfo> {
-        if let Some(info) = ErrorInfo::from_native_error(object, cx) {
+    fn from_object(cx: &mut JSContext, object: HandleObject) -> Option<ErrorInfo> {
+        if let Some(info) = ErrorInfo::from_native_error(cx, object) {
             return Some(info);
         }
-        if let Some(info) = ErrorInfo::from_dom_exception(object, cx) {
+        if let Some(info) = ErrorInfo::from_dom_exception(cx, object) {
             return Some(info);
         }
         None
     }
 
     /// <https://html.spec.whatwg.org/multipage/#extract-error>
-    pub(crate) fn from_value(value: HandleValue, cx: SafeJSContext, can_gc: CanGc) -> ErrorInfo {
+    pub(crate) fn from_value(cx: &mut JSContext, value: HandleValue) -> ErrorInfo {
         if value.is_object() {
-            rooted!(in(*cx) let object = value.to_object());
-            if let Some(info) = ErrorInfo::from_object(object.handle(), cx) {
+            rooted!(&in(cx) let object = value.to_object());
+            if let Some(info) = ErrorInfo::from_object(cx, object.handle()) {
                 return info;
             }
         }
 
-        match USVString::safe_from_jsval(cx, value, (), can_gc) {
+        match USVString::from_jsval(cx, value, ()) {
             Ok(ConversionResult::Success(USVString(string))) => {
-                let scripted_caller = unsafe { describe_scripted_caller(*cx) }.unwrap_or_default();
+                let scripted_caller = describe_scripted_caller(cx).unwrap_or_default();
                 ErrorInfo {
                     message: format!("uncaught exception: {}", string),
                     filename: scripted_caller.filename,
                     lineno: scripted_caller.line,
                     column: scripted_caller.col + 1,
+                    muted: false,
                 }
             },
             _ => {
@@ -345,107 +348,52 @@ impl ErrorInfo {
 }
 
 /// Report a pending exception, thereby clearing it.
-///
-/// The `dispatch_event` argument is temporary and non-standard; passing false
-/// prevents dispatching the `error` event.
-pub(crate) fn report_pending_exception(
-    cx: SafeJSContext,
-    dispatch_event: bool,
-    realm: InRealm,
-    can_gc: CanGc,
-) {
-    rooted!(in(*cx) let mut value = UndefinedValue());
-    if take_pending_exception(cx, value.handle_mut()) {
-        let error_info = ErrorInfo::from_value(value.handle(), cx, can_gc);
-        report_error(
-            error_info,
-            value.handle(),
-            cx,
-            dispatch_event,
-            realm,
-            can_gc,
-        );
+pub(crate) fn report_pending_exception(cx: &mut CurrentRealm) {
+    rooted!(&in(cx) let mut value = UndefinedValue());
+    if let Some(error_info) = error_info_from_pending_exception(cx, value.handle_mut()) {
+        GlobalScope::from_current_realm(cx).report_an_error(cx, error_info, value.handle());
     }
 }
 
-fn take_pending_exception(cx: SafeJSContext, value: MutableHandleValue) -> bool {
-    unsafe {
-        if !JS_IsExceptionPending(*cx) {
-            return false;
-        }
+fn error_info_from_pending_exception(
+    cx: &mut JSContext,
+    value: MutableHandleValue,
+) -> Option<ErrorInfo> {
+    if !JS_IsExceptionPending(cx) {
+        return None;
     }
 
-    unsafe {
-        if !JS_GetPendingException(*cx, value) {
-            JS_ClearPendingException(*cx);
-            error!("Uncaught exception: JS_GetPendingException failed");
-            return false;
-        }
+    let error_info = error_info_from_exception_stack(cx, value)?;
 
-        JS_ClearPendingException(*cx);
-    }
-    true
-}
-
-fn report_error(
-    error_info: ErrorInfo,
-    value: HandleValue,
-    cx: SafeJSContext,
-    dispatch_event: bool,
-    realm: InRealm,
-    can_gc: CanGc,
-) {
-    error!(
-        "Error at {}:{}:{} {}",
-        error_info.filename, error_info.lineno, error_info.column, error_info.message
-    );
-
-    #[cfg(feature = "js_backtrace")]
-    {
-        LAST_EXCEPTION_BACKTRACE.with(|backtrace| {
-            if let Some((js_backtrace, rust_backtrace)) = backtrace.borrow_mut().take() {
-                if let Some(stack) = js_backtrace {
-                    error!("JS backtrace:\n{}", stack);
-                }
-                error!("Rust backtrace:\n{}", rust_backtrace);
-            }
-        });
-    }
-
-    if dispatch_event {
-        GlobalScope::from_safe_context(cx, realm).report_an_error(error_info, value, can_gc);
-    }
+    Some(ErrorInfo {
+        message: error_info.message,
+        filename: error_info.filename,
+        lineno: error_info.line,
+        column: error_info.col,
+        muted: error_info.muted_errors,
+    })
 }
 
 pub(crate) fn javascript_error_info_from_error_info(
-    cx: SafeJSContext,
+    cx: &mut JSContext,
     error_info: &ErrorInfo,
     value: HandleValue,
-    _: CanGc,
 ) -> JavaScriptErrorInfo {
-    let stack = || {
+    let mut stack = || {
         if !value.is_object() {
             return None;
         }
 
-        rooted!(in(*cx) let object = value.to_object());
-        let stack_name = CString::new("stack").unwrap();
-        rooted!(in(*cx) let mut stack_value = UndefinedValue());
-        if unsafe {
-            !JS_GetProperty(
-                *cx,
-                object.handle().into(),
-                stack_name.as_ptr(),
-                stack_value.handle_mut().into(),
-            )
-        } {
+        rooted!(&in(cx) let object = value.to_object());
+        rooted!(&in(cx) let mut stack_value = UndefinedValue());
+        if !JS_GetProperty(cx, object.handle(), c"stack", stack_value.handle_mut()) {
             return None;
         }
         if !stack_value.is_string() {
             return None;
         }
         let stack_string = NonNull::new(stack_value.to_string())?;
-        Some(unsafe { jsstr_to_string(*cx, stack_string) })
+        Some(unsafe { jsstr_to_string(cx, stack_string) })
     };
 
     JavaScriptErrorInfo {
@@ -458,58 +406,33 @@ pub(crate) fn javascript_error_info_from_error_info(
 }
 
 pub(crate) fn take_and_report_pending_exception_for_api(
-    cx: SafeJSContext,
-    realm: InRealm,
-    can_gc: CanGc,
+    cx: &mut CurrentRealm,
 ) -> Option<JavaScriptErrorInfo> {
-    rooted!(in(*cx) let mut value = UndefinedValue());
-    if !take_pending_exception(cx, value.handle_mut()) {
-        return None;
-    }
+    rooted!(&in(cx) let mut value = UndefinedValue());
+    let error_info = error_info_from_pending_exception(cx, value.handle_mut())?;
 
-    let error_info = ErrorInfo::from_value(value.handle(), cx, can_gc);
-    let return_value =
-        javascript_error_info_from_error_info(cx, &error_info, value.handle(), can_gc);
-    report_error(
-        error_info,
-        value.handle(),
-        cx,
-        true, /* dispatch_event */
-        realm,
-        can_gc,
-    );
+    let return_value = javascript_error_info_from_error_info(cx, &error_info, value.handle());
+    GlobalScope::from_current_realm(cx).report_an_error(cx, error_info, value.handle());
+
     Some(return_value)
 }
 
 pub(crate) trait ErrorToJsval {
-    fn to_jsval(
-        self,
-        cx: SafeJSContext,
-        global: &GlobalScope,
-        rval: MutableHandleValue,
-        can_gc: CanGc,
-    );
+    fn to_jsval(self, cx: &mut JSContext, global: &GlobalScope, rval: MutableHandleValue);
 }
 
 impl ErrorToJsval for Error {
     /// Convert this error value to a JS value, consuming it in the process.
-    #[allow(clippy::wrong_self_convention)]
-    fn to_jsval(
-        self,
-        cx: SafeJSContext,
-        global: &GlobalScope,
-        rval: MutableHandleValue,
-        can_gc: CanGc,
-    ) {
+    fn to_jsval(self, cx: &mut JSContext, global: &GlobalScope, rval: MutableHandleValue) {
         match self {
             Error::JSFailed => (),
-            _ => unsafe { assert!(!JS_IsExceptionPending(*cx)) },
+            _ => assert!(!JS_IsExceptionPending(cx)),
         }
-        throw_dom_exception(cx, global, self, can_gc);
+        throw_dom_exception(cx, global, self);
         unsafe {
-            assert!(JS_IsExceptionPending(*cx));
-            assert!(JS_GetPendingException(*cx, rval));
-            JS_ClearPendingException(*cx);
+            assert!(JS_IsExceptionPending(cx));
+            assert!(JS_GetPendingException(cx, rval));
+            JS_ClearPendingException(cx);
         }
     }
 }

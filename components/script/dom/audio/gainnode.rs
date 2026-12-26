@@ -2,28 +2,28 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::f32;
-
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use js::rust::HandleObject;
+use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_media::audio::audio_node::{AudioNodeInit, AudioNodeType};
 use servo_media::audio::gain_node::GainNodeOptions;
-use servo_media::audio::node::{AudioNodeInit, AudioNodeType};
+use servo_media::audio::graph::NodeId;
 use servo_media::audio::param::ParamType;
 
 use crate::conversions::Convert;
 use crate::dom::audio::audionode::{AudioNode, AudioNodeOptionsHelper};
 use crate::dom::audio::audioparam::AudioParam;
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
+use crate::dom::audionode::UnwrappedAudioNodeOptions;
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
     ChannelCountMode, ChannelInterpretation,
 };
 use crate::dom::bindings::codegen::Bindings::AudioParamBinding::AutomationRate;
 use crate::dom::bindings::codegen::Bindings::GainNodeBinding::{GainNodeMethods, GainOptions};
-use crate::dom::bindings::error::Fallible;
-use crate::dom::bindings::reflector::reflect_dom_object_with_proto;
+use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct GainNode {
@@ -32,80 +32,72 @@ pub(crate) struct GainNode {
 }
 
 impl GainNode {
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    pub(crate) fn new_inherited(
-        window: &Window,
+    fn new_inherited(
+        node_id: Option<NodeId>,
         context: &BaseAudioContext,
-        options: &GainOptions,
-        can_gc: CanGc,
-    ) -> Fallible<GainNode> {
-        let node_options =
-            options
-                .parent
-                .unwrap_or(2, ChannelCountMode::Max, ChannelInterpretation::Speakers);
-        let gain = *options.gain;
-        let node = AudioNode::new_inherited(
-            AudioNodeInit::GainNode(options.convert()),
-            context,
-            node_options,
-            1, // inputs
-            1, // outputs
-        )?;
-        let gain = AudioParam::new(
-            window,
-            context,
-            node.node_id(),
-            AudioNodeType::GainNode,
-            ParamType::Gain,
-            AutomationRate::A_rate,
-            gain,     // default value
-            f32::MIN, // min value
-            f32::MAX, // max value
-            can_gc,
-        );
-        Ok(GainNode {
-            node,
-            gain: Dom::from_ref(&gain),
-        })
-    }
-
-    pub(crate) fn new(
-        window: &Window,
-        context: &BaseAudioContext,
-        options: &GainOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<GainNode>> {
-        Self::new_with_proto(window, None, context, options, can_gc)
-    }
-
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    fn new_with_proto(
-        window: &Window,
-        proto: Option<HandleObject>,
-        context: &BaseAudioContext,
-        options: &GainOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<GainNode>> {
-        let node = GainNode::new_inherited(window, context, options, can_gc)?;
-        Ok(reflect_dom_object_with_proto(
-            Box::new(node),
-            window,
-            proto,
-            can_gc,
-        ))
+        node_options: UnwrappedAudioNodeOptions,
+        gain: &AudioParam,
+    ) -> Self {
+        GainNode {
+            node: AudioNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                1, // inputs
+                1, // outputs
+            ),
+            gain: Dom::from_ref(gain),
+        }
     }
 }
 
 impl GainNodeMethods<crate::DomTypeHolder> for GainNode {
     /// <https://webaudio.github.io/web-audio-api/#dom-gainnode-gainnode>
     fn Constructor(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         context: &BaseAudioContext,
         options: &GainOptions,
     ) -> Fallible<DomRoot<GainNode>> {
-        GainNode::new_with_proto(window, proto, context, options, can_gc)
+        let node_options =
+            options
+                .parent
+                .unwrap_or(2, ChannelCountMode::Max, ChannelInterpretation::Speakers);
+        if AudioNode::channel_count_check(node_options.count) {
+            return Err(Error::NotSupported(Some(String::from(
+                "Channel count not supported",
+            ))));
+        }
+
+        let gain = *options.gain;
+        let gain_init = AudioNodeInit::GainNode(options.convert());
+        let node_id = AudioNode::generate_audio_node_id(cx, &node_options, gain_init, context);
+
+        // <https://webaudio.github.io/web-audio-api/#dom-gainnode-gain>
+        let gain = AudioParam::new(
+            cx,
+            window,
+            context,
+            node_id,
+            AudioNodeType::GainNode,
+            ParamType::Gain,
+            AutomationRate::A_rate,
+            gain,     // default value
+            f32::MIN, // min value
+            f32::MAX, // max value
+        );
+        Ok(reflect_dom_object_with_proto(
+            cx,
+            Box::new(GainNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                &gain,
+            )),
+            window,
+            proto,
+        ))
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-gainnode-gain>

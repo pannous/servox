@@ -10,9 +10,10 @@ use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
+use accesskit::{TreeId, Uuid};
 use malloc_size_of::MallocSizeOfOps;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::Mutex;
@@ -20,7 +21,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use webrender_api::{
     ExternalScrollId, FontInstanceKey, FontKey, IdNamespace, ImageKey,
-    PipelineId as WebRenderPipelineId, SpatialTreeItemKey,
+    PipelineId as WebRenderPipelineId,
 };
 
 use crate::generic_channel::{self, GenericReceiver, GenericSender};
@@ -250,6 +251,12 @@ thread_local!(pub static PIPELINE_NAMESPACE: Cell<Option<PipelineNamespace>> = c
 )]
 pub struct PipelineNamespaceId(pub u32);
 
+pub const EMBEDDER_PIPELINE_NAMESPACE_ID: PipelineNamespaceId = PipelineNamespaceId(0);
+pub const CONSTELLATION_PIPELINE_NAMESPACE_ID: PipelineNamespaceId = PipelineNamespaceId(1);
+/// The next available [`PipelineNamespaceId`] for the allocation in the constellation. Starting from 2,
+/// since we reserved namespace 0 for the embedder, and 1 for the constellation.
+pub const FIRST_CONTENT_PIPELINE_NAMESPACE_ID: PipelineNamespaceId = PipelineNamespaceId(2);
+
 namespace_id! {PipelineId, PipelineIndex, "Pipeline"}
 
 size_of_test!(PipelineId, 8);
@@ -261,15 +268,50 @@ impl PipelineId {
     }
 }
 
+impl From<PipelineId> for TreeId {
+    /// Return the AccessKit [`TreeId`] for this [`PipelineId`], assuming it represents a document.
+    ///
+    /// This is a pure function of the namespace id and index values, allowing us to graft pipelines
+    /// into `WebView`s (or other pipelines) without IPC, but it also means you can’t have multiple
+    /// instances of [`Servo`] in a single application, because the tree ids would conflict.
+    ///
+    /// [`Servo`]: https://doc.servo.org/servo/struct.Servo.html
+    fn from(pipeline_id: PipelineId) -> TreeId {
+        const PIPELINE_IDS: Uuid = Uuid::from_u128(0x429419c0_3277_47eb_8d31_7573b97621ee);
+        let with_namespace_id =
+            Uuid::new_v5(&PIPELINE_IDS, &pipeline_id.namespace_id.0.to_be_bytes());
+        let with_index = Uuid::new_v5(&with_namespace_id, &pipeline_id.index.0.get().to_be_bytes());
+        TreeId(with_index)
+    }
+}
+
+impl From<PipelineId> for u64 {
+    fn from(pipeline_id: PipelineId) -> Self {
+        ((pipeline_id.namespace_id.0 as u64) << 32) + pipeline_id.index.0.get() as u64
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn test_pipeline_id_to_accesskit_tree_id() {
+    let namespace_id = PipelineNamespaceId(1);
+    let index = Index::new(1).expect("Guaranteed by argument");
+    let pipeline_id = PipelineId {
+        namespace_id,
+        index,
+    };
+    assert_eq!(
+        TreeId::from(pipeline_id),
+        TreeId(Uuid::from_u128(0x879211fb_8799_5492_9a31_95a35c05a192))
+    );
+}
+
 impl From<WebRenderPipelineId> for PipelineId {
-    #[expect(unsafe_code)]
     fn from(pipeline: WebRenderPipelineId) -> Self {
         let WebRenderPipelineId(namespace_id, index) = pipeline;
-        unsafe {
-            PipelineId {
-                namespace_id: PipelineNamespaceId(namespace_id),
-                index: Index(NonZeroU32::new_unchecked(index), PhantomData),
-            }
+        PipelineId {
+            namespace_id: PipelineNamespaceId(namespace_id),
+            index: Index::new(index).expect("Pipeline index must be nonzero"),
         }
     }
 }
@@ -292,14 +334,6 @@ namespace_id! {BrowsingContextId, BrowsingContextIndex, "BrowsingContext"}
 
 size_of_test!(BrowsingContextId, 8);
 size_of_test!(Option<BrowsingContextId>, 8);
-
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct BrowsingContextGroupId(pub u32);
-impl fmt::Display for BrowsingContextGroupId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "BrowsingContextGroup{:?}", self)
-    }
-}
 
 impl BrowsingContextId {
     pub fn from_string(str: &str) -> Option<BrowsingContextId> {
@@ -328,12 +362,6 @@ size_of_test!(Option<WebViewId>, 12);
 impl fmt::Display for WebViewId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}, TopLevel{}", self.0, self.1)
-    }
-}
-
-impl From<WebViewId> for SpatialTreeItemKey {
-    fn from(webview_id: WebViewId) -> Self {
-        Self::new(webview_id.1.index.0.get() as u64, 0)
     }
 }
 
@@ -381,7 +409,29 @@ namespace_id! {ServiceWorkerId, ServiceWorkerIndex, "ServiceWorker"}
 
 namespace_id! {ServiceWorkerRegistrationId, ServiceWorkerRegistrationIndex, "ServiceWorkerRegistration"}
 
+/// Identifies a worker instance.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct WorkerId(pub Uuid);
+
+impl fmt::Display for WorkerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::str::FromStr for WorkerId {
+    type Err = uuid::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(s.parse()?))
+    }
+}
+
 namespace_id! {BlobId, BlobIndex, "Blob"}
+
+namespace_id! {FileId, FileIndex, "File"}
+
+namespace_id! {FileListId, FileListIndex, "FileList"}
 
 namespace_id! {DomPointId, DomPointIndex, "DomPoint"}
 
@@ -404,6 +454,10 @@ namespace_id! {OffscreenCanvasId, OffscreenCanvasIndex, "OffscreenCanvas"}
 namespace_id! {CookieStoreId, CookieStoreIndex, "CookieStore"}
 
 namespace_id! {ImageDataId, ImageDataIndex, "ImageData"}
+
+namespace_id! {CryptoKeyId, CryptoKeyIndex, "CryptoKey"}
+
+namespace_id! {CursorId, CursorIndex, "Cursor"}
 
 // We provide ids just for unit testing.
 pub const TEST_NAMESPACE: PipelineNamespaceId = PipelineNamespaceId(1234);
@@ -431,6 +485,46 @@ pub const TEST_SCRIPT_EVENT_LOOP_ID: ScriptEventLoopId = ScriptEventLoopId(1234)
 pub struct ScrollTreeNodeId {
     /// The index of this scroll tree node in the tree's array of nodes.
     pub index: usize,
+}
+
+#[derive(MallocSizeOf)]
+pub struct AtomicOptionScrollTreeNodeId(AtomicUsize);
+
+impl Default for AtomicOptionScrollTreeNodeId {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl AtomicOptionScrollTreeNodeId {
+    pub fn new(option_id: Option<ScrollTreeNodeId>) -> Self {
+        Self(AtomicUsize::new(Self::from_option(option_id)))
+    }
+
+    pub fn clear(&self) {
+        self.set(None)
+    }
+
+    pub fn set(&self, option_id: Option<ScrollTreeNodeId>) {
+        self.0
+            .store(Self::from_option(option_id), Ordering::Relaxed);
+    }
+
+    fn from_option(option_id: Option<ScrollTreeNodeId>) -> usize {
+        if let Some(ScrollTreeNodeId { index }) = option_id {
+            debug_assert_ne!(index, usize::MAX);
+            index
+        } else {
+            usize::MAX
+        }
+    }
+
+    pub fn get(&self) -> Option<ScrollTreeNodeId> {
+        match self.0.load(Ordering::Relaxed) {
+            usize::MAX => None,
+            index => Some(ScrollTreeNodeId { index }),
+        }
+    }
 }
 
 static PAINTER_ID: AtomicU32 = AtomicU32::new(1);
@@ -512,3 +606,20 @@ impl fmt::Display for ScriptEventLoopId {
         write!(f, "{}", self.0)
     }
 }
+
+/// A unique identifier for a largest-contentful-paint candidate, generated at
+/// layout time.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct LCPCandidateID(pub u64);
+
+/// A unique identifier for a single container timing report, generated at layout time.
+///
+/// Unlike [`LCPCandidateID`], which identifies a candidate, this identifies one *update*
+/// to a container: a container that grows repeatedly produces a new ID each time, since
+/// each update becomes its own `PerformanceContainerTiming` entry with its own paint
+/// time. Use [`ContainerTimingRecord::root_element`] to correlate updates belonging to
+/// the same container.
+///
+/// [`ContainerTimingRecord::root_element`]: ../../layout_api/struct.ContainerTimingRecord.html
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct ContainerTimingID(pub u64);

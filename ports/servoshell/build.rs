@@ -43,25 +43,35 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("cargo:rustc-cfg=servo_do_not_use_in_production");
     }
 
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")?;
+    for name in ["HEAD", "refs", "packed-refs"] {
+        let path = Path::new(&manifest_dir)
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".git")
+            .join(name);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+
     // Note: We can't use `#[cfg(windows)]`, since that would check the host platform
     // and not the target platform
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap();
 
     if target_os == "windows" {
         #[cfg(windows)]
         {
             let mut res = winresource::WindowsResource::new();
             res.set_icon("../../resources/servo.ico");
-            res.set_manifest_file("platform/windows/servo.exe.manifest");
+            res.set_manifest_file("platform/windows/servoshell.exe.manifest");
             res.compile().unwrap();
         }
         #[cfg(not(windows))]
         panic!("Cross-compiling to windows is currently not supported");
-    } else if target_os == "macos" {
-        println!("cargo:rerun-if-changed=platform/macos/count_threads.c");
-        cc::Build::new()
-            .file("platform/macos/count_threads.c")
-            .compile("count_threads");
     } else if target_os == "android" {
         // FIXME: We need this workaround since jemalloc-sys still links
         // to libgcc instead of libunwind, but Android NDK 23c and above
@@ -90,6 +100,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     // linker to locate them. See `man dyld` for more info.
     if target_os == "macos" {
         println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/lib/");
+    }
+
+    // On OpenHarmony, libservoshell.so is loaded by ArkTS as a NAPI module.
+    // Passing a version script allows us to inform the linker about required
+    // symbol visibility (only one), which improves stripping of unused sections.
+    if target_env == "ohos" {
+        let version_script = Path::new(&manifest_dir)
+            .join("platform")
+            .join("openharmony")
+            .join("libservoshell.ver");
+        let version_script_str = version_script.to_str().expect("Expected UTF-8 text");
+        assert!(
+            version_script.exists(),
+            "Expected version script to exist at path `{version_script_str}`"
+        );
+        println!("cargo:rerun-if-changed={version_script_str}");
+        // Using `rustc-link-arg-cdylib` causes a false-positive warning:
+        // https://github.com/rust-lang/cargo/issues/16487
+        // We work around this by just using the unconditional link-arg, which
+        // should be fine, since we always build servo as a cdylib on OpenHarmony.
+        println!("cargo:rustc-link-arg=-Wl,--version-script={version_script_str}");
     }
     Ok(())
 }

@@ -3,26 +3,26 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
-use std::rc::Rc;
 
-use base::generic_channel::GenericSender;
-use bluetooth_traits::{BluetoothRequest, BluetoothResponse, GATTType};
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use js::realm::CurrentRealm;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
+use servo_base::generic_channel::GenericSender;
+use servo_bluetooth_traits::{BluetoothRequest, BluetoothResponse, GATTType};
 
 use crate::dom::bindings::codegen::Bindings::BluetoothDeviceBinding::BluetoothDeviceMethods;
 use crate::dom::bindings::codegen::Bindings::BluetoothRemoteGATTServerBinding::BluetoothRemoteGATTServerMethods;
 use crate::dom::bindings::error::{Error, ErrorResult};
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bluetooth::{AsyncBluetoothListener, get_gatt_children, response_async};
 use crate::dom::bluetoothdevice::BluetoothDevice;
 use crate::dom::bluetoothuuid::{BluetoothServiceUUID, BluetoothUUID};
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::promise::Promise;
-use crate::realms::InRealm;
-use crate::script_runtime::CanGc;
+use crate::dom::promise::{Promise, RootedPromise};
 
-// https://webbluetoothcg.github.io/web-bluetooth/#bluetoothremotegattserver
+/// <https://webbluetoothcg.github.io/web-bluetooth/#bluetoothremotegattserver>
 #[dom_struct]
 pub(crate) struct BluetoothRemoteGATTServer {
     reflector_: Reflector,
@@ -40,14 +40,14 @@ impl BluetoothRemoteGATTServer {
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         device: &BluetoothDevice,
-        can_gc: CanGc,
     ) -> DomRoot<BluetoothRemoteGATTServer> {
         reflect_dom_object(
+            cx,
             Box::new(BluetoothRemoteGATTServer::new_inherited(device)),
             global,
-            can_gc,
         )
     }
 
@@ -71,10 +71,10 @@ impl BluetoothRemoteGATTServerMethods<crate::DomTypeHolder> for BluetoothRemoteG
         self.connected.get()
     }
 
-    // https://webbluetoothcg.github.io/web-bluetooth/#dom-bluetoothremotegattserver-connect
-    fn Connect(&self, comp: InRealm, can_gc: CanGc) -> Rc<Promise> {
+    /// <https://webbluetoothcg.github.io/web-bluetooth/#dom-bluetoothremotegattserver-connect>
+    fn Connect(&self, cx: &mut CurrentRealm) -> RootedPromise {
         // Step 1.
-        let p = Promise::new_in_current_realm(comp, can_gc);
+        let p = Promise::new_in_realm(cx);
         let sender = response_async(&p, self);
 
         // TODO: Step 3: Check if the UA is currently using the Bluetooth system.
@@ -96,7 +96,7 @@ impl BluetoothRemoteGATTServerMethods<crate::DomTypeHolder> for BluetoothRemoteG
     }
 
     /// <https://webbluetoothcg.github.io/web-bluetooth/#dom-bluetoothremotegattserver-disconnect>
-    fn Disconnect(&self, can_gc: CanGc) -> ErrorResult {
+    fn Disconnect(&self, cx: &mut JSContext) -> ErrorResult {
         // TODO: Step 1: Implement activeAlgorithms internal slot for BluetoothRemoteGATTServer.
 
         // Step 2.
@@ -105,35 +105,41 @@ impl BluetoothRemoteGATTServerMethods<crate::DomTypeHolder> for BluetoothRemoteG
         }
 
         // Step 3.
-        self.Device().clean_up_disconnected_device(can_gc);
+        self.Device().clean_up_disconnected_device(cx);
 
         // Step 4 - 5:
-        self.Device().garbage_collect_the_connection(can_gc)
+        self.Device().garbage_collect_the_connection(cx)
     }
 
     /// <https://webbluetoothcg.github.io/web-bluetooth/#dom-bluetoothremotegattserver-getprimaryservice>
-    fn GetPrimaryService(&self, service: BluetoothServiceUUID, can_gc: CanGc) -> Rc<Promise> {
+    fn GetPrimaryService(
+        &self,
+        cx: &mut CurrentRealm,
+        service: BluetoothServiceUUID,
+    ) -> RootedPromise {
+        let is_connected = self.Device().get_gatt(cx).Connected();
         // Step 1 - 2.
         get_gatt_children(
+            cx,
             self,
             true,
             BluetoothUUID::service,
             Some(service),
             String::from(self.Device().Id()),
-            self.Device().get_gatt(can_gc).Connected(),
+            is_connected,
             GATTType::PrimaryService,
-            can_gc,
         )
     }
 
     /// <https://webbluetoothcg.github.io/web-bluetooth/#dom-bluetoothremotegattserver-getprimaryservices>
     fn GetPrimaryServices(
         &self,
+        cx: &mut CurrentRealm,
         service: Option<BluetoothServiceUUID>,
-        can_gc: CanGc,
-    ) -> Rc<Promise> {
+    ) -> RootedPromise {
         // Step 1 - 2.
         get_gatt_children(
+            cx,
             self,
             false,
             BluetoothUUID::service,
@@ -141,49 +147,51 @@ impl BluetoothRemoteGATTServerMethods<crate::DomTypeHolder> for BluetoothRemoteG
             String::from(self.Device().Id()),
             self.Connected(),
             GATTType::PrimaryService,
-            can_gc,
         )
     }
 }
 
 impl AsyncBluetoothListener for BluetoothRemoteGATTServer {
-    fn handle_response(&self, response: BluetoothResponse, promise: &Rc<Promise>, can_gc: CanGc) {
+    fn handle_response(
+        &self,
+        cx: &mut JSContext,
+        response: BluetoothResponse,
+        promise: &RootedPromise,
+    ) {
         match response {
             // https://webbluetoothcg.github.io/web-bluetooth/#dom-bluetoothremotegattserver-connect
             BluetoothResponse::GATTServerConnect(connected) => {
                 // Step 5.2.3
                 if self.Device().is_represented_device_null() {
-                    if let Err(e) = self.Device().garbage_collect_the_connection(can_gc) {
-                        return promise.reject_error(e, can_gc);
+                    if let Err(e) = self.Device().garbage_collect_the_connection(cx) {
+                        return promise.reject_error(cx, e);
                     }
-                    return promise.reject_error(Error::Network(None), can_gc);
+                    return promise.reject_error(cx, Error::Network(None));
                 }
 
                 // Step 5.2.4.
                 self.connected.set(connected);
 
                 // Step 5.2.5.
-                promise.resolve_native(self, can_gc);
+                promise.resolve_native(cx, self);
             },
             // https://webbluetoothcg.github.io/web-bluetooth/#getgattchildren
             // Step 7.
             BluetoothResponse::GetPrimaryServices(services_vec, single) => {
                 let device = self.Device();
                 if single {
-                    promise.resolve_native(
-                        &device.get_or_create_service(&services_vec[0], self, can_gc),
-                        can_gc,
-                    );
+                    let descriptor = device.get_or_create_service(cx, &services_vec[0], self);
+                    promise.resolve_native(cx, &descriptor);
                     return;
                 }
                 let mut services = vec![];
                 for service in services_vec {
-                    let bt_service = device.get_or_create_service(&service, self, can_gc);
+                    let bt_service = device.get_or_create_service(cx, &service, self);
                     services.push(bt_service);
                 }
-                promise.resolve_native(&services, can_gc);
+                promise.resolve_native(cx, &services);
             },
-            _ => promise.reject_error(Error::Type("Something went wrong...".to_owned()), can_gc),
+            _ => promise.reject_error(cx, Error::Type(c"Something went wrong...".to_owned())),
         }
     }
 }

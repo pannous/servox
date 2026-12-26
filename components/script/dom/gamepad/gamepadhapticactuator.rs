@@ -3,30 +3,29 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
-use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use embedder_traits::{DualRumbleEffectParams, EmbedderMsg, GamepadSupportedHapticEffects};
-use ipc_channel::ipc;
-use ipc_channel::router::ROUTER;
+use js::context::JSContext;
+use js::realm::CurrentRealm;
 use js::rust::MutableHandleValue;
+use script_bindings::cell::DomRefCell;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
+use servo_base::generic_channel::GenericCallback;
 
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::GamepadHapticActuatorBinding::{
     GamepadEffectParameters, GamepadHapticActuatorMethods, GamepadHapticEffectType,
 };
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::utils::to_frozen_array;
-use crate::dom::promise::Promise;
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::window::Window;
-use crate::realms::InRealm;
-use crate::script_runtime::{CanGc, JSContext};
-use crate::task_source::SendableTaskSource;
+use crate::tasks::task_source::SendableTaskSource;
 
 struct HapticEffectListener {
     task_source: SendableTaskSource,
@@ -37,18 +36,18 @@ impl HapticEffectListener {
     fn handle_stopped(&self, stopped_successfully: bool) {
         let context = self.context.clone();
         self.task_source
-            .queue(task!(handle_haptic_effect_stopped: move || {
+            .queue(task!(handle_haptic_effect_stopped: move |cx| {
                 let actuator = context.root();
-                actuator.handle_haptic_effect_stopped(stopped_successfully);
+                actuator.handle_haptic_effect_stopped(cx, stopped_successfully);
             }));
     }
 
     fn handle_completed(&self, completed_successfully: bool) {
         let context = self.context.clone();
         self.task_source
-            .queue(task!(handle_haptic_effect_completed: move || {
+            .queue(task!(handle_haptic_effect_completed: move |cx| {
                 let actuator = context.root();
-                actuator.handle_haptic_effect_completed(completed_successfully, CanGc::note());
+                actuator.handle_haptic_effect_completed(cx, completed_successfully);
             }));
     }
 }
@@ -61,8 +60,7 @@ pub(crate) struct GamepadHapticActuator {
     /// <https://www.w3.org/TR/gamepad/#dfn-effects>
     effects: Vec<GamepadHapticEffectType>,
     /// <https://www.w3.org/TR/gamepad/#dfn-playingeffectpromise>
-    #[conditional_malloc_size_of]
-    playing_effect_promise: DomRefCell<Option<Rc<Promise>>>,
+    playing_effect_promise: DomRefCell<Option<TracedPromise>>,
     /// The current sequence ID for playing effects,
     /// incremented on every call to playEffect() or reset().
     /// Used to ensure that promises are resolved correctly.
@@ -98,37 +96,36 @@ impl GamepadHapticActuator {
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         window: &Window,
         gamepad_index: u32,
         supported_haptic_effects: GamepadSupportedHapticEffects,
-        can_gc: CanGc,
     ) -> DomRoot<GamepadHapticActuator> {
         reflect_dom_object(
+            cx,
             Box::new(GamepadHapticActuator::new_inherited(
                 gamepad_index,
                 supported_haptic_effects,
             )),
             window,
-            can_gc,
         )
     }
 }
 
 impl GamepadHapticActuatorMethods<crate::DomTypeHolder> for GamepadHapticActuator {
     /// <https://www.w3.org/TR/gamepad/#dom-gamepadhapticactuator-effects>
-    fn Effects(&self, cx: JSContext, can_gc: CanGc, retval: MutableHandleValue) {
-        to_frozen_array(self.effects.as_slice(), cx, retval, can_gc)
+    fn Effects(&self, cx: &mut JSContext, retval: MutableHandleValue) {
+        to_frozen_array(cx, self.effects.as_slice(), retval)
     }
 
     /// <https://www.w3.org/TR/gamepad/#dom-gamepadhapticactuator-playeffect>
     fn PlayEffect(
         &self,
+        cx: &mut CurrentRealm,
         type_: GamepadHapticEffectType,
         params: &GamepadEffectParameters,
-        comp: InRealm,
-        can_gc: CanGc,
-    ) -> Rc<Promise> {
-        let playing_effect_promise = Promise::new_in_current_realm(comp, can_gc);
+    ) -> RootedPromise {
+        let playing_effect_promise = Promise::new_in_realm(cx);
 
         // <https://www.w3.org/TR/gamepad/#dfn-valid-effect>
         match type_ {
@@ -136,18 +133,18 @@ impl GamepadHapticActuatorMethods<crate::DomTypeHolder> for GamepadHapticActuato
             GamepadHapticEffectType::Dual_rumble => {
                 if *params.strongMagnitude < 0.0 || *params.strongMagnitude > 1.0 {
                     playing_effect_promise.reject_error(
+                        cx,
                         Error::Type(
-                            "Strong magnitude value is not within range of 0.0 to 1.0.".to_string(),
+                            c"Strong magnitude value is not within range of 0.0 to 1.0.".to_owned(),
                         ),
-                        can_gc,
                     );
                     return playing_effect_promise;
                 } else if *params.weakMagnitude < 0.0 || *params.weakMagnitude > 1.0 {
                     playing_effect_promise.reject_error(
+                        cx,
                         Error::Type(
-                            "Weak magnitude value is not within range of 0.0 to 1.0.".to_string(),
+                            c"Weak magnitude value is not within range of 0.0 to 1.0.".to_owned(),
                         ),
-                        can_gc,
                     );
                     return playing_effect_promise;
                 }
@@ -156,34 +153,34 @@ impl GamepadHapticActuatorMethods<crate::DomTypeHolder> for GamepadHapticActuato
             GamepadHapticEffectType::Trigger_rumble => {
                 if *params.strongMagnitude < 0.0 || *params.strongMagnitude > 1.0 {
                     playing_effect_promise.reject_error(
+                        cx,
                         Error::Type(
-                            "Strong magnitude value is not within range of 0.0 to 1.0.".to_string(),
+                            c"Strong magnitude value is not within range of 0.0 to 1.0.".to_owned(),
                         ),
-                        can_gc,
                     );
                     return playing_effect_promise;
                 } else if *params.weakMagnitude < 0.0 || *params.weakMagnitude > 1.0 {
                     playing_effect_promise.reject_error(
+                        cx,
                         Error::Type(
-                            "Weak magnitude value is not within range of 0.0 to 1.0.".to_string(),
+                            c"Weak magnitude value is not within range of 0.0 to 1.0.".to_owned(),
                         ),
-                        can_gc,
                     );
                     return playing_effect_promise;
                 } else if *params.leftTrigger < 0.0 || *params.leftTrigger > 1.0 {
                     playing_effect_promise.reject_error(
+                        cx,
                         Error::Type(
-                            "Left trigger value is not within range of 0.0 to 1.0.".to_string(),
+                            c"Left trigger value is not within range of 0.0 to 1.0.".to_owned(),
                         ),
-                        can_gc,
                     );
                     return playing_effect_promise;
                 } else if *params.rightTrigger < 0.0 || *params.rightTrigger > 1.0 {
                     playing_effect_promise.reject_error(
+                        cx,
                         Error::Type(
-                            "Right trigger value is not within range of 0.0 to 1.0.".to_string(),
+                            c"Right trigger value is not within range of 0.0 to 1.0.".to_owned(),
                         ),
-                        can_gc,
                     );
                     return playing_effect_promise;
                 }
@@ -192,45 +189,47 @@ impl GamepadHapticActuatorMethods<crate::DomTypeHolder> for GamepadHapticActuato
 
         let document = self.global().as_window().Document();
         if !document.is_fully_active() {
-            playing_effect_promise.reject_error(Error::InvalidState(None), can_gc);
+            playing_effect_promise.reject_error(cx, Error::InvalidState(None));
         }
 
         self.sequence_id.set(self.sequence_id.get().wrapping_add(1));
 
-        if let Some(promise) = self.playing_effect_promise.borrow_mut().take() {
-            let trusted_promise = TrustedPromise::new(promise);
+        let previous_promise = self
+            .playing_effect_promise
+            .safe_borrow_mut(cx.no_gc())
+            .take()
+            .map(|promise| promise.root(cx));
+        if let Some(promise) = previous_promise {
+            let trusted_promise = TrustedPromise::from(&promise);
             self.global().task_manager().gamepad_task_source().queue(
-                task!(preempt_promise: move || {
-                    let promise = trusted_promise.root();
-                    let message = DOMString::from("preempted");
-                    promise.resolve_native(&message, CanGc::note());
+                task!(preempt_promise: move |cx| {
+                    let promise = trusted_promise.root(cx);
+                    let message = DOMString::from_static("preempted");
+                    promise.resolve_native(cx, &message);
                 }),
             );
         }
 
         if !self.effects.contains(&type_) {
-            playing_effect_promise.reject_error(Error::NotSupported(None), can_gc);
+            playing_effect_promise.reject_error(cx, Error::NotSupported(None));
             return playing_effect_promise;
         }
 
-        *self.playing_effect_promise.borrow_mut() = Some(playing_effect_promise.clone());
+        *self.playing_effect_promise.safe_borrow_mut(cx.no_gc()) =
+            Some(playing_effect_promise.to_traced());
         self.effect_sequence_id.set(self.sequence_id.get());
 
         let context = Trusted::new(self);
-        let (effect_complete_sender, effect_complete_receiver) =
-            ipc::channel().expect("ipc channel failure");
         let listener = HapticEffectListener {
             task_source: self.global().task_manager().gamepad_task_source().into(),
             context,
         };
 
-        ROUTER.add_typed_route(
-            effect_complete_receiver,
-            Box::new(move |message| match message {
-                Ok(msg) => listener.handle_completed(msg),
-                Err(err) => warn!("Error receiving a GamepadMsg: {:?}", err),
-            }),
-        );
+        let callback = GenericCallback::new(move |message| match message {
+            Ok(msg) => listener.handle_completed(msg),
+            Err(error) => warn!("Error receiving a GamepadMsg: {error:?}"),
+        })
+        .expect("Could not create generic callback");
 
         // Note: The spec says we SHOULD also pass a playEffectTimestamp for more precise playback timing
         // when start_delay is non-zero, but this is left more as a footnote without much elaboration.
@@ -246,7 +245,7 @@ impl GamepadHapticActuatorMethods<crate::DomTypeHolder> for GamepadHapticActuato
             document.webview_id(),
             self.gamepad_index as usize,
             embedder_traits::GamepadHapticEffectType::DualRumble(params),
-            effect_complete_sender,
+            callback,
         );
         self.global().as_window().send_to_embedder(event);
 
@@ -254,99 +253,108 @@ impl GamepadHapticActuatorMethods<crate::DomTypeHolder> for GamepadHapticActuato
     }
 
     /// <https://www.w3.org/TR/gamepad/#dom-gamepadhapticactuator-reset>
-    fn Reset(&self, comp: InRealm, can_gc: CanGc) -> Rc<Promise> {
-        let promise = Promise::new_in_current_realm(comp, can_gc);
+    fn Reset(&self, cx: &mut CurrentRealm) -> RootedPromise {
+        let promise = Promise::new_in_realm(cx);
 
         let document = self.global().as_window().Document();
         if !document.is_fully_active() {
-            promise.reject_error(Error::InvalidState(None), can_gc);
+            promise.reject_error(cx, Error::InvalidState(None));
             return promise;
         }
 
         self.sequence_id.set(self.sequence_id.get().wrapping_add(1));
 
-        if let Some(promise) = self.playing_effect_promise.borrow_mut().take() {
-            let trusted_promise = TrustedPromise::new(promise);
+        let previous_promise = self
+            .playing_effect_promise
+            .safe_borrow_mut(cx.no_gc())
+            .take()
+            .map(|promise| promise.root(cx));
+        if let Some(previous_promise) = previous_promise {
+            let trusted_promise = TrustedPromise::from(&previous_promise);
             self.global().task_manager().gamepad_task_source().queue(
-                task!(preempt_promise: move || {
-                    let promise = trusted_promise.root();
-                    let message = DOMString::from("preempted");
-                    promise.resolve_native(&message, CanGc::note());
+                task!(preempt_promise: move |cx| {
+                    let promise = trusted_promise.root(cx);
+                    let message = DOMString::from_static("preempted");
+                    promise.resolve_native(cx, &message);
                 }),
             );
         }
 
-        *self.playing_effect_promise.borrow_mut() = Some(promise.clone());
+        *self.playing_effect_promise.safe_borrow_mut(cx.no_gc()) = Some(promise.to_traced());
 
         self.reset_sequence_id.set(self.sequence_id.get());
 
         let context = Trusted::new(self);
-        let (effect_stop_sender, effect_stop_receiver) =
-            ipc::channel().expect("ipc channel failure");
         let listener = HapticEffectListener {
             task_source: self.global().task_manager().gamepad_task_source().into(),
             context,
         };
 
-        ROUTER.add_typed_route(
-            effect_stop_receiver,
-            Box::new(move |message| match message {
-                Ok(msg) => listener.handle_stopped(msg),
-                Err(err) => warn!("Error receiving a GamepadMsg: {:?}", err),
-            }),
-        );
+        let callback = GenericCallback::new(move |message| match message {
+            Ok(success) => listener.handle_stopped(success),
+            Err(error) => warn!("Error receiving a GamepadMsg: {error:?}"),
+        })
+        .expect("Could not create callback");
 
         let event = EmbedderMsg::StopGamepadHapticEffect(
             document.webview_id(),
             self.gamepad_index as usize,
-            effect_stop_sender,
+            callback,
         );
         self.global().as_window().send_to_embedder(event);
 
-        self.playing_effect_promise.borrow().clone().unwrap()
+        promise
     }
 }
 
 impl GamepadHapticActuator {
     /// <https://www.w3.org/TR/gamepad/#dom-gamepadhapticactuator-playeffect>
     /// We are in the task queued by the "in-parallel" steps.
-    pub(crate) fn handle_haptic_effect_completed(
-        &self,
-        completed_successfully: bool,
-        can_gc: CanGc,
-    ) {
+    fn handle_haptic_effect_completed(&self, cx: &mut JSContext, completed_successfully: bool) {
         if self.effect_sequence_id.get() != self.sequence_id.get() || !completed_successfully {
             return;
         }
-        let playing_effect_promise = self.playing_effect_promise.borrow_mut().take();
+        let playing_effect_promise = self
+            .playing_effect_promise
+            .safe_borrow_mut(cx.no_gc())
+            .take()
+            .map(|promise| promise.root(cx));
         if let Some(promise) = playing_effect_promise {
-            let message = DOMString::from("complete");
-            promise.resolve_native(&message, can_gc);
+            let message = DOMString::from_static("complete");
+            promise.resolve_native(cx, &message);
         }
     }
 
     /// <https://www.w3.org/TR/gamepad/#dom-gamepadhapticactuator-reset>
     /// We are in the task queued by the "in-parallel" steps.
-    pub(crate) fn handle_haptic_effect_stopped(&self, stopped_successfully: bool) {
+    pub(crate) fn handle_haptic_effect_stopped(
+        &self,
+        cx: &mut JSContext,
+        stopped_successfully: bool,
+    ) {
         if !stopped_successfully {
             return;
         }
 
-        let playing_effect_promise = self.playing_effect_promise.borrow_mut().take();
+        let playing_effect_promise = self
+            .playing_effect_promise
+            .safe_borrow_mut(cx.no_gc())
+            .take()
+            .map(|promise| promise.root(cx));
 
         if let Some(promise) = playing_effect_promise {
-            let trusted_promise = TrustedPromise::new(promise);
+            let trusted_promise = TrustedPromise::from(&promise);
             let sequence_id = self.sequence_id.get();
             let reset_sequence_id = self.reset_sequence_id.get();
             self.global().task_manager().gamepad_task_source().queue(
-                task!(complete_promise: move || {
+                task!(complete_promise: move |cx| {
                     if sequence_id != reset_sequence_id {
                         warn!("Mismatched sequence/reset sequence ids: {} != {}", sequence_id, reset_sequence_id);
                         return;
                     }
-                    let promise = trusted_promise.root();
-                    let message = DOMString::from("complete");
-                    promise.resolve_native(&message, CanGc::note());
+                    let promise = trusted_promise.root(cx);
+                    let message = DOMString::from_static("complete");
+                    promise.resolve_native(cx, &message);
                 })
             );
         }
@@ -360,23 +368,28 @@ impl GamepadHapticActuator {
 
         let this = Trusted::new(self);
         self.global().task_manager().gamepad_task_source().queue(
-            task!(stop_playing_effect: move || {
+            task!(stop_playing_effect: move |cx| {
                 let actuator = this.root();
-                let Some(promise) = actuator.playing_effect_promise.borrow_mut().take() else {
+                let playing_effect_promise = actuator
+                    .playing_effect_promise
+                    .safe_borrow_mut(cx.no_gc())
+                    .take()
+                    .map(|promise| promise.root(cx));
+                let Some(promise) = playing_effect_promise else {
                     return;
                 };
-                let message = DOMString::from("preempted");
-                promise.resolve_native(&message, CanGc::note());
+                let message = DOMString::from_static("preempted");
+                promise.resolve_native(cx, &message);
             }),
         );
 
-        let (send, _rcv) = ipc::channel().expect("ipc channel failure");
+        let callback = GenericCallback::new(|_| ()).expect("Could not create callback");
 
         let document = self.global().as_window().Document();
         let event = EmbedderMsg::StopGamepadHapticEffect(
             document.webview_id(),
             self.gamepad_index as usize,
-            send,
+            callback,
         );
         self.global().as_window().send_to_embedder(event);
     }

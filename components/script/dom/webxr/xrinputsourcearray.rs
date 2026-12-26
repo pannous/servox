@@ -3,19 +3,21 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::cell::DomRefCell;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
+use script_bindings::root::DomSlice;
 use webxr_api::{InputId, InputSource};
 
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::XRInputSourceArrayBinding::XRInputSourceArrayMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::event::Event;
 use crate::dom::window::Window;
 use crate::dom::xrinputsource::XRInputSource;
 use crate::dom::xrinputsourceschangeevent::XRInputSourcesChangeEvent;
 use crate::dom::xrsession::XRSession;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct XRInputSourceArray {
@@ -31,24 +33,20 @@ impl XRInputSourceArray {
         }
     }
 
-    pub(crate) fn new(window: &Window, can_gc: CanGc) -> DomRoot<XRInputSourceArray> {
-        reflect_dom_object(
-            Box::new(XRInputSourceArray::new_inherited()),
-            window,
-            can_gc,
-        )
+    pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<XRInputSourceArray> {
+        reflect_dom_object(cx, Box::new(XRInputSourceArray::new_inherited()), window)
     }
 
     pub(crate) fn add_input_sources(
         &self,
+        cx: &mut JSContext,
         session: &XRSession,
         inputs: &[InputSource],
-        can_gc: CanGc,
     ) {
         let global = self.global();
         let window = global.as_window();
 
-        let mut added = vec![];
+        rooted_vec!(let mut added);
         for info in inputs {
             // This is quadratic, but won't be a problem for the only case
             // where we add multiple input sources (the initial input sources case)
@@ -60,83 +58,93 @@ impl XRInputSourceArray {
                     .any(|i| i.id() == info.id),
                 "Should never add a duplicate input id!"
             );
-            let input = XRInputSource::new(window, session, info.clone(), can_gc);
-            self.input_sources.borrow_mut().push(Dom::from_ref(&input));
-            added.push(input);
+            let input = XRInputSource::new(cx, window, session, info.clone());
+            self.input_sources
+                .safe_borrow_mut(cx.no_gc())
+                .push(Dom::from_ref(&input));
+            added.push(input.as_traced());
         }
 
         let event = XRInputSourcesChangeEvent::new(
+            cx,
             window,
             atom!("inputsourceschange"),
             false,
             true,
             session,
-            &added,
+            added.as_ref_slice(),
             &[],
-            can_gc,
         );
-        event.upcast::<Event>().fire(session.upcast(), can_gc);
+        event.upcast::<Event>().fire(cx, session.upcast());
     }
 
-    pub(crate) fn remove_input_source(&self, session: &XRSession, id: InputId, can_gc: CanGc) {
+    pub(crate) fn remove_input_source(&self, cx: &mut JSContext, session: &XRSession, id: InputId) {
         let global = self.global();
         let window = global.as_window();
-        let removed = if let Some(i) = self.input_sources.borrow().iter().find(|i| i.id() == id) {
-            i.gamepad().update_connected(false, false, can_gc);
-            [DomRoot::from_ref(&**i)]
+
+        rooted_vec!(let mut removed);
+        if let Some(i) = self.input_sources.borrow().iter().find(|i| i.id() == id) {
+            #[cfg(feature = "gamepad")]
+            i.gamepad().update_connected(false);
+            removed.push(Dom::from_ref(&**i));
         } else {
             return;
-        };
+        }
 
         let event = XRInputSourcesChangeEvent::new(
+            cx,
             window,
             atom!("inputsourceschange"),
             false,
             true,
             session,
             &[],
-            &removed,
-            can_gc,
+            removed.as_ref_slice(),
         );
-        self.input_sources.borrow_mut().retain(|i| i.id() != id);
-        event.upcast::<Event>().fire(session.upcast(), can_gc);
+        self.input_sources
+            .safe_borrow_mut(cx.no_gc())
+            .retain(|i| i.id() != id);
+        event.upcast::<Event>().fire(cx, session.upcast());
     }
 
     pub(crate) fn add_remove_input_source(
         &self,
+        cx: &mut JSContext,
         session: &XRSession,
         id: InputId,
         info: InputSource,
-        can_gc: CanGc,
     ) {
         let global = self.global();
         let window = global.as_window();
-        let root;
-        let removed = if let Some(i) = self.input_sources.borrow().iter().find(|i| i.id() == id) {
-            i.gamepad().update_connected(false, false, can_gc);
-            root = [DomRoot::from_ref(&**i)];
-            &root as &[_]
+
+        rooted_vec!(let mut removed);
+        if let Some(i) = self.input_sources.borrow().iter().find(|i| i.id() == id) {
+            #[cfg(feature = "gamepad")]
+            i.gamepad().update_connected(false);
+            removed.push(Dom::from_ref(&**i));
         } else {
             warn!("Could not find removed input source with id {:?}", id);
-            &[]
-        };
-        self.input_sources.borrow_mut().retain(|i| i.id() != id);
-        let input = XRInputSource::new(window, session, info, can_gc);
-        self.input_sources.borrow_mut().push(Dom::from_ref(&input));
+        }
 
-        let added = [input];
+        self.input_sources
+            .safe_borrow_mut(cx.no_gc())
+            .retain(|i| i.id() != id);
+        let input = XRInputSource::new(cx, window, session, info);
+        self.input_sources
+            .safe_borrow_mut(cx.no_gc())
+            .push(Dom::from_ref(&input));
 
         let event = XRInputSourcesChangeEvent::new(
+            cx,
             window,
             atom!("inputsourceschange"),
             false,
             true,
             session,
-            &added,
-            removed,
-            can_gc,
+            &[&*input],
+            removed.as_ref_slice(),
         );
-        event.upcast::<Event>().fire(session.upcast(), can_gc);
+        event.upcast::<Event>().fire(cx, session.upcast());
     }
 
     pub(crate) fn find(&self, id: InputId) -> Option<DomRoot<XRInputSource>> {

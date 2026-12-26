@@ -11,23 +11,35 @@ feature-depth = 1
 # More documentation for the advisories section can be found here:
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
+# Our `mach` integration currently errors on warnings. We should add support
+# for warnings without failing tidy to mach and then change this to `warn`.
+# We don't want to deny yanked crates, since it creates incentives to update
+# quickly, which could be abused by supply-chain attacks that yank old versions.
+yanked = "allow"
 ignore = [
     # The crate `paste` is no longer maintained.
     "RUSTSEC-2024-0436",
-    # The crate `unic-char-range` is unmaintained.
-    "RUSTSEC-2025-0075",
-    # The crate `unic-common` is unmaintained.
-    "RUSTSEC-2025-0080",
-    # The crate `unic-char-property` is unmaintained.
-    "RUSTSEC-2025-0081",
-    # The crate `unic-ucd-version` is unmaintained.
-    "RUSTSEC-2025-0098",
-    # The crate `unic-ucd-ident` is unmaintained.
-    "RUSTSEC-2025-0100",
-    # The crate `rsa` is vulnerable to Marvin Attack that leaks
-    # cryptographic secret via side channel. Wait for a patch in stable
-    # release version from upstream.
-    "RUSTSEC-2023-0071",
+    # The crate `bincode` is unmaintained. This crate is now pinned in Servo.
+    # See the comment above `bincode` entry in Cargo.toml.
+    "RUSTSEC-2025-0141",
+    # The crate `ttf-parser` is unmaintained.
+    # This is a dependency of `usvg`, `rustybuzz`, `fontdb`.
+    # We will need to wait for upstream actions.
+    "RUSTSEC-2026-0192",
+    # The crate `zvariant` is unmaintained. Wait for `atspi-common` to start
+    # using `zbus`.
+    "RUSTSEC-2026-0370",
+    # The crate `zbus_names` is unmaintained. Wait for `atspi-common` to start
+    # using `zbus`.
+    "RUSTSEC-2026-0371",
+    # The crate `zvariant_derive` is unmaintained. Wait for `atspi-common` to start
+    # using `zbus`.
+    "RUSTSEC-2026-0372",
+    # The crate `chrono` is unmaintained. This is used by `tracing-perfetto`
+    "RUSTSEC-2026-0543",
+    # The crate `cookie` 0.16 is used by `webdriver` 0.54.0,
+    # which still requires `cookie` 0.16 and has no patched version.
+    "RUSTSEC-2026-0594",
 ]
 
 # This section is considered when running `cargo deny check licenses`
@@ -48,7 +60,6 @@ allow = [
     "ISC",
     "MIT",
     "MPL-2.0",
-    "OpenSSL",
     "OFL-1.1",
     "Ubuntu-font-1.0",
     "Unicode-3.0",
@@ -61,11 +72,7 @@ allow = [
 confidence-threshold = 0.8
 # Allow 1 or more licenses on a per-crate basis, so that particular licenses
 # aren't accepted for every possible crate as with the normal allow list
-exceptions = [
-    # rav1e depends on libfuzzer-sys when cfg(fuzzing) is true, which it isn't for servo builds.
-    # cargo-deny is being run with --all-features, so we need to explicitly make an exception here.
-    { allow = ["NCSA"], crate = "libfuzzer-sys" },
-]
+exceptions = []
 
 
 # This section is considered when running `cargo deny check bans`.
@@ -88,47 +95,32 @@ deny = [
 
 # List of crates to skip for the duplicate check:
 skip = [
+    "base64",
     "bitflags",
     "cookie",
-    "futures",
     "redox_syscall",
 
     # New versions of these dependencies is pulled in by GStreamer / GLib.
     "itertools",
 
-    # Duplicated by egui
-    "windows-strings",
+    # Duplicated by ndk and ndk-sys that are still on 0.3.1
+    "jni-sys",
 
-    # Duplicated by egui-file-dialog
-    "windows",
-    "windows-implement",
-    "windows-interface",
-    "windows-link",
-    "windows-result",
+    # Duplicated by egui
+    "foldhash",
+    "harfrust",
+    "read-fonts",
+    "skrifa",
 
     # Duplicated by winit.
     "windows-sys",
-    "windows-targets",
-    "windows_aarch64_gnullvm",
-    "windows_aarch64_msvc",
-    "windows_i686_gnu",
-    "windows_i686_msvc",
-    "windows_x86_64_gnu",
-    "windows_x86_64_gnullvm",
-    "windows_x86_64_msvc",
 
-    # Duplicated by zbus.
-    "windows_i686_gnullvm",
-
-    # wgpu has the latest and greatest.
-    "windows-core",
-
-    # rust-content-security-policy uses newest base64.
-    "base64",
+    # Duplicated by quite a few crates. The ecosystem seems
+    # to be upgrading slowly.
+    "windows-link",
 
     # Duplicated by gilrs.
     "core-foundation",
-    "mach2",
 
     # wgpu crates still depend on 1.1.0
     "rustc-hash",
@@ -137,16 +129,8 @@ skip = [
     "thiserror",
     "thiserror-impl",
 
-    # duplicated by webdriver
-    "h2",
-    "headers",
-    "headers-core",
-    "http",
-    "http-body",
-    "hyper",
-    "socket2",
-
     # duplicated by winit
+    "block2",
     "objc2-app-kit",
     "objc2-foundation",
     "objc2",
@@ -154,8 +138,8 @@ skip = [
     # duplicated by tungstenite
     "getrandom",
     "rand",
-    "rand_chacha",
     "rand_core",
+    "sha1",
 
     # duplicated by blurz/blurmock
     "hex",
@@ -166,9 +150,6 @@ skip = [
     # duplicated by async-io
     "rustix",
 
-    # duplicated by zbus-xml
-    "quick-xml",
-
     # duplicated by sea-query
     "heck",
 
@@ -177,24 +158,64 @@ skip = [
     # and bindgen updates the cexpr version
     "nom",
 
-    # duplicated by image 0.25
-    "cfg-expr",
-    "system-deps",
-    "target-lexicon",
+    # Dependency by quick_cache and other
+    "hashbrown",
 
-    # duplicated by core-graphics
-    "core-graphics-types",
+    # The following 5 duplicates were introduced when Servo's CI was failing to
+    # detect duplicates introduced in automatic dependabot PRs (#38945). They
+    # are added here to allow the fix for this issue to land as a priority.
+    # These need to be investigated separately to see if the duplication can be
+    # avoided.
+    "libloading",
 
-    # duplicated by winresource and proc-macro-crate. Once everything
-    # switches to the latest version of toml we can remove this. It's
-    # really just a build dep, so not a large problem.
+    # Duplicated by wgpu/egui+dependencies
+    "objc2-ui-kit",
+
+    # Duplicated by resvg/image
+    "tiny-skia",
+    "tiny-skia-path",
+
+    # Duplicated by content-security-policy
+    "sha2",
+
+    # Duplicated by sha1 and sha2, which are duplicated by tungstenite
+    # and content-security-policy.
+    "cpufeatures",
+    "crypto-common",
+    "digest",
+    "block-buffer",
+
+    # Duplicated by bindgen
+    "shlex",
+
+    # duplicated by mozjs which brings in new versions
+    "anstream",
+    "anstyle-parse",
+    "syn",
+    "toml",
     "toml_datetime",
-    "toml_edit",
+    "winnow",
 
-    # usvg depends on svgtypes, which depends on old version of kurbo
-    "kurbo",
+    # Duplicated by serde_with crate (proc macro helpers, so no binary size increase)
+    "darling",
+    "darling_core",
+    "darling_macro",
+
+    # env_logger still uses jiff 0.2
+    "jiff",
+    "jiff-core",
+
+    # duplicated by wgpu
+    "glow",
 ]
 
 # github.com organizations to allow git sources for
 [sources.allow-org]
-github = ["servo"]
+github = [
+    "servo",
+]
+
+# On our releases we switch to crates.io dependencies,
+# so explicitly allow unused allow-org entries to avoid errors.
+[sources]
+unused-allowed-org = "allow"

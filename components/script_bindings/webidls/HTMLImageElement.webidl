@@ -30,6 +30,7 @@ interface HTMLImageElement : HTMLElement {
   readonly attribute USVString currentSrc;
   [CEReactions]
            attribute DOMString referrerPolicy;
+  [CEReactions] attribute DOMString loading;
 
   Promise<undefined> decode();
 
@@ -49,7 +50,7 @@ partial interface HTMLImageElement {
   [CEReactions]
            attribute unsigned long vspace;
   [CEReactions]
-           attribute DOMString longDesc;
+  attribute USVString longDesc;
 
   [CEReactions]
   attribute [LegacyNullToEmptyString] DOMString border;

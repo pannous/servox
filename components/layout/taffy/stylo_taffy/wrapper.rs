@@ -6,26 +6,28 @@ use std::ops::Deref;
 
 use style::properties::ComputedValues;
 use style::values::CustomIdent;
-use style::values::computed::{GridTemplateAreas, LengthPercentage};
+use style::values::computed::{BorderSideWidth, GridTemplateAreas, LengthPercentage};
 use style::values::generics::grid::{TrackListValue, TrackRepeat, TrackSize};
+use style::values::specified::BorderStyle;
 use style::values::specified::position::NamedArea;
 use style::{Atom, OwnedSlice};
-use taffy::prelude::TaffyAuto;
 
-use super::{convert, stylo};
+use super::{as_clamped_i16, convert, stylo};
+use crate::fragment_tree::FragmentFlags;
+use crate::style_ext::ComputedValuesExt;
 
 /// A wrapper struct for anything that Deref's to a [`ComputedValues`], which
 /// implements Taffy's layout traits and can used with Taffy's layout algorithms.
 pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     pub style: T,
-    pub is_compressible_replaced: bool,
+    pub fragment_flags: FragmentFlags,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
-    pub fn new(style: T, is_compressible_replaced: bool) -> Self {
+    pub fn new(style: T, fragment_flags: FragmentFlags) -> Self {
         Self {
             style,
-            is_compressible_replaced,
+            fragment_flags,
         }
     }
 }
@@ -39,13 +41,23 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     }
 
     #[inline]
+    fn direction(&self) -> taffy::Direction {
+        convert::direction(self.style.slow_clone_direction())
+    }
+
+    #[inline]
     fn is_block(&self) -> bool {
         convert::is_block(self.style.get_box().display)
     }
 
     #[inline]
     fn is_compressible_replaced(&self) -> bool {
-        self.is_compressible_replaced
+        self.fragment_flags.is_compressible_replaced()
+    }
+
+    #[inline]
+    fn is_replaced(&self) -> bool {
+        self.fragment_flags.contains(FragmentFlags::IS_REPLACED)
     }
 
     #[inline]
@@ -73,20 +85,18 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     }
 
     #[inline]
+    fn is_containing_block(&self) -> taffy::ContainingBlockClaims {
+        let fixed = self
+            .style
+            .establishes_containing_block_for_all_descendants(self.fragment_flags);
+        let absolute = fixed ||
+            self.style
+                .establishes_containing_block_for_absolute_descendants(self.fragment_flags);
+        taffy::ContainingBlockClaims { absolute, fixed }
+    }
+
+    #[inline]
     fn inset(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
-        // Taffy doesn't support static nor sticky positionings, they are treated
-        // as relative. As a workaround, ignore the insets.
-        if matches!(
-            self.style.get_box().position,
-            stylo::Position::Static | stylo::Position::Sticky
-        ) {
-            return taffy::Rect {
-                left: taffy::LengthPercentageAuto::AUTO,
-                right: taffy::LengthPercentageAuto::AUTO,
-                top: taffy::LengthPercentageAuto::AUTO,
-                bottom: taffy::LengthPercentageAuto::AUTO,
-            };
-        }
         let position_styles = self.style.get_position();
         taffy::Rect {
             left: convert::inset(&position_styles.left),
@@ -106,20 +116,20 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     }
 
     #[inline]
-    fn min_size(&self) -> taffy::Size<taffy::Dimension> {
+    fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
         taffy::Size {
-            width: convert::dimension(&position_styles.min_width),
-            height: convert::dimension(&position_styles.min_height),
+            width: convert::min_size(&position_styles.min_width),
+            height: convert::min_size(&position_styles.min_height),
         }
     }
 
     #[inline]
-    fn max_size(&self) -> taffy::Size<taffy::Dimension> {
+    fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
         taffy::Size {
-            width: convert::max_size_dimension(&position_styles.max_width),
-            height: convert::max_size_dimension(&position_styles.max_height),
+            width: convert::max_size(&position_styles.max_width),
+            height: convert::max_size(&position_styles.max_height),
         }
     }
 
@@ -152,12 +162,19 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
-        let border_styles = self.style.get_border();
+        let border = self.style.get_border();
+        let resolve = |width: &BorderSideWidth, style: BorderStyle| {
+            taffy::LengthPercentage::length(if style.none_or_hidden() {
+                0.0
+            } else {
+                width.0.to_f32_px()
+            })
+        };
         taffy::Rect {
-            left: taffy::LengthPercentage::length(border_styles.border_left_width.to_f32_px()),
-            right: taffy::LengthPercentage::length(border_styles.border_right_width.to_f32_px()),
-            top: taffy::LengthPercentage::length(border_styles.border_top_width.to_f32_px()),
-            bottom: taffy::LengthPercentage::length(border_styles.border_bottom_width.to_f32_px()),
+            left: resolve(&border.border_left_width, border.border_left_style),
+            right: resolve(&border.border_right_width, border.border_right_style),
+            top: resolve(&border.border_top_width, border.border_top_style),
+            bottom: resolve(&border.border_bottom_width, border.border_bottom_style),
         }
     }
 }
@@ -271,9 +288,8 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
                 }))
             },
 
-            // TODO: Implement subgrid and masonry
+            // TODO: Implement subgrid
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
-            stylo::GenericGridTemplateComponent::Masonry => None,
         }
     }
 
@@ -292,9 +308,8 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
                 }))
             },
 
-            // TODO: Implement subgrid and masonry
+            // TODO: Implement subgrid
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
-            stylo::GenericGridTemplateComponent::Masonry => None,
         }
     }
 
@@ -333,15 +348,28 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
         }
     }
 
+    fn grid_template_area_row_count(&self) -> u16 {
+        match &self.style.get_position().grid_template_areas {
+            GridTemplateAreas::Areas(areas) => as_clamped_i16(areas.0.strings.len() as i32) as u16,
+            GridTemplateAreas::None => 0,
+        }
+    }
+
+    fn grid_template_area_column_count(&self) -> u16 {
+        match &self.style.get_position().grid_template_areas {
+            GridTemplateAreas::Areas(areas) => as_clamped_i16(areas.0.width as i32) as u16,
+            GridTemplateAreas::None => 0,
+        }
+    }
+
     fn grid_template_column_names(&self) -> Option<Self::TemplateLineNames<'_>> {
         match &self.style.get_position().grid_template_columns {
             stylo::GenericGridTemplateComponent::None => None,
             stylo::GenericGridTemplateComponent::TrackList(list) => {
                 Some(StyloLineNameIter::new(&list.line_names))
             },
-            // TODO: Implement subgrid and masonry
+            // TODO: Implement subgrid
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
-            stylo::GenericGridTemplateComponent::Masonry => None,
         }
     }
 
@@ -351,9 +379,8 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
             stylo::GenericGridTemplateComponent::TrackList(list) => {
                 Some(StyloLineNameIter::new(&list.line_names))
             },
-            // TODO: Implement subgrid and masonry
+            // TODO: Implement subgrid
             stylo::GenericGridTemplateComponent::Subgrid(_) => None,
-            stylo::GenericGridTemplateComponent::Masonry => None,
         }
     }
 
@@ -372,23 +399,23 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
     }
 
     #[inline]
-    fn align_content(&self) -> Option<taffy::AlignContent> {
+    fn align_content(&self) -> taffy::AlignContent {
         convert::content_alignment(self.style.get_position().align_content)
     }
 
     #[inline]
-    fn justify_content(&self) -> Option<taffy::JustifyContent> {
+    fn justify_content(&self) -> taffy::JustifyContent {
         convert::content_alignment(self.style.get_position().justify_content)
     }
 
     #[inline]
-    fn align_items(&self) -> Option<taffy::AlignItems> {
-        convert::item_alignment(self.style.get_position().align_items.0)
+    fn align_items(&self) -> taffy::AlignItems {
+        convert::items_alignment(self.style.get_position().align_items.0)
     }
 
     #[inline]
-    fn justify_items(&self) -> Option<taffy::AlignItems> {
-        convert::item_alignment(self.style.get_position().justify_items.computed.0.0)
+    fn justify_items(&self) -> taffy::AlignItems {
+        convert::items_alignment(self.style.get_position().justify_items.computed.0.0)
     }
 }
 
@@ -413,11 +440,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
 
     #[inline]
     fn align_self(&self) -> Option<taffy::AlignSelf> {
-        convert::item_alignment(self.style.get_position().align_self.0)
+        convert::self_alignment(self.style.get_position().align_self.0)
     }
 
     #[inline]
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
-        convert::item_alignment(self.style.get_position().justify_self.0)
+        convert::self_alignment(self.style.get_position().justify_self.0)
     }
 }

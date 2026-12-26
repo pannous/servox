@@ -14,7 +14,7 @@ mod timeout;
 mod user_prompt;
 
 use std::borrow::ToOwned;
-use std::cell::{Cell, LazyCell, RefCell};
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::net::{SocketAddr, SocketAddrV4};
@@ -22,48 +22,47 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use std::{env, fmt, process, thread};
 
-use base::generic_channel::{self, GenericSender, RoutedReceiver};
-use base::id::{BrowsingContextId, WebViewId};
 use base64::Engine;
 use capabilities::ServoCapabilities;
 use cookie::{CookieBuilder, Expiration, SameSite};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, after, select, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use embedder_traits::{
     CustomHandlersAutomationMode, EventLoopWaker, ImeEvent, InputEvent, JSValue,
-    JavaScriptEvaluationError, JavaScriptEvaluationResultSerializationError, MouseButton,
-    WebDriverCommandMsg, WebDriverFrameId, WebDriverJSResult, WebDriverLoadStatus,
-    WebDriverScriptCommand,
+    JavaScriptEvaluationError, JavaScriptEvaluationResultSerializationError, LoadStatus,
+    NewWindowTypeHint, WebDriverCommandMsg, WebDriverFrameId, WebDriverJSResult,
+    WebDriverLoadStatusMessage, WebDriverScriptCommand,
 };
 use euclid::{Point2D, Rect, Size2D};
 use http::method::Method;
 use image::{DynamicImage, ImageFormat};
-use ipc_channel::ipc::{self, IpcReceiver, TryRecvError};
 use keyboard_types::webdriver::{Event as DispatchStringEvent, KeyInputState, send_keys};
-use keyboard_types::{Code, Key, KeyState, KeyboardEvent, Location, NamedKey};
+use keyboard_types::{
+    Code, CompositionState, Key, KeyState, KeyboardEvent, Location, Modifiers, NamedKey,
+};
 use log::{debug, error, info};
+use rustc_hash::FxHashSet;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use servo_base::generic_channel::{self, GenericReceiver, GenericSender, RoutedReceiver};
+use servo_base::id::{BrowsingContextId, WebViewId};
 use servo_config::prefs::{self, PrefValue, Preferences};
 use servo_geometry::DeviceIndependentIntRect;
 use servo_url::ServoUrl;
 use style_traits::CSSPixel;
 use time::OffsetDateTime;
 use uuid::Uuid;
-#[cfg(not(any(target_env = "ohos", target_os = "android")))]
-use webdriver::actions::PointerMoveAction;
 use webdriver::actions::{
-    ActionSequence, ActionsType, KeyAction, KeyActionItem, KeyDownAction, KeyUpAction,
-    PointerAction, PointerActionItem, PointerActionParameters, PointerDownAction, PointerOrigin,
-    PointerType, PointerUpAction,
+    KeyAction, KeyActionItem, KeyDownAction, KeyUpAction, PointerAction, PointerActionItem,
+    PointerDownAction, PointerMoveAction, PointerOrigin, PointerType, PointerUpAction,
 };
 use webdriver::capabilities::CapabilitiesMatching;
 use webdriver::command::{
     ActionsParameters, AddCookieParameters, GetParameters, JavascriptCommandParameters,
     LocatorParameters, NewSessionParameters, NewWindowParameters, SendKeysParameters,
-    SwitchToFrameParameters, SwitchToWindowParameters, TimeoutsParameters, WebDriverCommand,
-    WebDriverExtensionCommand, WebDriverMessage, WindowRectParameters,
+    SetPermissionParameters, SwitchToFrameParameters, SwitchToWindowParameters, TimeoutsParameters,
+    WebDriverCommand, WebDriverExtensionCommand, WebDriverMessage, WindowRectParameters,
 };
 use webdriver::common::{
     Cookie, Date, LocatorStrategy, Parameters, ShadowRoot, WebElement, WebFrame, WebWindow,
@@ -74,11 +73,17 @@ use webdriver::response::{
     CloseWindowResponse, CookieResponse, CookiesResponse, ElementRectResponse, NewSessionResponse,
     NewWindowResponse, TimeoutsResponse, ValueResponse, WebDriverResponse, WindowRectResponse,
 };
-use webdriver::server::{self, Session, SessionTeardownKind, WebDriverHandler};
+use webdriver::server::{Session, SessionTeardownKind, WebDriverHandler};
 
-use crate::actions::{InputSourceState, PointerInputState};
+use crate::actions::{
+    ActionItem, ELEMENT_CLICK_BUTTON, InputSourceState, PendingActions, PointerInputState,
+};
 use crate::session::{PageLoadStrategy, WebDriverSession};
 use crate::timeout::{DEFAULT_PAGE_LOAD_TIMEOUT, SCREENSHOT_TIMEOUT};
+
+/// <https://262.ecma-international.org/6.0/#sec-number.max_safe_integer>
+/// 2^53 - 1
+pub(crate) static MAXIMUM_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 fn extension_routes() -> Vec<(Method, &'static str, ServoExtensionRoute)> {
     vec![
@@ -136,14 +141,15 @@ pub fn start_server(
     port: u16,
     embedder_sender: Sender<WebDriverCommandMsg>,
     event_loop_waker: Box<dyn EventLoopWaker>,
+    default_preferences: Preferences,
 ) {
-    let handler = Handler::new(embedder_sender, event_loop_waker);
+    let handler = Handler::new(embedder_sender, event_loop_waker, default_preferences);
 
     thread::Builder::new()
         .name("WebDriverHttpServer".to_owned())
         .spawn(move || {
             let address = SocketAddrV4::new("0.0.0.0".parse().unwrap(), port);
-            match server::start(
+            match webdriver::server::start(
                 SocketAddr::V4(address),
                 vec![],
                 vec![],
@@ -161,13 +167,16 @@ struct Handler {
     /// The threaded receiver on which we can block for a load-status.
     /// It will receive messages sent on the load_status_sender,
     /// and forwarded by the IPC router.
-    load_status_receiver: RoutedReceiver<WebDriverLoadStatus>,
+    load_status_receiver: RoutedReceiver<WebDriverLoadStatusMessage>,
     /// The IPC sender which we can clone and pass along to the constellation,
     /// for it to send us a load-status. Messages sent on it
     /// will be forwarded to the load_status_receiver.
-    load_status_sender: GenericSender<WebDriverLoadStatus>,
+    load_status_sender: GenericSender<WebDriverLoadStatusMessage>,
 
     session: Option<WebDriverSession>,
+
+    /// WebView with an in-flight navigation, per the constellation.
+    navigating_webviews: FxHashSet<WebViewId>,
 
     /// A [`Sender`] that sends messages to the embedder that this `WebDriver instance controls.
     /// In addition to sending a message, we must always wake up the embedder's event loop so it
@@ -181,10 +190,14 @@ struct Handler {
     /// Once these receivers receive a response, we know that the event has been handled.
     ///
     /// TODO: Once we upgrade crossbeam-channel this can be replaced with a `WaitGroup`.
-    pending_input_event_receivers: RefCell<Vec<Receiver<()>>>,
+    pending_input_event_receivers: Vec<Receiver<()>>,
 
-    /// Number of pending actions of which WebDriver is waiting for responses.
-    num_pending_actions: Cell<u32>,
+    /// Ongoing [`PointerMoveAction`] or [`WheelScrollAction`] that are being incrementally
+    /// processed across multiple execution cycles within the current tick.
+    pending_actions: Vec<PendingActions>,
+
+    /// The base set of preferences to treat as default when resetting.
+    default_preferences: Preferences,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -312,6 +325,7 @@ impl Serialize for WebDriverPrefValue {
                 .map(|value| WebDriverPrefValue(value.clone()))
                 .collect::<Vec<WebDriverPrefValue>>()
                 .serialize(serializer),
+            PrefValue::UInt(u) => serializer.serialize_u64(u),
         }
     }
 }
@@ -446,6 +460,7 @@ impl Handler {
     fn new(
         embedder_sender: Sender<WebDriverCommandMsg>,
         event_loop_waker: Box<dyn EventLoopWaker>,
+        default_preferences: Preferences,
     ) -> Handler {
         // Create a pair of both an IPC and a threaded channel,
         // keep the IPC sender to clone and pass to the constellation for each load,
@@ -459,10 +474,12 @@ impl Handler {
             load_status_sender,
             load_status_receiver,
             session: None,
+            navigating_webviews: Default::default(),
             embedder_sender,
             event_loop_waker,
+            default_preferences,
             pending_input_event_receivers: Default::default(),
-            num_pending_actions: Cell::new(0),
+            pending_actions: Default::default(),
         }
     }
 
@@ -480,6 +497,7 @@ impl Handler {
             .ok_or_else(|| WebDriverError::new(ErrorStatus::UnknownError, "No webview available"))
     }
 
+    // FIXME: This should be completely removed after we revamp the touch chain.
     fn send_input_event_to_embedder(&self, input_event: InputEvent) {
         let _ = self.send_message_to_embedder(WebDriverCommandMsg::InputEvent(
             self.verified_webview_id(),
@@ -488,7 +506,7 @@ impl Handler {
         ));
     }
 
-    fn send_blocking_input_event_to_embedder(&self, input_event: InputEvent) {
+    fn send_blocking_input_event_to_embedder(&mut self, input_event: InputEvent) {
         let (result_sender, result_receiver) = unbounded();
         if self
             .send_message_to_embedder(WebDriverCommandMsg::InputEvent(
@@ -498,9 +516,7 @@ impl Handler {
             ))
             .is_ok()
         {
-            self.pending_input_event_receivers
-                .borrow_mut()
-                .push(result_receiver);
+            self.pending_input_event_receivers.push(result_receiver);
         }
     }
 
@@ -515,21 +531,15 @@ impl Handler {
         Ok(())
     }
 
-    fn add_load_status_sender(&self) -> WebDriverResult<()> {
-        self.send_message_to_embedder(WebDriverCommandMsg::ScriptCommand(
-            self.browsing_context_id()?,
-            WebDriverScriptCommand::AddLoadStatusSender(
-                self.webview_id()?,
-                self.load_status_sender.clone(),
-            ),
+    fn add_load_status_sender(&self, webview_id: WebViewId) -> WebDriverResult<()> {
+        self.send_message_to_embedder(WebDriverCommandMsg::AddLoadStatusSender(
+            webview_id,
+            self.load_status_sender.clone(),
         ))
     }
 
-    fn clear_load_status_sender(&self) -> WebDriverResult<()> {
-        self.send_message_to_embedder(WebDriverCommandMsg::ScriptCommand(
-            self.browsing_context_id()?,
-            WebDriverScriptCommand::RemoveLoadStatusSender(self.webview_id()?),
-        ))
+    fn clear_load_status_sender(&self, webview_id: WebViewId) -> WebDriverResult<()> {
+        self.send_message_to_embedder(WebDriverCommandMsg::RemoveLoadStatusSender(webview_id))
     }
 
     // This function is called only if session and webview are verified.
@@ -537,9 +547,11 @@ impl Handler {
         self.session().unwrap().current_webview_id().unwrap()
     }
 
-    fn focused_webview_id(&self) -> WebDriverResult<Option<WebViewId>> {
+    fn webview_selected_for_interaction(&self) -> WebDriverResult<Option<WebViewId>> {
         let (sender, receiver) = generic_channel::oneshot().unwrap();
-        self.send_message_to_embedder(WebDriverCommandMsg::GetFocusedWebView(sender))?;
+        self.send_message_to_embedder(WebDriverCommandMsg::GetWebViewSelectedForInteraction(
+            sender,
+        ))?;
         // Wait until the document is ready before returning the top-level browsing context id.
         wait_for_oneshot_response(receiver)
     }
@@ -587,6 +599,10 @@ impl Handler {
             ));
         }
 
+        // Discard any navigation status messages left over from a previous session.
+        while self.load_status_receiver.try_recv().is_ok() {}
+        self.navigating_webviews.clear();
+
         // Step 2. Skip because the step is only applied to an intermediary node.
         // Step 3. Skip since all sessions are http for now.
 
@@ -612,31 +628,30 @@ impl Handler {
         let response = NewSessionResponse::new(session_id.to_string(), Value::Object(capabilities));
 
         // Step 8. Set session' current top-level browsing context
-        match self.focused_webview_id()? {
-            Some(webview_id) => {
-                self.session_mut()?.set_webview_id(webview_id);
-                self.session_mut()?
-                    .set_browsing_context_id(BrowsingContextId::from(webview_id));
-            },
+        let webview_id = match self.webview_selected_for_interaction()? {
+            Some(webview_id) => webview_id,
             None => {
                 // This happens when there is no open webview.
                 // We need to create a new one. See https://github.com/servo/servo/issues/37408
                 let (sender, receiver) = generic_channel::oneshot().unwrap();
 
-                self.send_message_to_embedder(WebDriverCommandMsg::NewWebView(
+                self.send_message_to_embedder(WebDriverCommandMsg::NewWindow(
+                    NewWindowTypeHint::Auto,
                     sender,
-                    Some(self.load_status_sender.clone()),
                 ))?;
                 let webview_id = receiver
                     .recv()
                     .expect("IPC failure when creating new webview for new session");
-                self.focus_webview(webview_id)?;
-                self.session_mut()?.set_webview_id(webview_id);
-                self.session_mut()?
-                    .set_browsing_context_id(BrowsingContextId::from(webview_id));
-                let _ = self.wait_document_ready(Some(3000));
+                self.select_webview_for_interaction(webview_id)?;
+                webview_id
             },
         };
+
+        self.session_mut()?.set_webview_id(webview_id);
+        self.wait_until_browsing_context_is_open(BrowsingContextId::from(webview_id))?;
+        self.session_mut()?
+            .set_browsing_context_id(BrowsingContextId::from(webview_id));
+        self.add_load_status_sender(webview_id)?;
 
         // Step 9. Set the request queue to a new queue.
         // Skip here because the requests are handled in the external crate.
@@ -647,6 +662,14 @@ impl Handler {
 
     /// <https://w3c.github.io/webdriver/#dfn-delete-session>
     fn handle_delete_session(&mut self) -> WebDriverResult<WebDriverResponse> {
+        if let Some(webview_id) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.current_webview_id())
+        {
+            let _ = self.clear_load_status_sender(webview_id);
+        }
+
         // Step 1. If session is http, close the session
         self.session = None;
 
@@ -719,12 +742,11 @@ impl Handler {
         // Step 4. Handle any user prompt.
         self.handle_any_user_prompts(webview_id)?;
 
-        let cmd_msg =
-            WebDriverCommandMsg::LoadUrl(webview_id, url, self.load_status_sender.clone());
+        let cmd_msg = WebDriverCommandMsg::LoadUrl(webview_id, url);
         self.send_message_to_embedder(cmd_msg)?;
 
         // Step 8.2.1: try to wait for navigation to complete.
-        self.wait_for_navigation_complete()?;
+        self.wait_for_navigation_to_complete()?;
 
         // Step 8.3. Set current browsing context with session and current top browsing context
         self.session_mut()?
@@ -733,107 +755,129 @@ impl Handler {
         Ok(WebDriverResponse::Void)
     }
 
-    fn wait_document_ready(&self, timeout: Option<u64>) -> WebDriverResult<WebDriverResponse> {
-        let timeout_channel = match timeout {
-            Some(timeout) => after(Duration::from_millis(timeout)),
-            None => crossbeam_channel::never(),
-        };
-
-        select! {
-            recv(self.load_status_receiver) -> res => {
-                match res {
-                    // If the navigation is navigation to IFrame, no document state event is fired.
-                    Ok(Ok(WebDriverLoadStatus::Blocked)) => {
-                        // TODO: evaluate the correctness later
-                        // Load status is block means an user prompt is shown.
-                        // Alot of tests expect this to return success
-                        // then the user prompt is handled in the next command.
-                        // If user prompt can't be handler, next command returns
-                        // an error anyway.
-                        Ok(WebDriverResponse::Void)
-                    },
-                    Ok(Ok(WebDriverLoadStatus::Complete)) |
-                    Ok(Ok(WebDriverLoadStatus::NavigationStop)) =>
-                        Ok(WebDriverResponse::Void)
-                    ,
-                    _ => Err(WebDriverError::new(
+    /// Process every load status message that is currently available without blocking.
+    fn pump_load_statuses(&mut self) -> WebDriverResult<()> {
+        while let Ok(result) = self.load_status_receiver.try_recv() {
+            match result {
+                Ok(message) => self.handle_load_status(message),
+                Err(error) => {
+                    return Err(WebDriverError::new(
                         ErrorStatus::UnknownError,
-                        "Unexpected load status received while waiting for document ready state",
-                    )),
-                }
+                        format!("Load status channel error: {error}"),
+                    ));
+                },
+            }
+        }
+        Ok(())
+    }
+
+    /// Manages [`Self::navigating_webviews`] based on [`WebDriverLoadStatusMessage`].
+    fn handle_load_status(&mut self, message: WebDriverLoadStatusMessage) {
+        match message.status {
+            LoadStatus::Started => {
+                self.navigating_webviews.insert(message.webview_id);
             },
-            recv(timeout_channel) -> _ => Err(
-                WebDriverError::new(ErrorStatus::Timeout, "Load timed out")
-            ),
+            LoadStatus::Stopped | LoadStatus::Complete => {
+                self.navigating_webviews.remove(&message.webview_id);
+            },
+            LoadStatus::HeadParsed => {},
         }
     }
 
-    /// <https://w3c.github.io/webdriver/#dfn-wait-for-navigation-to-complete>
-    fn wait_for_navigation_complete(&self) -> WebDriverResult<WebDriverResponse> {
-        debug!("waiting for load");
+    /// Block until the next load status message, up to `deadline` if provided.
+    fn receive_load_status(
+        &self,
+        deadline: Option<Instant>,
+    ) -> WebDriverResult<WebDriverLoadStatusMessage> {
+        let received = match deadline {
+            Some(deadline) => self
+                .load_status_receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            None => self
+                .load_status_receiver
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+        };
 
-        let session = self.session()?;
+        match received {
+            Ok(Ok(message)) => Ok(message),
+            Ok(Err(ipc_error)) => Err(WebDriverError::new(
+                ErrorStatus::UnknownError,
+                format!("Load status channel ipc error: {ipc_error}"),
+            )),
+            Err(RecvTimeoutError::Timeout) => {
+                Err(WebDriverError::new(ErrorStatus::Timeout, "Load timed out"))
+            },
+            Err(RecvTimeoutError::Disconnected) => Err(WebDriverError::new(
+                ErrorStatus::UnknownError,
+                "Load status channel disconnected",
+            )),
+        }
+    }
+
+    /// Ask the Constellation whether a navigation is in progress for `webview_id`, and
+    /// record the answer locally.
+    fn synchronize_navigation_state(&mut self, webview_id: WebViewId) -> WebDriverResult<()> {
+        let (sender, receiver) = generic_channel::oneshot().unwrap();
+        self.send_message_to_embedder(WebDriverCommandMsg::IsNavigationInProgress(
+            webview_id, sender,
+        ))?;
+        if wait_for_oneshot_response(receiver)? {
+            self.navigating_webviews.insert(webview_id);
+        }
+        Ok(())
+    }
+
+    /// <https://w3c.github.io/webdriver/#dfn-wait-for-navigation-to-complete>
+    fn wait_for_navigation_to_complete(&mut self) -> WebDriverResult<WebDriverResponse> {
+        debug!("waiting for navigation to complete");
+
+        let webview_id = self.webview_id()?;
 
         // Step 1. If session's page loading strategy is "none",
         // return success with data null.
-        if session.page_loading_strategy() == PageLoadStrategy::None {
+        if self.session()?.page_loading_strategy() == PageLoadStrategy::None {
+            return Ok(WebDriverResponse::Void);
+        }
+
+        self.pump_load_statuses()?;
+        if !self.navigating_webviews.contains(&webview_id) {
+            // A script-initiated navigation reports its start asynchronously.
+            self.synchronize_navigation_state(webview_id)?;
+        }
+        // Nothing to wait for; step 2 would return success too, so skip asking the
+        // embedder about the browsing context.
+        if !self.navigating_webviews.contains(&webview_id) {
+            return Ok(WebDriverResponse::Void);
+        }
+        // A prompt pauses the document load and only a command can dismiss it, so
+        // waiting here would deadlock.
+        if self.current_user_prompt(webview_id)?.is_some() {
             return Ok(WebDriverResponse::Void);
         }
 
         // Step 2. If session's current browsing context is no longer open,
         // return success with data null.
         if self
-            .verify_browsing_context_is_open(self.browsing_context_id()?)
+            .verify_top_level_browsing_context_is_open(webview_id)
             .is_err()
         {
             return Ok(WebDriverResponse::Void);
         }
 
-        // Step 3. let timeout be the session's page load timeout.
-        let timeout = session.session_timeouts().page_load;
+        // Step 3. Let timeout be the session's page load timeout.
+        let timeout = self.session()?.session_timeouts().page_load;
 
-        // TODO: Step 4. Implement timer parameter
-
-        let result = self.wait_document_ready(timeout);
-        debug!("finished waiting for load with {:?}", result);
-        result
-    }
-
-    /// <https://w3c.github.io/webdriver/#dfn-wait-for-navigation-to-complete>
-    fn wait_for_navigation(&self) -> WebDriverResult<WebDriverResponse> {
-        let navigation_status = match self.load_status_receiver.try_recv() {
-            Ok(Ok(status)) => status,
-            // Empty channel means no navigation started. Nothing to wait for.
-            Err(crossbeam_channel::TryRecvError::Empty) => {
+        // Steps 4-5. Wait for the navigation to mature and then for the document to reach
+        // the readiness target.
+        // TODO: Implement document readiness.
+        let deadline = timeout.map(|timeout| Instant::now() + Duration::from_millis(timeout));
+        loop {
+            let message = self.receive_load_status(deadline)?;
+            self.handle_load_status(message);
+            if !self.navigating_webviews.contains(&webview_id) {
                 return Ok(WebDriverResponse::Void);
-            },
-            Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                return Err(WebDriverError::new(
-                    ErrorStatus::UnknownError,
-                    "Load status channel disconnected",
-                ));
-            },
-            Ok(Err(ipc_error)) => {
-                return Err(WebDriverError::new(
-                    ErrorStatus::UnknownError,
-                    format!("Load status channel ipc error: {ipc_error}"),
-                ));
-            },
-        };
-
-        match navigation_status {
-            WebDriverLoadStatus::NavigationStart => self.wait_for_navigation_complete(),
-            // If the load status is timeout, return an error
-            WebDriverLoadStatus::Timeout => Err(WebDriverError::new(
-                ErrorStatus::Timeout,
-                "Navigation timed out",
-            )),
-            // If the load status is blocked, it means a user prompt is shown.
-            // We should handle the user prompt in the next command.
-            WebDriverLoadStatus::Blocked => Ok(WebDriverResponse::Void),
-            WebDriverLoadStatus::NavigationStop | WebDriverLoadStatus::Complete => {
-                unreachable!("Unexpected load status received")
-            },
+            }
         }
     }
 
@@ -848,7 +892,7 @@ impl Handler {
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(webview_id)?;
 
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         self.top_level_script_command(
             WebDriverScriptCommand::GetUrl(sender),
             VerifyBrowsingContextIsOpen::No,
@@ -898,7 +942,7 @@ impl Handler {
 
         // Step 11. In case the Set Window Rect command is partially supported
         // (i.e. some combinations of arguments are supported but not others),
-        // the implmentation is expected to continue with the remaining steps.
+        // the implementation is expected to continue with the remaining steps.
         // DO NOT return "unsupported operation".
 
         let webview_id = self.webview_id()?;
@@ -996,7 +1040,7 @@ impl Handler {
         let webview_id = self.webview_id()?;
         self.handle_any_user_prompts(webview_id)?;
 
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         self.browsing_context_script_command(
             WebDriverScriptCommand::IsEnabled(element.to_string(), sender),
             VerifyBrowsingContextIsOpen::No,
@@ -1017,7 +1061,7 @@ impl Handler {
         let webview_id = self.webview_id()?;
         self.handle_any_user_prompts(webview_id)?;
 
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         self.browsing_context_script_command(
             WebDriverScriptCommand::IsSelected(element.to_string(), sender),
             VerifyBrowsingContextIsOpen::No,
@@ -1029,7 +1073,7 @@ impl Handler {
     }
 
     /// <https://w3c.github.io/webdriver/#back>
-    fn handle_go_back(&self) -> WebDriverResult<WebDriverResponse> {
+    fn handle_go_back(&mut self) -> WebDriverResult<WebDriverResponse> {
         let webview_id = self.webview_id()?;
         // Step 1. If session's current top-level browsing context is no longer open,
         // return error with error code no such window.
@@ -1038,15 +1082,12 @@ impl Handler {
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(webview_id)?;
 
-        self.send_message_to_embedder(WebDriverCommandMsg::GoBack(
-            webview_id,
-            self.load_status_sender.clone(),
-        ))?;
-        self.wait_for_navigation_complete()
+        self.send_message_to_embedder(WebDriverCommandMsg::GoBack(webview_id))?;
+        self.wait_for_navigation_to_complete()
     }
 
     /// <https://w3c.github.io/webdriver/#forward>
-    fn handle_go_forward(&self) -> WebDriverResult<WebDriverResponse> {
+    fn handle_go_forward(&mut self) -> WebDriverResult<WebDriverResponse> {
         let webview_id = self.webview_id()?;
         // Step 1. If session's current top-level browsing context is no longer open,
         // return error with error code no such window.
@@ -1055,11 +1096,8 @@ impl Handler {
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(webview_id)?;
 
-        self.send_message_to_embedder(WebDriverCommandMsg::GoForward(
-            webview_id,
-            self.load_status_sender.clone(),
-        ))?;
-        self.wait_for_navigation_complete()
+        self.send_message_to_embedder(WebDriverCommandMsg::GoForward(webview_id))?;
+        self.wait_for_navigation_to_complete()
     }
 
     /// <https://w3c.github.io/webdriver/#refresh>
@@ -1072,11 +1110,11 @@ impl Handler {
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(webview_id)?;
 
-        let cmd_msg = WebDriverCommandMsg::Refresh(webview_id, self.load_status_sender.clone());
+        let cmd_msg = WebDriverCommandMsg::Refresh(webview_id);
         self.send_message_to_embedder(cmd_msg)?;
 
         // Step 4.1: Try to wait for navigation to complete.
-        self.wait_for_navigation_complete()?;
+        self.wait_for_navigation_to_complete()?;
 
         // Step 5. Set current browsing context with session and current top browsing context.
         self.session_mut()?
@@ -1095,7 +1133,7 @@ impl Handler {
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(webview_id)?;
 
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
 
         self.top_level_script_command(
             WebDriverScriptCommand::GetTitle(sender),
@@ -1193,7 +1231,7 @@ impl Handler {
     /// <https://w3c.github.io/webdriver/#new-window>
     fn handle_new_window(
         &mut self,
-        _parameters: &NewWindowParameters,
+        parameters: &NewWindowParameters,
     ) -> WebDriverResult<WebDriverResponse> {
         let (sender, receiver) = generic_channel::oneshot().unwrap();
 
@@ -1206,14 +1244,30 @@ impl Handler {
         // Step 3. Handle any user prompt.
         self.handle_any_user_prompts(webview_id)?;
 
-        let cmd_msg =
-            WebDriverCommandMsg::NewWebView(sender, Some(self.load_status_sender.clone()));
-        // Step 5. Create a new top-level browsing context by running the window open steps.
-        // This MUST be done without invoking the focusing steps.
-        self.send_message_to_embedder(cmd_msg)?;
+        // Step 4. Let type hint be the result of getting the property "type" from
+        // parameters.
+        let type_hint = match parameters.type_hint.as_deref() {
+            Some("tab") => NewWindowTypeHint::Tab,
+            Some("window") => NewWindowTypeHint::Window,
+            _ => NewWindowTypeHint::Auto,
+        };
+
+        // Step 5. Create a new top-level browsing context by running the window open
+        // steps with URL set to "about:blank", target set to the empty string, and
+        // features set to "noopener" and the user agent configured to create a new
+        // browsing context. This must be done without invoking the focusing steps for the
+        // created browsing context. If type hint has the value "tab", and the
+        // implementation supports multiple browsing context in the same OS window, the
+        // new browsing context should share an OS window with session's current browsing
+        // context. If type hint is "window", and the implementation supports multiple
+        // browsing contexts in separate OS windows, the created browsing context should
+        // be in a new OS window. In all other cases the details of how the browsing
+        // context is presented to the user are implementation defined.
+        self.send_message_to_embedder(WebDriverCommandMsg::NewWindow(type_hint, sender))?;
 
         if let Ok(webview_id) = receiver.recv() {
-            let _ = self.wait_for_navigation_complete();
+            // The embedder creates the `WebView` before its top-level browsing context.
+            self.wait_until_browsing_context_is_open(BrowsingContextId::from(webview_id))?;
             let handle = self
                 .get_window_handle(webview_id)
                 .expect("Failed to get window handle of an existing webview");
@@ -1286,7 +1340,7 @@ impl Handler {
 
         // Step 2. If session's current parent browsing context is no longer open,
         // return error with error code no such window.
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetParentFrameId(sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::Yes)?;
 
@@ -1321,14 +1375,20 @@ impl Handler {
             ));
         };
 
+        // The embedder creates the `WebView` before its top-level browsing context.
+        // Even if the `webview_id` exists, browsing context may not activate yet.
+        self.wait_until_browsing_context_is_open(BrowsingContextId::from(webview_id))?;
+
         let session = self.session_mut()?;
         session.set_webview_id(webview_id);
         session.set_browsing_context_id(BrowsingContextId::from(webview_id));
 
+        self.add_load_status_sender(webview_id)?;
+
         // Step 5. Update any implementation-specific state that would result
         // from the user selecting session's current browsing context for interaction,
         // without altering OS-level focus.
-        self.focus_webview(webview_id)?;
+        self.select_webview_for_interaction(webview_id)?;
 
         Ok(WebDriverResponse::Void)
     }
@@ -1337,7 +1397,7 @@ impl Handler {
         &mut self,
         frame_id: WebDriverFrameId,
     ) -> WebDriverResult<WebDriverResponse> {
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetBrowsingContextId(frame_id, sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::Yes)?;
         self.handle_any_user_prompts(self.webview_id()?)?;
@@ -1374,7 +1434,9 @@ impl Handler {
         let (implicit_wait, sleep_interval) = {
             let timeouts = self.session()?.session_timeouts();
             (
-                Duration::from_millis(timeouts.implicit_wait.unwrap_or(0)),
+                timeouts
+                    .implicit_wait
+                    .map_or(Duration::MAX, Duration::from_millis),
                 Duration::from_millis(timeouts.sleep_interval),
             )
         };
@@ -1413,7 +1475,7 @@ impl Handler {
         self.handle_any_user_prompts(self.webview_id()?)?;
 
         self.implicit_wait(|| {
-            let (sender, receiver) = ipc::channel().unwrap();
+            let (sender, receiver) = generic_channel::channel().unwrap();
             let cmd = match parameters.using {
                 LocatorStrategy::CSSSelector => WebDriverScriptCommand::FindElementsCSSSelector(
                     parameters.value.clone(),
@@ -1479,7 +1541,7 @@ impl Handler {
         self.handle_any_user_prompts(self.webview_id()?)?;
 
         self.implicit_wait(|| {
-            let (sender, receiver) = ipc::channel().unwrap();
+            let (sender, receiver) = generic_channel::channel().unwrap();
 
             let cmd = match parameters.using {
                 LocatorStrategy::CSSSelector => {
@@ -1544,7 +1606,7 @@ impl Handler {
         self.handle_any_user_prompts(self.webview_id()?)?;
 
         self.implicit_wait(|| {
-            let (sender, receiver) = ipc::channel().unwrap();
+            let (sender, receiver) = generic_channel::channel().unwrap();
 
             let cmd = match parameters.using {
                 LocatorStrategy::CSSSelector => {
@@ -1610,7 +1672,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetElementShadowRoot(element.to_string(), sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
         // Step 5. If shadow root is null, return error with error code no such shadow root.
@@ -1629,7 +1691,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetElementRect(element.to_string(), sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
         let rect = wait_for_ipc_response_flatten(receiver)?;
@@ -1649,7 +1711,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetElementText(element.to_string(), sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
         Ok(WebDriverResponse::Generic(ValueResponse(
@@ -1664,7 +1726,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetActiveElement(sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
         let value =
@@ -1691,8 +1753,23 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetComputedRole(element.to_string(), sender);
+        self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
+        Ok(WebDriverResponse::Generic(ValueResponse(
+            serde_json::to_value(wait_for_ipc_response_flatten(receiver)?)?,
+        )))
+    }
+
+    /// <https://w3c.github.io/webdriver/#get-computed-label>
+    fn handle_computed_label(&self, element: &WebElement) -> WebDriverResult<WebDriverResponse> {
+        // Step 1. If session's current browsing context is no longer open,
+        // return error with error code no such window.
+        self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
+        // Step 2. Handle any user prompt.
+        self.handle_any_user_prompts(self.webview_id()?)?;
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let cmd = WebDriverScriptCommand::GetComputedLabel(element.to_string(), sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
         Ok(WebDriverResponse::Generic(ValueResponse(
             serde_json::to_value(wait_for_ipc_response_flatten(receiver)?)?,
@@ -1706,7 +1783,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetElementTagName(element.to_string(), sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
         Ok(WebDriverResponse::Generic(ValueResponse(
@@ -1725,7 +1802,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetElementAttribute(
             element.to_string(),
             name.to_owned(),
@@ -1748,7 +1825,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
 
         let cmd = WebDriverScriptCommand::GetElementProperty(
             element.to_string(),
@@ -1773,7 +1850,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd =
             WebDriverScriptCommand::GetElementCSS(element.to_string(), name.to_owned(), sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
@@ -1789,7 +1866,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetCookies(sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
         let cookies = wait_for_ipc_response_flatten(receiver)?;
@@ -1807,7 +1884,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::GetCookie(name, sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
         let cookies = wait_for_ipc_response_flatten(receiver)?;
@@ -1831,7 +1908,19 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
+
+        // Step 6. cookie expiry time is not an integer type,
+        // or it less than 0 or greater than the maximum safe integer,
+        // return error with error code invalid argument.
+        if let Some(ref expiry) = params.expiry &&
+            expiry.0 > MAXIMUM_SAFE_INTEGER
+        {
+            return Err(WebDriverError::new(
+                ErrorStatus::InvalidArgument,
+                "expiry time greater than maximum safe integer",
+            ));
+        }
 
         let mut cookie_builder =
             CookieBuilder::new(params.name.to_owned(), params.value.to_owned())
@@ -1844,9 +1933,10 @@ impl Handler {
             cookie_builder = cookie_builder.path(path.clone());
         }
         if let Some(ref expiry) = params.expiry {
-            if let Ok(datetime) = OffsetDateTime::from_unix_timestamp(expiry.0 as i64) {
-                cookie_builder = cookie_builder.expires(datetime);
-            }
+            let datetime = OffsetDateTime::from_unix_timestamp(expiry.0 as i64).map_err(|_| {
+                WebDriverError::new(ErrorStatus::InvalidArgument, "invalid expiry time")
+            })?;
+            cookie_builder = cookie_builder.expires(datetime);
         }
         if let Some(ref same_site) = params.sameSite {
             cookie_builder = match same_site.as_str() {
@@ -1873,7 +1963,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::DeleteCookie(name, sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
         wait_for_ipc_response_flatten(receiver)?;
@@ -1887,9 +1977,9 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::DeleteCookies(sender);
-        self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::Yes)?;
+        self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
         wait_for_ipc_response_flatten(receiver)?;
         Ok(WebDriverResponse::Void)
     }
@@ -1898,13 +1988,10 @@ impl Handler {
     fn handle_get_timeouts(&mut self) -> WebDriverResult<WebDriverResponse> {
         let timeouts = self.session()?.session_timeouts();
 
-        // FIXME: The specification says that all of these values can be `null`, but the `webdriver` crate
-        // only supports setting `script` as null. When set to null, report these values as being the
-        // default ones for now.
         let timeouts = TimeoutsResponse {
             script: timeouts.script,
-            page_load: timeouts.page_load.unwrap_or(DEFAULT_PAGE_LOAD_TIMEOUT),
-            implicit: timeouts.implicit_wait.unwrap_or(0),
+            page_load: timeouts.page_load,
+            implicit: timeouts.implicit_wait,
         };
 
         Ok(WebDriverResponse::Timeouts(timeouts))
@@ -1921,10 +2008,10 @@ impl Handler {
             session.session_timeouts_mut().script = timeout;
         }
         if let Some(timeout) = parameters.page_load {
-            session.session_timeouts_mut().page_load = Some(timeout);
+            session.session_timeouts_mut().page_load = timeout;
         }
         if let Some(timeout) = parameters.implicit {
-            session.session_timeouts_mut().implicit_wait = Some(timeout);
+            session.session_timeouts_mut().implicit_wait = timeout;
         }
 
         Ok(WebDriverResponse::Void)
@@ -1937,7 +2024,7 @@ impl Handler {
         self.verify_browsing_context_is_open(self.browsing_context_id()?)?;
         // Step 2. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
 
         let cmd = WebDriverScriptCommand::GetPageSource(sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
@@ -1961,7 +2048,9 @@ impl Handler {
         self.handle_any_user_prompts(self.webview_id()?)?;
 
         // Step 5. Let actions by tick be the result of trying to extract an action sequence
-        let actions_by_tick = self.extract_an_action_sequence(parameters.actions);
+        let actions_by_tick = self
+            .extract_an_action_sequence(parameters.actions)
+            .map_err(|error| WebDriverError::new(error, ""))?;
 
         // Step 6. Dispatch actions with current browsing context
         match self.dispatch_actions(actions_by_tick, browsing_context) {
@@ -2011,16 +2100,15 @@ impl Handler {
     ) -> WebDriverResult<WebDriverResponse> {
         // Step 1. Let body and arguments be the result of trying to extract the script arguments
         // from a request with argument parameters.
-        let (func_body, args_string) = self.extract_script_arguments(parameters)?;
-        // This is pretty ugly; we really want something that acts like
-        // new Function() and then takes the resulting function and executes
-        // it with a vec of arguments.
+        let (function_body, arguments_vec) = self.extract_script_arguments(parameters)?;
+        let joined_arguments = arguments_vec.join(", ");
+
         let script = format!(
-            "(function() {{ {}\n }})({})",
-            func_body,
-            args_string.join(", ")
+            r#"(async function() {{
+                {function_body}
+               }})({joined_arguments})"#
         );
-        debug!("{}", script);
+        debug!("Executing {script}");
 
         // Step 2. If session's current browsing context is no longer open,
         // return error with error code no such window.
@@ -2029,15 +2117,17 @@ impl Handler {
         // Step 3. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
 
-        let (sender, receiver) = ipc::channel().unwrap();
-        let cmd = WebDriverScriptCommand::ExecuteScript(script, sender);
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let cmd = WebDriverScriptCommand::ExecuteScriptWithCallback(script, sender);
+
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
 
         let timeout_duration = self
             .session()?
             .session_timeouts()
             .script
-            .map(Duration::from_millis);
+            .map_or(Duration::MAX, Duration::from_millis);
+
         let result = wait_for_script_ipc_response_with_timeout(receiver, timeout_duration)?;
 
         self.javascript_evaluation_result_to_webdriver_response(result)
@@ -2049,23 +2139,21 @@ impl Handler {
     ) -> WebDriverResult<WebDriverResponse> {
         // Step 1. Let body and arguments be the result of trying to extract the script arguments
         // from a request with argument parameters.
-        let (function_body, mut args_string) = self.extract_script_arguments(parameters)?;
-        args_string.push("resolve".to_string());
+        let (function_body, mut arguments_vec) = self.extract_script_arguments(parameters)?;
+        arguments_vec.push("(value) => resolve(value)".into());
+        let joined_arguments = arguments_vec.join(", ");
 
-        let joined_args = args_string.join(", ");
         let script = format!(
             r#"(function() {{
-              let webdriverPromise = new Promise(function(resolve, reject) {{
+                return new Promise(function(resolve, reject) {{
                   (async function() {{
                     {function_body}
-                  }})({joined_args})
-                    .then((v) => {{}}, (err) => reject(err))
-              }})
-              .then((v) => window.webdriverCallback(v), (r) => window.webdriverException(r))
-              .catch((r) => window.webdriverException(r));
-            }})();"#,
+                  }}({joined_arguments}))
+                    .catch(reject)
+                  }});
+              }})()"#,
         );
-        debug!("{}", script);
+        debug!("Executing {script}");
 
         // Step 2. If session's current browsing context is no longer open,
         // return error with error code no such window.
@@ -2074,9 +2162,9 @@ impl Handler {
         // Step 3. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
 
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         self.browsing_context_script_command(
-            WebDriverScriptCommand::ExecuteAsyncScript(script, sender),
+            WebDriverScriptCommand::ExecuteScriptWithCallback(script, sender),
             VerifyBrowsingContextIsOpen::No,
         )?;
 
@@ -2084,7 +2172,7 @@ impl Handler {
             .session()?
             .session_timeouts()
             .script
-            .map(Duration::from_millis);
+            .map_or(Duration::MAX, Duration::from_millis);
         let result = wait_for_script_ipc_response_with_timeout(receiver, timeout_duration)?;
 
         self.javascript_evaluation_result_to_webdriver_response(result)
@@ -2150,7 +2238,7 @@ impl Handler {
         // Step 4. Handle any user prompt.
         self.handle_any_user_prompts(self.webview_id()?)?;
 
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::WillSendKeys(
             element.to_string(),
             keys.text.to_string(),
@@ -2169,9 +2257,13 @@ impl Handler {
         let id = Uuid::new_v4().to_string();
 
         // Step 12. Add an input source
-        self.session_mut()?
-            .input_state_table
-            .insert(id.clone(), InputSourceState::Key(KeyInputState::new()));
+        self.session_mut()?.input_state_table.insert(
+            id.clone(),
+            InputSourceState::Key {
+                state: KeyInputState::new(),
+                modifiers: Modifiers::default(),
+            },
+        );
 
         // Step 13. dispatch actions for a string
         // https://w3c.github.io/webdriver/#dfn-dispatch-actions-for-a-string
@@ -2185,24 +2277,31 @@ impl Handler {
                         KeyState::Down => KeyAction::Down(KeyDownAction { value: raw_string }),
                         KeyState::Up => KeyAction::Up(KeyUpAction { value: raw_string }),
                     };
-                    let action_sequence = ActionSequence {
-                        id: id.clone(),
-                        actions: ActionsType::Key {
-                            actions: vec![KeyActionItem::Key(key_action)],
-                        },
-                    };
-
-                    let actions_by_tick = self.extract_an_action_sequence(vec![action_sequence]);
+                    let actions =
+                        vec![(id.clone(), ActionItem::Key(KeyActionItem::Key(key_action)))];
                     if let Err(e) =
-                        self.dispatch_actions(actions_by_tick, self.browsing_context_id()?)
+                        self.dispatch_a_list_of_actions(actions, self.browsing_context_id()?)
                     {
                         error!("handle_element_send_keys: dispatch_actions failed: {:?}", e);
                     }
                 },
                 DispatchStringEvent::Composition(event) => {
-                    self.send_input_event_to_embedder(InputEvent::Ime(ImeEvent::Composition(
-                        event,
-                    )));
+                    // Instead of sending start, update, and end, we send IME events to the
+                    // embedder that correspond to compositionstart, compositionupdate, and
+                    // compositionend.
+                    match event.state {
+                        CompositionState::Start => {},
+                        CompositionState::Update => {
+                            self.send_blocking_input_event_to_embedder(InputEvent::Ime(
+                                ImeEvent::Update(event.data, None),
+                            ));
+                        },
+                        CompositionState::End => {
+                            self.send_blocking_input_event_to_embedder(InputEvent::Ime(
+                                ImeEvent::Commit(event.data),
+                            ));
+                        },
+                    }
                 },
             }
         }
@@ -2233,7 +2332,7 @@ impl Handler {
         self.handle_any_user_prompts(self.webview_id()?)?;
 
         // Step 3-11 handled in script thread.
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd = WebDriverScriptCommand::ElementClear(element.to_string(), sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::No)?;
 
@@ -2251,7 +2350,7 @@ impl Handler {
         // Step 2. Handle any user prompts.
         self.handle_any_user_prompts(self.webview_id()?)?;
 
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
 
         // Steps 3-7 + Step 8 for <option> are handled in script thread.
         let cmd = WebDriverScriptCommand::ElementClick(element.to_string(), sender);
@@ -2259,20 +2358,11 @@ impl Handler {
 
         match wait_for_ipc_response_flatten(receiver)? {
             Some(element_id) => {
-                // Load status sender should be set up before we dispatch actions
-                // to ensure webdriver can capture any navigation events.
-                self.add_load_status_sender()?;
-
                 self.perform_element_click(element_id)?;
 
                 // Step 11. Try to wait for navigation to complete with session.
                 // Check if there is a navigation with script
-                let res = self.wait_for_navigation()?;
-
-                // Clear the load status sender
-                self.clear_load_status_sender()?;
-
-                Ok(res)
+                self.wait_for_navigation_to_complete()
             },
             // Step 13
             None => Ok(WebDriverResponse::Void),
@@ -2280,93 +2370,25 @@ impl Handler {
     }
 
     /// <https://w3c.github.io/webdriver/#element-click>
-    /// Step 8 for elements other than <option>
-    /// There is currently no spec for touchscreen webdriver support.
-    /// There is an ongoing discussion in W3C:
-    /// <https://github.com/w3c/webdriver/issues/1925>
-    #[cfg(any(target_env = "ohos", target_os = "android"))]
-    fn perform_element_click(&mut self, element: String) -> WebDriverResult<WebDriverResponse> {
-        // Step 8.1 - 8.4: Create UUID, create input source "pointer".
-        let id = Uuid::new_v4().to_string();
-
-        let pointer_ids = self.session()?.pointer_ids();
-        let (x, y) = self
-            .get_origin_relative_coordinates(
-                &PointerOrigin::Element(WebElement(element.clone())),
-                0.0,
-                0.0,
-                &id,
-            )
-            .map_err(|err| WebDriverError::new(err, ""))?;
-
-        // Difference with Desktop: Create an input source with coordinates directly at the
-        // element centre.
-        self.session_mut()?.input_state_table.insert(
-            id.clone(),
-            InputSourceState::Pointer(PointerInputState::new(
-                PointerType::Touch,
-                pointer_ids,
-                x,
-                y,
-            )),
-        );
-
-        // Step 8.11. Construct pointer down action.
-        // Step 8.12. Set a property button to 0 on pointer down action.
-        let pointer_down_action = PointerDownAction {
-            button: i16::from(MouseButton::Left) as u64,
-            ..Default::default()
-        };
-
-        // Step 8.13. Construct pointer up action.
-        // Step 8.14. Set a property button to 0 on pointer up action.
-        let pointer_up_action = PointerUpAction {
-            button: i16::from(MouseButton::Left) as u64,
-            ..Default::default()
-        };
-
-        // Difference with Desktop: We only need pointerdown and pointerup for touchscreen.
-        let action_sequence = ActionSequence {
-            id: id.clone(),
-            actions: ActionsType::Pointer {
-                parameters: PointerActionParameters {
-                    pointer_type: PointerType::Touch,
-                },
-                actions: vec![
-                    PointerActionItem::Pointer(PointerAction::Down(pointer_down_action)),
-                    PointerActionItem::Pointer(PointerAction::Up(pointer_up_action)),
-                ],
-            },
-        };
-
-        // Step 8.16. Dispatch a list of actions with session's current browsing context
-        let actions_by_tick = self.extract_an_action_sequence(vec![action_sequence]);
-        if let Err(e) = self.dispatch_actions(actions_by_tick, self.browsing_context_id()?) {
-            log::error!("handle_element_click: dispatch_actions failed: {:?}", e);
-        }
-
-        // Step 8.17 Remove an input source with input state and input id.
-        self.session_mut()?.input_state_table.remove(&id);
-
-        Ok(WebDriverResponse::Void)
-    }
-
-    /// <https://w3c.github.io/webdriver/#element-click>
     /// Step 8 for elements other than <option>,
-    #[cfg(not(any(target_env = "ohos", target_os = "android")))]
     fn perform_element_click(&mut self, element: String) -> WebDriverResult<WebDriverResponse> {
         // Step 8.1 - 8.4: Create UUID, create input source "pointer".
         let id = Uuid::new_v4().to_string();
 
         let pointer_ids = self.session()?.pointer_ids();
+        #[cfg(not(any(target_env = "ohos", target_os = "android")))]
+        let pointer_type = PointerType::Mouse;
+
+        // There is currently no spec for touchscreen element click support,
+        // which assumes mouse event.
+        // There is an ongoing discussion in W3C:
+        // <https://github.com/w3c/webdriver/issues/1925>
+        #[cfg(any(target_env = "ohos", target_os = "android"))]
+        let pointer_type = PointerType::Touch;
+
         self.session_mut()?.input_state_table.insert(
             id.clone(),
-            InputSourceState::Pointer(PointerInputState::new(
-                PointerType::Mouse,
-                pointer_ids,
-                0.0,
-                0.0,
-            )),
+            InputSourceState::Pointer(PointerInputState::new(pointer_type, pointer_ids, 0.0, 0.0)),
         );
 
         // Step 8.7. Construct a pointer move action.
@@ -2384,34 +2406,42 @@ impl Handler {
         // Step 8.11. Construct pointer down action.
         // Step 8.12. Set a property button to 0 on pointer down action.
         let pointer_down_action = PointerDownAction {
-            button: i16::from(MouseButton::Left) as u64,
+            button: ELEMENT_CLICK_BUTTON,
             ..Default::default()
         };
 
         // Step 8.13. Construct pointer up action.
         // Step 8.14. Set a property button to 0 on pointer up action.
         let pointer_up_action = PointerUpAction {
-            button: i16::from(MouseButton::Left) as u64,
+            button: ELEMENT_CLICK_BUTTON,
             ..Default::default()
         };
 
-        let action_sequence = ActionSequence {
-            id: id.clone(),
-            actions: ActionsType::Pointer {
-                parameters: PointerActionParameters {
-                    pointer_type: PointerType::Mouse,
-                },
-                actions: vec![
-                    PointerActionItem::Pointer(PointerAction::Move(pointer_move_action)),
-                    PointerActionItem::Pointer(PointerAction::Down(pointer_down_action)),
-                    PointerActionItem::Pointer(PointerAction::Up(pointer_up_action)),
-                ],
-            },
-        };
+        // Step 8.15. Let actions be the list
+        // «pointer move action, pointer down action, pointer up action».
+        let actions = vec![
+            (
+                id.clone(),
+                ActionItem::Pointer(PointerActionItem::Pointer(PointerAction::Move(
+                    pointer_move_action,
+                ))),
+            ),
+            (
+                id.clone(),
+                ActionItem::Pointer(PointerActionItem::Pointer(PointerAction::Down(
+                    pointer_down_action,
+                ))),
+            ),
+            (
+                id.clone(),
+                ActionItem::Pointer(PointerActionItem::Pointer(PointerAction::Up(
+                    pointer_up_action,
+                ))),
+            ),
+        ];
 
         // Step 8.16. Dispatch a list of actions with session's current browsing context
-        let actions_by_tick = self.extract_an_action_sequence(vec![action_sequence]);
-        if let Err(e) = self.dispatch_actions(actions_by_tick, self.browsing_context_id()?) {
+        if let Err(e) = self.dispatch_a_list_of_actions(actions, self.browsing_context_id()?) {
             error!("handle_element_click: dispatch_actions failed: {:?}", e);
         }
 
@@ -2497,7 +2527,7 @@ impl Handler {
 
         // Step 3. Trying to get element.
         // Step 4. Scroll into view into element.
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let cmd =
             WebDriverScriptCommand::ScrollAndGetBoundingClientRect(element.to_string(), sender);
         self.browsing_context_script_command(cmd, VerifyBrowsingContextIsOpen::Yes)?;
@@ -2507,7 +2537,7 @@ impl Handler {
         // Step 5
         let encoded = self.take_screenshot(Some(Rect::from_untyped(&rect)))?;
 
-        // Step 6 return success with data encoded string.
+        // Step 6. return success with data encoded string.
         Ok(WebDriverResponse::Generic(ValueResponse(
             serde_json::to_value(encoded)?,
         )))
@@ -2579,13 +2609,12 @@ impl Handler {
         parameters: &GetPrefsParameters,
     ) -> WebDriverResult<WebDriverResponse> {
         let (new_preferences, map) = if parameters.prefs.is_empty() {
-            (Preferences::default(), BTreeMap::new())
+            (self.default_preferences.clone(), BTreeMap::new())
         } else {
             // If we only want to reset some of the preferences.
             let mut new_preferences = prefs::get().clone();
-            let default_preferences = Preferences::default();
             for key in parameters.prefs.iter() {
-                new_preferences.set_value(key, default_preferences.get_value(key))
+                new_preferences.set_value(key, self.default_preferences.get_value(key))
             }
 
             let map = parameters
@@ -2650,14 +2679,67 @@ impl Handler {
         }
     }
 
-    fn focus_webview(&self, webview_id: WebViewId) -> WebDriverResult<()> {
-        self.send_message_to_embedder(WebDriverCommandMsg::FocusWebView(webview_id))
+    fn wait_until_browsing_context_is_open(
+        &self,
+        browsing_context_id: BrowsingContextId,
+    ) -> WebDriverResult<()> {
+        // We cannot use provided timeout from configuration, as `fn wait_until_browsing_context_is_open` is not a standard step in spec.
+        // Some tests use `page_load = 0` deliberately, which would always fail with the function.
+        const OPEN_BROWSING_CONTEXT_TIMEOUT: Duration =
+            Duration::from_millis(DEFAULT_PAGE_LOAD_TIMEOUT);
+        let now = Instant::now();
+        let timeouts = self.session()?.session_timeouts();
+
+        let sleep_interval = Duration::from_millis(timeouts.sleep_interval);
+
+        while now.elapsed() < OPEN_BROWSING_CONTEXT_TIMEOUT {
+            if self
+                .verify_browsing_context_is_open(browsing_context_id)
+                .is_ok()
+            {
+                return Ok(());
+            }
+
+            sleep(sleep_interval);
+        }
+        Err(WebDriverError::new(
+            ErrorStatus::Timeout,
+            format!(
+                "Timed out waiting for the top-level browsing context {browsing_context_id} to be ready"
+            ),
+        ))
+    }
+
+    fn select_webview_for_interaction(&self, webview_id: WebViewId) -> WebDriverResult<()> {
+        self.send_message_to_embedder(WebDriverCommandMsg::SelectWebViewForInteraction(webview_id))
     }
 
     fn focus_browsing_context(&self, browsing_cotext_id: BrowsingContextId) -> WebDriverResult<()> {
         self.send_message_to_embedder(WebDriverCommandMsg::FocusBrowsingContext(
             browsing_cotext_id,
         ))
+    }
+
+    /// <https://www.w3.org/TR/permissions/#webdriver-command-set-permission>
+    fn handle_set_permission(
+        &self,
+        parameters: SetPermissionParameters,
+    ) -> WebDriverResult<WebDriverResponse> {
+        let (sender, receiver) = generic_channel::oneshot().unwrap();
+
+        self.send_message_to_embedder(WebDriverCommandMsg::ScriptCommand(
+            self.browsing_context_id()?,
+            WebDriverScriptCommand::SetPermission(
+                parameters.descriptor.name,
+                parameters.state,
+                sender,
+            ),
+        ))?;
+
+        match wait_for_oneshot_response(receiver)? {
+            Ok(()) => Ok(WebDriverResponse::Void),
+            Err(status) => Err(WebDriverError::new(status, "failed to set permission")),
+        }
     }
 }
 
@@ -2669,9 +2751,6 @@ impl WebDriverHandler<ServoExtensionRoute> for Handler {
     ) -> WebDriverResult<WebDriverResponse> {
         info!("{:?}", msg.command);
 
-        // Drain the load status receiver to avoid incorrect status handling
-        while self.load_status_receiver.try_recv().is_ok() {}
-
         // Unless we are trying to create/delete a new session, check status, or shutdown Servo,
         // we need to ensure that a session has previously been created.
         match msg.command {
@@ -2682,6 +2761,9 @@ impl WebDriverHandler<ServoExtensionRoute> for Handler {
             WebDriverCommand::Extension(ServoExtensionCommand::ResetAllCookies) => {},
             _ => {
                 self.session()?;
+                // Step 6.4: wait for navigation to complete before running the command.
+                // <https://w3c.github.io/webdriver/#processing-model>
+                self.wait_for_navigation_to_complete()?;
             },
         }
 
@@ -2732,6 +2814,7 @@ impl WebDriverHandler<ServoExtensionRoute> for Handler {
             WebDriverCommand::GetNamedCookie(name) => self.handle_get_cookie(name),
             WebDriverCommand::GetCookies => self.handle_get_cookies(),
             WebDriverCommand::GetActiveElement => self.handle_active_element(),
+            WebDriverCommand::GetComputedLabel(ref element) => self.handle_computed_label(element),
             WebDriverCommand::GetComputedRole(ref element) => self.handle_computed_role(element),
             WebDriverCommand::GetElementRect(ref element) => self.handle_element_rect(element),
             WebDriverCommand::GetElementText(ref element) => self.handle_element_text(element),
@@ -2771,6 +2854,7 @@ impl WebDriverHandler<ServoExtensionRoute> for Handler {
             WebDriverCommand::TakeElementScreenshot(ref x) => {
                 self.handle_take_element_screenshot(x)
             },
+            WebDriverCommand::SetPermission(params) => self.handle_set_permission(params),
             WebDriverCommand::Extension(extension) => match extension {
                 ServoExtensionCommand::GetPrefs(ref x) => self.handle_get_prefs(x),
                 ServoExtensionCommand::SetPrefs(ref x) => self.handle_set_prefs(x),
@@ -2804,7 +2888,7 @@ where
         .map_err(|_| WebDriverError::new(ErrorStatus::NoSuchWindow, ""))
 }
 
-fn wait_for_ipc_response<T>(receiver: IpcReceiver<T>) -> Result<T, WebDriverError>
+fn wait_for_ipc_response<T>(receiver: GenericReceiver<T>) -> Result<T, WebDriverError>
 where
     T: for<'de> Deserialize<'de> + Serialize,
 {
@@ -2816,7 +2900,7 @@ where
 /// This function is like `wait_for_ipc_response`, but works on a channel that
 /// returns a `Result<T, ErrorStatus>`, mapping all errors into `WebDriverError`.
 fn wait_for_ipc_response_flatten<T>(
-    receiver: IpcReceiver<Result<T, ErrorStatus>>,
+    receiver: GenericReceiver<Result<T, ErrorStatus>>,
 ) -> Result<T, WebDriverError>
 where
     T: for<'de> Deserialize<'de> + Serialize,
@@ -2829,20 +2913,21 @@ where
 }
 
 fn wait_for_script_ipc_response_with_timeout<T>(
-    receiver: IpcReceiver<T>,
-    timeout: Option<Duration>,
+    receiver: GenericReceiver<T>,
+    timeout: Duration,
 ) -> Result<T, WebDriverError>
 where
     T: for<'de> Deserialize<'de> + Serialize,
 {
-    let Some(timeout) = timeout else {
-        return wait_for_ipc_response(receiver);
-    };
     receiver
         .try_recv_timeout(timeout)
         .map_err(|error| match error {
-            TryRecvError::IpcError(_) => WebDriverError::new(ErrorStatus::NoSuchWindow, ""),
-            TryRecvError::Empty => WebDriverError::new(ErrorStatus::ScriptTimeout, ""),
+            generic_channel::TryReceiveError::ReceiveError(_) => {
+                WebDriverError::new(ErrorStatus::NoSuchWindow, "")
+            },
+            generic_channel::TryReceiveError::Empty => {
+                WebDriverError::new(ErrorStatus::ScriptTimeout, "")
+            },
         })
 }
 

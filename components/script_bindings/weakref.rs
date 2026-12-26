@@ -11,72 +11,80 @@
 //! slot. When all associated `WeakRef` values are dropped, the
 //! `WeakBox` itself is dropped too.
 
-use std::cell::Cell;
+use std::any::Any;
+use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
-use std::ops::Drop;
-use std::{mem, ptr};
+use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
+use std::ptr;
+use std::rc::{Rc, Weak};
 
-use js::glue::JS_GetReservedSlot;
-use js::jsapi::{JS_SetReservedSlot, JSTracer};
-use js::jsval::{PrivateValue, UndefinedValue};
-use libc::c_void;
+use js::context::NoGC;
+use js::jsapi::JSTracer;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 
 use crate::JSTraceable;
+use crate::conversions::{IDLInterface, get_dom_class};
+use crate::dom::UnrootedDom;
 use crate::reflector::DomObject;
 use crate::root::DomRoot;
 
-/// The index of the slot wherein a pointer to the weak holder cell is
-/// stored for weak-referenceable bindings. We use slot 1 for holding it,
-/// this is unsafe for globals, we disallow weak-referenceable globals
-/// directly in codegen.
-pub(crate) const DOM_WEAK_SLOT: u32 = 1;
-
 /// A weak reference to a JS-managed DOM object.
+///
+/// `T` may be a parent interface of the object's concrete type (e.g. a
+/// `WeakRef<Element>` to an `HTMLDivElement`). The object lives in an
+/// `Rc` of its concrete type, so the weak pointer is stored type-erased and
+/// refcounting and deallocation go through that concrete type.
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_interior)]
 pub struct WeakRef<T: WeakReferenceable> {
-    ptr: ptr::NonNull<WeakBox<T>>,
-}
-
-/// The inner box of weak references, public for the finalization in codegen.
-#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
-pub struct WeakBox<T: WeakReferenceable> {
-    /// The reference count. When it reaches zero, the `value` field should
-    /// have already been set to `None`. The pointee contributes one to the count.
-    pub count: Cell<usize>,
-    /// The pointer to the JS-managed object, set to None when it is collected.
-    pub value: Cell<Option<ptr::NonNull<T>>>,
+    weak: Weak<dyn Any>,
+    marker: PhantomData<T>,
 }
 
 /// Trait implemented by weak-referenceable interfaces.
-pub trait WeakReferenceable: DomObject + Sized {
+pub trait WeakReferenceable: IDLInterface + DomObject + Sized {
     /// Downgrade a DOM object reference to a weak one.
+    ///
+    /// Panics if the object has not been reflected yet.
     fn downgrade(&self) -> WeakRef<Self> {
-        unsafe {
-            let object = self.reflector().get_jsobject().get();
-            let mut slot = UndefinedValue();
-            JS_GetReservedSlot(object, DOM_WEAK_SLOT, &mut slot);
-            let mut ptr = slot.to_private() as *mut WeakBox<Self>;
-            if ptr.is_null() {
-                trace!("Creating new WeakBox holder for {:p}.", self);
-                ptr = Box::into_raw(Box::new(WeakBox {
-                    count: Cell::new(1),
-                    value: Cell::new(Some(ptr::NonNull::from(self))),
-                }));
-                let val = PrivateValue(ptr as *const c_void);
-                JS_SetReservedSlot(object, DOM_WEAK_SLOT, &val);
-            }
-            let box_ = &*ptr;
-            assert!(box_.value.get().is_some());
-            let new_count = box_.count.get() + 1;
-            trace!(
-                "Incrementing WeakBox refcount for {:p} to {}.",
-                self, new_count
-            );
-            box_.count.set(new_count);
-            WeakRef {
-                ptr: ptr::NonNull::new_unchecked(ptr),
-            }
+        let object = self.reflector().get_jsobject().get();
+        assert!(!object.is_null(), "Cannot downgrade an unreflected object");
+        // SAFETY: The reflector is a valid, non-null JS object.
+        let dom_class = unsafe { get_dom_class(object) }
+            .expect("Cannot downgrade an object whos reflector is not a DOM object");
+        let downgrade = dom_class
+            .downgrade_weak
+            .expect("Cannot downgrade an object whos concrete type is not weak referenceable");
+        WeakRef {
+            // SAFETY: `downgrade` is `downgrade_erased`, for the concrete type of `self`, because
+            // it comes from the `DOMClass` the reflector. Objects of weak-referenceable interfaces
+            // are reflected from an `Rc<C>`, and `self` is borrowed, so that `Rc` is still alive.
+            // DOM structs have the parent as the first field at offset 0, so `self` has the same
+            // address as the concrete type.
+            weak: unsafe { downgrade(self as *const Self as *const c_void) },
+            marker: PhantomData,
+        }
+    }
+}
+
+/// Create a type-erased weak reference to the `Rc<T>` whose value is at `ptr`.
+///
+/// # Safety
+/// `ptr` must be the value pointer (as returned by `Rc::as_ptr`) of an `Rc<T>`
+/// that is still alive.
+pub(crate) unsafe fn downgrade_erased<T: WeakReferenceable>(ptr: *const c_void) -> Weak<dyn Any> {
+    // SAFETY: Guaranteed by the caller. `ManuallyDrop` leaves the strong count
+    // untouched, because this temporary `Rc` does not own a strong reference.
+    let rc = ManuallyDrop::new(unsafe { Rc::from_raw(ptr as *const T) });
+    let weak: Weak<T> = Rc::downgrade(&rc);
+    weak
+}
+
+impl<T: WeakReferenceable> Clone for WeakRef<T> {
+    fn clone(&self) -> Self {
+        WeakRef {
+            weak: self.weak.clone(),
+            marker: PhantomData,
         }
     }
 }
@@ -85,7 +93,7 @@ impl<T: WeakReferenceable> Eq for WeakRef<T> {}
 
 impl<T: WeakReferenceable> Hash for WeakRef<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.ptr.hash(state);
+        self.weak.as_ptr().cast::<T>().hash(state);
     }
 }
 
@@ -99,26 +107,26 @@ impl<T: WeakReferenceable> WeakRef<T> {
 
     /// DomRoot a weak reference. Returns `None` if the object was already collected.
     pub fn root(&self) -> Option<DomRoot<T>> {
-        unsafe { &*self.ptr.as_ptr() }
-            .value
-            .get()
-            .map(|ptr| unsafe { DomRoot::from_ref(&*ptr.as_ptr()) })
+        // SAFETY: `T` is the concrete type or one of its parents. DOM structs have the parent as
+        // the first field at offset 0, so `self` has the same address as the concrete type.
+        self.weak
+            .upgrade()
+            .map(|x| DomRoot::from_ref(unsafe { &*Rc::as_ptr(&x).cast::<T>() }))
+    }
+
+    /// Return an [`UnrootedDom`] reference to the data contained in this [`WeakRef`],
+    /// if it is still alive.
+    pub fn unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, T>> {
+        // SAFETY: `T` is the concrete type or one of its parents. DOM structs have the parent as
+        // the first field at offset 0, so `self` has the same address as the concrete type.
+        self.weak
+            .upgrade()
+            .map(|value| UnrootedDom::from_ref(unsafe { &*Rc::as_ptr(&value).cast::<T>() }, no_gc))
     }
 
     /// Return whether the weakly-referenced object is still alive.
     pub fn is_alive(&self) -> bool {
-        unsafe { &*self.ptr.as_ptr() }.value.get().is_some()
-    }
-}
-
-impl<T: WeakReferenceable> Clone for WeakRef<T> {
-    fn clone(&self) -> WeakRef<T> {
-        unsafe {
-            let box_ = &*self.ptr.as_ptr();
-            let new_count = box_.count.get() + 1;
-            box_.count.set(new_count);
-            WeakRef { ptr: self.ptr }
-        }
+        self.weak.strong_count() > 0
     }
 }
 
@@ -130,44 +138,18 @@ impl<T: WeakReferenceable> MallocSizeOf for WeakRef<T> {
 
 impl<T: WeakReferenceable> PartialEq for WeakRef<T> {
     fn eq(&self, other: &Self) -> bool {
-        unsafe {
-            (*self.ptr.as_ptr()).value.get().map(ptr::NonNull::as_ptr) ==
-                (*other.ptr.as_ptr()).value.get().map(ptr::NonNull::as_ptr)
-        }
+        self.weak.ptr_eq(&other.weak)
     }
 }
 
 impl<T: WeakReferenceable> PartialEq<T> for WeakRef<T> {
     fn eq(&self, other: &T) -> bool {
-        unsafe {
-            match self.ptr.as_ref().value.get() {
-                Some(ptr) => ptr::eq(ptr.as_ptr(), other),
-                None => false,
-            }
-        }
+        self.is_alive() && ptr::eq(self.weak.as_ptr().cast::<T>(), other)
     }
 }
 
 unsafe impl<T: WeakReferenceable> JSTraceable for WeakRef<T> {
     unsafe fn trace(&self, _: *mut JSTracer) {
         // Do nothing.
-    }
-}
-
-impl<T: WeakReferenceable> Drop for WeakRef<T> {
-    fn drop(&mut self) {
-        unsafe {
-            let (count, value) = {
-                let weak_box = &*self.ptr.as_ptr();
-                assert!(weak_box.count.get() > 0);
-                let count = weak_box.count.get() - 1;
-                weak_box.count.set(count);
-                (count, weak_box.value.get())
-            };
-            if count == 0 {
-                assert!(value.is_none());
-                mem::drop(Box::from_raw(self.ptr.as_ptr()));
-            }
-        }
     }
 }

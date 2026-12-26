@@ -2,18 +2,23 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::{Arc, OnceLock};
+
 use dom_struct::dom_struct;
-use ipc_channel::ipc::{self, IpcReceiver};
-use ipc_channel::router::ROUTER;
+use js::context::{JSContext, NoGC};
 use js::rust::{CustomAutoRooterGuard, HandleObject};
 use js::typedarray::{Float32Array, Uint8Array};
+use script_bindings::cell::DomRefCell;
+use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_base::generic_channel::GenericCallback;
 use servo_media::audio::analyser_node::AnalysisEngine;
+use servo_media::audio::audio_node::AudioNodeInit;
 use servo_media::audio::block::Block;
-use servo_media::audio::node::AudioNodeInit;
+use servo_media::audio::graph::NodeId;
 
 use crate::dom::audio::audionode::{AudioNode, AudioNodeOptionsHelper};
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
-use crate::dom::bindings::cell::DomRefCell;
+use crate::dom::audionode::UnwrappedAudioNodeOptions;
 use crate::dom::bindings::codegen::Bindings::AnalyserNodeBinding::{
     AnalyserNodeMethods, AnalyserOptions,
 };
@@ -23,111 +28,33 @@ use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::reflector::reflect_dom_object_with_proto;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct AnalyserNode {
     node: AudioNode,
-    #[ignore_malloc_size_of = "Defined in servo-media"]
     #[no_trace]
     engine: DomRefCell<AnalysisEngine>,
 }
 
 impl AnalyserNode {
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    pub(crate) fn new_inherited(
-        _: &Window,
+    fn new_inherited(
+        node_id: Option<NodeId>,
         context: &BaseAudioContext,
-        options: &AnalyserOptions,
-    ) -> Fallible<(AnalyserNode, IpcReceiver<Block>)> {
-        let node_options =
-            options
-                .parent
-                .unwrap_or(2, ChannelCountMode::Max, ChannelInterpretation::Speakers);
-
-        if options.fftSize > 32768 ||
-            options.fftSize < 32 ||
-            (options.fftSize & (options.fftSize - 1) != 0)
-        {
-            return Err(Error::IndexSize(None));
+        node_options: UnwrappedAudioNodeOptions,
+        engine: AnalysisEngine,
+    ) -> AnalyserNode {
+        AnalyserNode {
+            node: AudioNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                1, // inputs
+                1, // outputs
+            ),
+            engine: DomRefCell::new(engine),
         }
-
-        if *options.maxDecibels <= *options.minDecibels {
-            return Err(Error::IndexSize(None));
-        }
-
-        if *options.smoothingTimeConstant < 0. || *options.smoothingTimeConstant > 1. {
-            return Err(Error::IndexSize(None));
-        }
-
-        let (send, rcv) = ipc::channel().unwrap();
-        let callback = move |block| {
-            send.send(block).unwrap();
-        };
-
-        let node = AudioNode::new_inherited(
-            AudioNodeInit::AnalyserNode(Box::new(callback)),
-            context,
-            node_options,
-            1, // inputs
-            1, // outputs
-        )?;
-
-        let engine = AnalysisEngine::new(
-            options.fftSize as usize,
-            *options.smoothingTimeConstant,
-            *options.minDecibels,
-            *options.maxDecibels,
-        );
-        Ok((
-            AnalyserNode {
-                node,
-                engine: DomRefCell::new(engine),
-            },
-            rcv,
-        ))
-    }
-
-    pub(crate) fn new(
-        window: &Window,
-        context: &BaseAudioContext,
-        options: &AnalyserOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<AnalyserNode>> {
-        Self::new_with_proto(window, None, context, options, can_gc)
-    }
-
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    pub(crate) fn new_with_proto(
-        window: &Window,
-        proto: Option<HandleObject>,
-        context: &BaseAudioContext,
-        options: &AnalyserOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<AnalyserNode>> {
-        let (node, recv) = AnalyserNode::new_inherited(window, context, options)?;
-        let object = reflect_dom_object_with_proto(Box::new(node), window, proto, can_gc);
-        let task_source = window
-            .as_global_scope()
-            .task_manager()
-            .dom_manipulation_task_source()
-            .to_sendable();
-        let this = Trusted::new(&*object);
-
-        ROUTER.add_typed_route(
-            recv,
-            Box::new(move |block| {
-                let this = this.clone();
-                task_source.queue(task!(append_analysis_block: move || {
-                    let this = this.root();
-                    this.push_block(block.unwrap())
-                }));
-            }),
-        );
-        Ok(object)
     }
 
     pub(crate) fn push_block(&self, block: Block) {
@@ -138,57 +65,135 @@ impl AnalyserNode {
 impl AnalyserNodeMethods<crate::DomTypeHolder> for AnalyserNode {
     /// <https://webaudio.github.io/web-audio-api/#dom-analysernode-analysernode>
     fn Constructor(
+        cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         context: &BaseAudioContext,
         options: &AnalyserOptions,
     ) -> Fallible<DomRoot<AnalyserNode>> {
-        AnalyserNode::new_with_proto(window, proto, context, options, can_gc)
+        let node_options =
+            options
+                .parent
+                .unwrap_or(2, ChannelCountMode::Max, ChannelInterpretation::Speakers);
+        if AudioNode::channel_count_check(node_options.count) {
+            return Err(Error::NotSupported(Some(String::from(
+                "Channel count not supported",
+            ))));
+        }
+
+        if options.fftSize > 32768 ||
+            options.fftSize < 32 ||
+            (options.fftSize & (options.fftSize - 1) != 0)
+        {
+            return Err(Error::IndexSize(Some(
+                "fftSize must be a power of two between 32 and 32768".into(),
+            )));
+        }
+
+        if *options.maxDecibels <= *options.minDecibels {
+            return Err(Error::IndexSize(Some(
+                "maxDecibels must be greater than minDecibels".into(),
+            )));
+        }
+
+        if *options.smoothingTimeConstant < 0. || *options.smoothingTimeConstant > 1. {
+            return Err(Error::IndexSize(Some(
+                "smoothingTimeConstant must be between 0 and 1".into(),
+            )));
+        }
+        let callback_oncelock = Arc::new(OnceLock::new());
+        let audio_node_init = AudioNodeInit::AnalyserNode(callback_oncelock.clone());
+        let node_id =
+            AudioNode::generate_audio_node_id(cx, &node_options, audio_node_init, context);
+
+        let engine = AnalysisEngine::new(
+            options.fftSize as usize,
+            *options.smoothingTimeConstant,
+            *options.minDecibels,
+            *options.maxDecibels,
+        );
+        let node = reflect_dom_object_with_proto(
+            cx,
+            Box::new(AnalyserNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                engine,
+            )),
+            window,
+            proto,
+        );
+        let task_source = window
+            .as_global_scope()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        let this = Trusted::new(&*node);
+
+        let callback = GenericCallback::new(move |block| {
+            let this = this.clone();
+            task_source.queue(task!(append_analysis_block: move || {
+                let this = this.root();
+                this.push_block(block.unwrap())
+            }));
+        })
+        .unwrap();
+        if callback_oncelock.set(callback).is_err() {
+            log::error!("AnalyzerNode callback is already set. Not setting it again");
+        }
+        Ok(node)
     }
 
-    #[expect(unsafe_code)]
     /// <https://webaudio.github.io/web-audio-api/#dom-analysernode-getfloatfrequencydata>
-    fn GetFloatFrequencyData(&self, mut array: CustomAutoRooterGuard<Float32Array>) {
+    fn GetFloatFrequencyData(&self, no_gc: &NoGC, mut array: CustomAutoRooterGuard<Float32Array>) {
         // Invariant to maintain: No JS code that may touch the array should
         // run whilst we're writing to it
-        let dest = unsafe { array.as_mut_slice() };
-        self.engine.borrow_mut().fill_frequency_data(dest);
+        let dest = array.as_mut_slice_safe(no_gc);
+        self.engine
+            .safe_borrow_mut(no_gc)
+            .fill_frequency_data(dest.unwrap_or(&mut []));
     }
 
-    #[expect(unsafe_code)]
     /// <https://webaudio.github.io/web-audio-api/#dom-analysernode-getbytefrequencydata>
-    fn GetByteFrequencyData(&self, mut array: CustomAutoRooterGuard<Uint8Array>) {
+    fn GetByteFrequencyData(&self, no_gc: &NoGC, mut array: CustomAutoRooterGuard<Uint8Array>) {
         // Invariant to maintain: No JS code that may touch the array should
         // run whilst we're writing to it
-        let dest = unsafe { array.as_mut_slice() };
-        self.engine.borrow_mut().fill_byte_frequency_data(dest);
+        let dest = array.as_mut_slice_safe(no_gc);
+        self.engine
+            .safe_borrow_mut(no_gc)
+            .fill_byte_frequency_data(dest.unwrap_or(&mut []));
     }
 
-    #[expect(unsafe_code)]
     /// <https://webaudio.github.io/web-audio-api/#dom-analysernode-getfloattimedomaindata>
-    fn GetFloatTimeDomainData(&self, mut array: CustomAutoRooterGuard<Float32Array>) {
+    fn GetFloatTimeDomainData(&self, no_gc: &NoGC, mut array: CustomAutoRooterGuard<Float32Array>) {
         // Invariant to maintain: No JS code that may touch the array should
         // run whilst we're writing to it
-        let dest = unsafe { array.as_mut_slice() };
-        self.engine.borrow().fill_time_domain_data(dest);
+        let dest = array.as_mut_slice_safe(no_gc);
+        self.engine
+            .borrow()
+            .fill_time_domain_data(dest.unwrap_or(&mut []));
     }
 
-    #[expect(unsafe_code)]
     /// <https://webaudio.github.io/web-audio-api/#dom-analysernode-getbytetimedomaindata>
-    fn GetByteTimeDomainData(&self, mut array: CustomAutoRooterGuard<Uint8Array>) {
+    fn GetByteTimeDomainData(&self, no_gc: &NoGC, mut array: CustomAutoRooterGuard<Uint8Array>) {
         // Invariant to maintain: No JS code that may touch the array should
         // run whilst we're writing to it
-        let dest = unsafe { array.as_mut_slice() };
-        self.engine.borrow().fill_byte_time_domain_data(dest);
+        let dest = array.as_mut_slice_safe(no_gc);
+        self.engine
+            .borrow()
+            .fill_byte_time_domain_data(dest.unwrap_or(&mut []));
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-analysernode-fftsize>
-    fn SetFftSize(&self, value: u32) -> Fallible<()> {
+    fn SetFftSize(&self, no_gc: &NoGC, value: u32) -> Fallible<()> {
         if !(32..=32768).contains(&value) || (value & (value - 1) != 0) {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "fftSize must be a power of two between 32 and 32768".into(),
+            )));
         }
-        self.engine.borrow_mut().set_fft_size(value as usize);
+        self.engine
+            .safe_borrow_mut(no_gc)
+            .set_fft_size(value as usize);
         Ok(())
     }
 
@@ -208,11 +213,13 @@ impl AnalyserNodeMethods<crate::DomTypeHolder> for AnalyserNode {
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-analysernode-mindecibels>
-    fn SetMinDecibels(&self, value: Finite<f64>) -> Fallible<()> {
+    fn SetMinDecibels(&self, no_gc: &NoGC, value: Finite<f64>) -> Fallible<()> {
         if *value >= self.engine.borrow().get_max_decibels() {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "minDecibels must be less than maxDecibels".into(),
+            )));
         }
-        self.engine.borrow_mut().set_min_decibels(*value);
+        self.engine.safe_borrow_mut(no_gc).set_min_decibels(*value);
         Ok(())
     }
 
@@ -222,11 +229,13 @@ impl AnalyserNodeMethods<crate::DomTypeHolder> for AnalyserNode {
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-analysernode-maxdecibels>
-    fn SetMaxDecibels(&self, value: Finite<f64>) -> Fallible<()> {
+    fn SetMaxDecibels(&self, no_gc: &NoGC, value: Finite<f64>) -> Fallible<()> {
         if *value <= self.engine.borrow().get_min_decibels() {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "maxDecibels must be greater than minDecibels".into(),
+            )));
         }
-        self.engine.borrow_mut().set_max_decibels(*value);
+        self.engine.safe_borrow_mut(no_gc).set_max_decibels(*value);
         Ok(())
     }
 
@@ -236,11 +245,15 @@ impl AnalyserNodeMethods<crate::DomTypeHolder> for AnalyserNode {
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-analysernode-smoothingtimeconstant>
-    fn SetSmoothingTimeConstant(&self, value: Finite<f64>) -> Fallible<()> {
+    fn SetSmoothingTimeConstant(&self, no_gc: &NoGC, value: Finite<f64>) -> Fallible<()> {
         if *value < 0. || *value > 1. {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "smoothingTimeConstant must be between 0 and 1".into(),
+            )));
         }
-        self.engine.borrow_mut().set_smoothing_constant(*value);
+        self.engine
+            .safe_borrow_mut(no_gc)
+            .set_smoothing_constant(*value);
         Ok(())
     }
 }

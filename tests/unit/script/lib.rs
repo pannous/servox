@@ -3,17 +3,25 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #[cfg(test)]
-mod htmlareaelement;
+mod console;
 #[cfg(test)]
-mod htmlimageelement;
+mod encoding_detection;
+#[cfg(test)]
+mod htmlareaelement;
 #[cfg(test)]
 mod origin;
 #[cfg(all(test, target_pointer_width = "64"))]
 mod size_of;
 #[cfg(test)]
+mod srcset;
+#[cfg(test)]
 mod textinput;
 #[cfg(test)]
 mod timeranges;
+#[cfg(test)]
+mod unminify;
+#[cfg(test)]
+mod webgl_extensions;
 
 /**
 ```compile_fail,E0277

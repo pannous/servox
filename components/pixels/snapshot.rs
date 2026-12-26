@@ -10,9 +10,9 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{ExtendedColorType, GenericImageView, ImageEncoder, ImageError, Rgb};
-use ipc_channel::ipc::IpcSharedMemory;
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
+use servo_base::generic_channel::GenericSharedMemory;
 
 use crate::{EncodedImageType, Multiply, rgba8_get_rect, transform_inplace};
 
@@ -89,7 +89,7 @@ impl SnapshotAlphaMode {
 #[derive(Clone, Debug, MallocSizeOf)]
 pub enum SnapshotData {
     SharedMemory(
-        #[conditional_malloc_size_of] Arc<IpcSharedMemory>,
+        #[conditional_malloc_size_of] Arc<GenericSharedMemory>,
         Range<usize>,
     ),
     SharedVec(#[conditional_malloc_size_of] Arc<Vec<u8>>, Range<usize>),
@@ -292,11 +292,34 @@ impl Snapshot {
         let (data, byte_range) = match &self.data {
             SnapshotData::SharedMemory(data, byte_range) => (data.clone(), byte_range.clone()),
             SnapshotData::SharedVec(data, byte_range) => (
-                Arc::new(IpcSharedMemory::from_bytes(data)),
+                Arc::new(GenericSharedMemory::from_arc_vec(data.clone())),
                 byte_range.clone(),
             ),
+            SnapshotData::Owned(data) => (
+                Arc::new(GenericSharedMemory::from_bytes(data)),
+                0..data.len(),
+            ),
+        };
+        SharedSnapshot {
+            size: self.size,
+            data,
+            byte_range,
+            format: self.format,
+            alpha_mode: self.alpha_mode,
+        }
+    }
+
+    /// Convert into a shared snapshot, reusing owned storage in single-process mode.
+    pub fn into_shared(self) -> SharedSnapshot {
+        let (data, byte_range) = match self.data {
+            SnapshotData::SharedMemory(data, byte_range) => (data, byte_range),
+            SnapshotData::SharedVec(data, byte_range) => (
+                Arc::new(GenericSharedMemory::from_arc_vec(data)),
+                byte_range,
+            ),
             SnapshotData::Owned(data) => {
-                (Arc::new(IpcSharedMemory::from_bytes(data)), 0..data.len())
+                let byte_range = 0..data.len();
+                (Arc::new(GenericSharedMemory::from_vec(data)), byte_range)
             },
         };
         SharedSnapshot {
@@ -413,7 +436,7 @@ pub struct SharedSnapshot {
     size: Size2D<u32>,
     /// The shared data of this [`SharedSnapshot`].
     #[conditional_malloc_size_of]
-    data: Arc<IpcSharedMemory>,
+    data: Arc<GenericSharedMemory>,
     /// The byte range of the data within the shared memory segment. This is used to
     /// send individual image frames of animated images.
     byte_range: Range<usize>,
@@ -438,7 +461,7 @@ impl SharedSnapshot {
         let length_in_bytes = size.area() as usize * 4;
         Self {
             size,
-            data: Arc::new(IpcSharedMemory::from_byte(0, length_in_bytes)),
+            data: Arc::new(GenericSharedMemory::from_byte(0, length_in_bytes)),
             byte_range: 0..length_in_bytes,
             format: SnapshotPixelFormat::RGBA,
             alpha_mode: SnapshotAlphaMode::Transparent {
@@ -463,7 +486,7 @@ impl SharedSnapshot {
         &(&self.data)[self.byte_range.clone()]
     }
 
-    pub fn shared_memory(&self) -> IpcSharedMemory {
+    pub fn shared_memory(&self) -> GenericSharedMemory {
         (*self.data).clone()
     }
 }

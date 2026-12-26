@@ -1,6 +1,6 @@
-# Style Guide
+# Style Guide  
 
-Moved to the Servo book:
+Moved to the Servo book:  
 
-- Pre-book docs
-  - [docs/STYLE_GUIDE.md](https://book.servo.org/old/STYLE_GUIDE.html)
+- Contributing  
+  - [Style guide](https://book.servo.org/contributing/style-guide.html)  

@@ -11,29 +11,27 @@ import json
 import os
 import os.path as path
 import subprocess
-from subprocess import CompletedProcess
 from shutil import copy2
-from typing import Any, Optional, List
+from subprocess import CompletedProcess
+from typing import Any, List, Optional
 
 import mozdebug
-
 from mach.decorators import (
+    Command,
     CommandArgument,
     CommandProvider,
-    Command,
 )
 
-import servo.util
 import servo.platform
-
+import servo.util
+from python.servo.command_base import BuildType
 from servo.command_base import (
     CommandBase,
     check_call,
+    is_freebsd,
     is_linux,
 )
 from servo.platform.build_target import is_android
-
-from python.servo.command_base import BuildType
 
 ANDROID_APP_NAME = "org.servo.servoshell"
 
@@ -72,11 +70,13 @@ class PostBuildCommands(CommandBase):
     @CommandArgument("--headless", "-z", action="store_true", help="Launch in headless mode")
     @CommandArgument("--software", "-s", action="store_true", help="Launch with software rendering")
     @CommandArgument("params", nargs="...", help="Command-line arguments to be passed through to Servo")
-    @CommandBase.common_command_arguments(binary_selection=True)
+    # Keep `allow_target_configuration` above `common_command_arguments` - `binary_selection` requires the target
+    # to be configured already!
     @CommandBase.allow_target_configuration
+    @CommandBase.common_command_arguments(binary_selection=True)
     def run(
         self,
-        servo_binary: str,
+        servo_binary: Optional[str],
         params: list[str],
         debugger: bool = False,
         debugger_cmd: str | None = None,
@@ -89,7 +89,7 @@ class PostBuildCommands(CommandBase):
 
     def _run(
         self,
-        servo_binary: str,
+        servo_binary: Optional[str],
         params: list[str],
         debugger: bool = False,
         debugger_cmd: str | None = None,
@@ -101,8 +101,8 @@ class PostBuildCommands(CommandBase):
         env = self.build_env()
         env["RUST_BACKTRACE"] = "1"
         if software:
-            if not is_linux():
-                print("Software rendering is only supported on Linux at the moment.")
+            if not (is_linux() or is_freebsd()):
+                print("Software rendering is only supported on Linux and FreeBSD at the moment.")
                 return
 
             env["LIBGL_ALWAYS_SOFTWARE"] = "1"
@@ -144,9 +144,11 @@ class PostBuildCommands(CommandBase):
             if usb:
                 args += ["-d"]
             shell = subprocess.Popen(args + ["shell"], stdin=subprocess.PIPE)
-            shell.communicate("\n".join(script) + "\n")
+            shell.communicate(("\n".join(script) + "\n").encode())
             return shell.wait()
 
+        # `servo_binary` is only `None` for packaged targets, which are handled above.
+        assert servo_binary is not None
         args = [servo_binary]
 
         if headless:
@@ -266,7 +268,7 @@ class PostBuildCommands(CommandBase):
         if not path.exists(docs):
             os.makedirs(docs)
 
-        # Document library crates to avoid package name conflict between severoshell
+        # Document library crates to avoid package name conflict between servoshell
         # and libservo. Besides, main.rs in servoshell is just a stub.
         params.insert(0, "--lib")
         # Documentation build errors shouldn't cause the entire build to fail. This

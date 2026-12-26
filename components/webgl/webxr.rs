@@ -5,10 +5,11 @@
 use std::num::NonZeroU32;
 use std::rc::Rc;
 
-use canvas_traits::webgl::{
-    WebGLMsg, WebGLSender, WebXRCommand, WebXRLayerManagerId, webgl_channel,
-};
 use rustc_hash::FxHashMap;
+use servo_base::id::PainterId;
+use servo_canvas_traits::webgl::{
+    GenericSender, WebGLMsg, WebXRCommand, WebXRLayerManagerId, webgl_channel,
+};
 use surfman::{Context, Device};
 use webxr::SurfmanGL as WebXRSurfman;
 use webxr_api::{
@@ -99,7 +100,6 @@ impl WebXRBridge {
         context_id: WebXRContextId,
     ) {
         for manager in self.managers.values_mut() {
-            #[allow(clippy::unnecessary_to_owned)] // Needs mutable borrow later in destroy
             for (other_id, layer_id) in manager.layers().to_vec() {
                 if other_id == context_id {
                     manager.destroy_layer(contexts, context_id, layer_id);
@@ -136,13 +136,13 @@ impl WebXRBridge {
 }
 
 pub(crate) struct WebXRBridgeInit {
-    sender: WebGLSender<WebGLMsg>,
+    sender: GenericSender<WebGLMsg>,
     factory_receiver: crossbeam_channel::Receiver<WebXRLayerManagerFactory<WebXRSurfman>>,
     factory_sender: crossbeam_channel::Sender<WebXRLayerManagerFactory<WebXRSurfman>>,
 }
 
 impl WebXRBridgeInit {
-    pub(crate) fn new(sender: WebGLSender<WebGLMsg>) -> WebXRBridgeInit {
+    pub(crate) fn new(sender: GenericSender<WebGLMsg>) -> WebXRBridgeInit {
         let (factory_sender, factory_receiver) = crossbeam_channel::unbounded();
         WebXRBridgeInit {
             sender,
@@ -160,7 +160,7 @@ impl WebXRBridgeInit {
 }
 
 struct WebXRBridgeGrandManager {
-    sender: WebGLSender<WebGLMsg>,
+    sender: GenericSender<WebGLMsg>,
     // WebXR layer manager factories use generic trait objects under the
     // hood, which aren't deserializable (even using typetag)
     // so we can't send them over the regular webgl channel.
@@ -203,7 +203,7 @@ impl WebXRLayerGrandManagerAPI<WebXRSurfman> for WebXRBridgeGrandManager {
 }
 
 struct WebXRBridgeManager {
-    sender: WebGLSender<WebGLMsg>,
+    sender: GenericSender<WebGLMsg>,
     manager_id: WebXRLayerManagerId,
     layers: Vec<(WebXRContextId, WebXRLayerId)>,
 }
@@ -301,6 +301,10 @@ impl Drop for WebXRBridgeManager {
 impl WebXRContexts<WebXRSurfman> for WebGLThread {
     fn device(&self, context_id: WebXRContextId) -> Option<Rc<Device>> {
         self.maybe_device_for_context(context_id.into())
+    }
+
+    fn device_for_painter(&mut self, painter_id: PainterId) -> Option<Rc<Device>> {
+        self.get_or_create_device_for_painter(painter_id).ok()
     }
 
     fn context(&mut self, context_id: WebXRContextId) -> Option<&mut Context> {

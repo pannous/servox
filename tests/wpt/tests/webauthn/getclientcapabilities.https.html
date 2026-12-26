@@ -13,7 +13,9 @@
 const KNOWN_CAPABILITIES_SET = new Set([
   "conditionalCreate",
   "conditionalGet",
+  "conditionalPassiveGet",
   "hybridTransport",
+  "immediateGet",
   "passkeyPlatformAuthenticator",
   "relatedOrigins",
   "signalAllAcceptedCredentials",
@@ -34,6 +36,9 @@ const KNOWN_CAPABILITIES_SET = new Set([
   "extension:getCredBlob",
   "extension:payment",
   "extension:prf",
+  "extension:cmtgKeys",
+  "extension:crossDeviceFallbackUrl",
+  "extension:remoteClientDataJSON",
 ]);
 
 promise_test(async t => {

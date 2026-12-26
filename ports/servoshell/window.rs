@@ -2,18 +2,23 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
+#[cfg(target_os = "android")]
+use std::sync::atomic::AtomicU64;
 
 use euclid::Scale;
+use log::warn;
 use servo::{
-    AuthenticationRequest, Cursor, DeviceIndependentIntRect, DeviceIndependentPixel,
-    DeviceIntPoint, DeviceIntSize, DevicePixel, EmbedderControl, EmbedderControlId, GenericSender,
-    InputEventId, InputEventResult, MediaSessionEvent, PermissionRequest, RenderingContext,
-    ScreenGeometry, WebView, WebViewBuilder, WebViewId,
+    AuthenticationRequest, BluetoothDeviceSelectionRequest, ConsoleLogLevel,
+    CreateNewWebViewRequest, Cursor, CursorId, DeviceIndependentIntRect, DeviceIndependentPixel,
+    DeviceIntPoint, DeviceIntSize, DevicePixel, EmbedderControl, EmbedderControlId, InputEventId,
+    InputEventResult, PermissionRequest, RenderingContext, ScreenGeometry, WebView, WebViewBuilder,
+    WebViewId,
 };
 use url::Url;
 
+use crate::parser::location_bar_input_to_url;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand, WebViewCollection};
 
 // This should vary by zoom level and maybe actual text size (focused or under cursor)
@@ -27,7 +32,10 @@ pub(crate) const LINE_WIDTH: f32 = 76.0;
 #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
 pub(crate) const MIN_WINDOW_INNER_SIZE: DeviceIntSize = DeviceIntSize::new(100, 100);
 
-#[derive(Copy, Clone, Eq, Hash, PartialEq)]
+#[cfg(target_os = "android")]
+static SERVOSHELL_WINDOW_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
 pub(crate) struct ServoShellWindowId(u64);
 
 impl From<u64> for ServoShellWindowId {
@@ -36,9 +44,28 @@ impl From<u64> for ServoShellWindowId {
     }
 }
 
+impl From<u32> for ServoShellWindowId {
+    fn from(value: u32) -> Self {
+        Self(u64::from(value))
+    }
+}
+
+impl ServoShellWindowId {
+    #[cfg(target_os = "android")]
+    pub(crate) fn next() -> ServoShellWindowId {
+        ServoShellWindowId(SERVOSHELL_WINDOW_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Expose the inner ID
+    #[cfg_attr(not(target_env = "ohos"), expect(unused))]
+    pub(crate) fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 pub(crate) struct ServoShellWindow {
     /// The [`WebView`]s that have been added to this window.
-    pub(crate) webview_collection: RefCell<WebViewCollection>,
+    webview_collection: RefCell<WebViewCollection>,
     /// A handle to the [`PlatformWindow`] that servoshell is rendering in.
     platform_window: Rc<dyn PlatformWindow>,
     /// Whether or not this window should be closed at the end of the spin of the next event loop.
@@ -51,6 +78,13 @@ pub(crate) struct ServoShellWindow {
     /// List of webviews that have favicon textures which are not yet uploaded
     /// to the GPU by egui.
     pending_favicon_loads: RefCell<Vec<WebViewId>>,
+    /// Pending [`UserInterfaceCommand`] that have yet to be processed by the main loop.
+    pending_commands: RefCell<Vec<UserInterfaceCommand>>,
+}
+
+pub(crate) enum TopLevelWebViewCreationRequest {
+    WithUrl(Url),
+    WithCreateRequest(CreateNewWebViewRequest),
 }
 
 impl ServoShellWindow {
@@ -62,6 +96,7 @@ impl ServoShellWindow {
             needs_update: Default::default(),
             needs_repaint: Default::default(),
             pending_favicon_loads: Default::default(),
+            pending_commands: Default::default(),
         }
     }
 
@@ -69,29 +104,59 @@ impl ServoShellWindow {
         self.platform_window().id()
     }
 
+    /// Must be called *after* `self` is in `state.windows`, otherwise it will panic.
     pub(crate) fn create_and_activate_toplevel_webview(
-        &self,
+        self: &Rc<Self>,
         state: Rc<RunningAppState>,
-        url: Url,
+        creation_type: TopLevelWebViewCreationRequest,
     ) -> WebView {
-        let webview = self.create_toplevel_webview(state, url);
+        let webview = self.create_toplevel_webview(state, creation_type);
         self.activate_webview(webview.id());
         webview
     }
 
-    pub(crate) fn create_toplevel_webview(&self, state: Rc<RunningAppState>, url: Url) -> WebView {
-        let webview = WebViewBuilder::new(state.servo(), self.platform_window.rendering_context())
-            .url(url)
+    /// Must be called *after* `self` is in `state.windows`, otherwise it will panic.
+    #[servo::servo_tracing::instrument(skip(self, state, creation_type))]
+    pub(crate) fn create_toplevel_webview(
+        &self,
+        state: Rc<RunningAppState>,
+        creation_type: TopLevelWebViewCreationRequest,
+    ) -> WebView {
+        let mut webview_builder = match creation_type {
+            TopLevelWebViewCreationRequest::WithUrl(url) => {
+                WebViewBuilder::new(state.servo(), self.platform_window.rendering_context())
+                    .url(url)
+            },
+            TopLevelWebViewCreationRequest::WithCreateRequest(request) => {
+                request.builder(self.platform_window.rendering_context())
+            },
+        };
+        webview_builder = webview_builder
             .hidpi_scale_factor(self.platform_window.hidpi_scale_factor())
-            .delegate(state.clone())
-            .build();
+            .user_content_manager(state.user_content_manager.clone())
+            .delegate(state.clone());
 
-        webview.notify_theme_change(self.platform_window.theme());
+        #[cfg(all(
+            feature = "gamepad",
+            not(any(target_os = "android", target_env = "ohos"))
+        ))]
+        if let Some(gamepad_delegate) = state.gamepad_delegate() {
+            webview_builder = webview_builder.gamepad_delegate(gamepad_delegate);
+        }
+
+        let webview = webview_builder.build();
         self.add_webview(webview.clone());
+
+        // If `self` is not in `state.windows`, our notify_accessibility_tree_update() will panic.
+        if state.accessibility_active() {
+            // Activate accessibility in the WebView.
+            // There are two sites like this; this is the WebView creation site.
+            webview.set_accessibility_active(true);
+        }
         webview
     }
 
-    /// Repaint the focused [`WebView`].
+    /// Repaint the active [`WebView`].
     pub(crate) fn repaint_webviews(&self) {
         let Some(webview) = self.active_webview() else {
             return;
@@ -110,10 +175,6 @@ impl ServoShellWindow {
         self.webview_collection.borrow().is_empty() || self.close_scheduled.get()
     }
 
-    pub(crate) fn contains_webview(&self, id: WebViewId) -> bool {
-        self.webview_collection.borrow().contains(id)
-    }
-
     pub(crate) fn webview_by_id(&self, id: WebViewId) -> Option<WebView> {
         self.webview_collection.borrow().get(id).cloned()
     }
@@ -126,7 +187,7 @@ impl ServoShellWindow {
         self.needs_repaint.set(true)
     }
 
-    #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
+    #[cfg_attr(target_os = "android", expect(dead_code))]
     pub(crate) fn schedule_close(&self) {
         self.close_scheduled.set(true)
     }
@@ -135,11 +196,8 @@ impl ServoShellWindow {
         self.platform_window.clone()
     }
 
-    pub(crate) fn focused(&self) -> bool {
-        self.platform_window.focused()
-    }
-
     pub(crate) fn add_webview(&self, webview: WebView) {
+        webview.notify_theme_change(self.platform_window.theme());
         self.webview_collection.borrow_mut().add(webview);
         self.set_needs_update();
         self.set_needs_repaint();
@@ -151,11 +209,18 @@ impl ServoShellWindow {
 
     /// Returns all [`WebView`]s in creation order.
     pub(crate) fn webviews(&self) -> Vec<(WebViewId, WebView)> {
-        self.webview_collection
-            .borrow()
+        self.webview_collection()
             .all_in_creation_order()
             .map(|(id, webview)| (id, webview.clone()))
             .collect()
+    }
+
+    pub(crate) fn webview_collection(&self) -> Ref<'_, WebViewCollection> {
+        self.webview_collection.borrow()
+    }
+
+    pub(crate) fn webview_collection_mut(&self) -> RefMut<'_, WebViewCollection> {
+        self.webview_collection.borrow_mut()
     }
 
     pub(crate) fn activate_webview(&self, webview_id: WebViewId) {
@@ -266,12 +331,111 @@ impl ServoShellWindow {
         self.set_needs_update();
         self.set_needs_repaint();
     }
+
+    pub(crate) fn queue_user_interface_command(&self, command: UserInterfaceCommand) {
+        self.pending_commands.borrow_mut().push(command)
+    }
+
+    /// Takes any events generated during UI updates and performs their actions.
+    pub(crate) fn handle_interface_commands(
+        self: &Rc<Self>,
+        state: &Rc<RunningAppState>,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) {
+        let commands = std::mem::take(&mut *self.pending_commands.borrow_mut());
+        for event in commands {
+            match event {
+                UserInterfaceCommand::Go(location) => {
+                    self.set_needs_update();
+                    let Some(url) = location_bar_input_to_url(
+                        &location.clone(),
+                        &state.servoshell_preferences.searchpage,
+                    ) else {
+                        warn!("failed to parse location");
+                        break;
+                    };
+                    if let Some(active_webview) = self.active_webview() {
+                        active_webview.load(url.into_url());
+                    }
+                },
+                UserInterfaceCommand::Back => {
+                    if let Some(active_webview) = self.active_webview() {
+                        active_webview.go_back(1);
+                    }
+                },
+                UserInterfaceCommand::Forward => {
+                    if let Some(active_webview) = self.active_webview() {
+                        active_webview.go_forward(1);
+                    }
+                },
+                UserInterfaceCommand::Reload => {
+                    self.set_needs_update();
+                    if let Some(active_webview) = self.active_webview() {
+                        active_webview.reload();
+                    }
+                },
+                UserInterfaceCommand::ReloadAll => {
+                    for window in state.windows().iter() {
+                        window.set_needs_update();
+                        for (_, webview) in window.webviews() {
+                            webview.reload();
+                        }
+                    }
+                },
+                UserInterfaceCommand::Stop => {
+                    if let Some(active_webview) = self.active_webview() {
+                        active_webview.stop();
+                    }
+                },
+                UserInterfaceCommand::NewWebView => {
+                    self.set_needs_update();
+                    let url = Url::parse("servo:newtab").expect("Should always be able to parse");
+                    self.create_and_activate_toplevel_webview(
+                        state.clone(),
+                        TopLevelWebViewCreationRequest::WithUrl(url),
+                    );
+                },
+                UserInterfaceCommand::CloseWebView(id) => {
+                    self.set_needs_update();
+                    self.close_webview(id);
+                },
+                UserInterfaceCommand::NewWindow(creation_request) => {
+                    let Some(create_platform_window) = create_platform_window else {
+                        continue;
+                    };
+                    let url = match &creation_request {
+                        TopLevelWebViewCreationRequest::WithUrl(url) => url.clone(),
+                        TopLevelWebViewCreationRequest::WithCreateRequest(..) => {
+                            Url::parse("servo:newtab").unwrap()
+                        },
+                    };
+                    let platform_window = create_platform_window(url);
+                    state.open_window(platform_window, creation_request);
+                },
+            }
+        }
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
+    pub(crate) fn set_accessibility_active(self: &Rc<Self>, active: bool) {
+        for (_, webview) in self.webviews() {
+            // Activate accessibility in the WebView.
+            // There are two sites like this; this is the a11y activation site.
+            webview.set_accessibility_active(active);
+        }
+    }
 }
 
 /// A `PlatformWindow` abstracts away the differents kinds of platform windows that might
 /// be used in a servoshell execution. This currently includes headed (winit) and headless
 /// windows.
 pub(crate) trait PlatformWindow {
+    /// Whether or not the platform manages focus. This is used to decide whether
+    /// servoshell should focus another window when one closes.
+    fn platform_manages_focus(&self) -> bool {
+        false
+    }
+
     fn id(&self) -> ServoShellWindowId;
     fn screen_geometry(&self) -> ScreenGeometry;
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
@@ -279,39 +443,11 @@ pub(crate) trait PlatformWindow {
     fn hidpi_scale_factor(&self) -> Scale<f32, DeviceIndependentPixel, DevicePixel>;
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
     fn get_fullscreen(&self) -> bool;
-    /// Request that the `Window` rebuild its user interface, if it has one. This should
-    /// not repaint, but should prepare the user interface for painting when it is
-    /// actually requested.
-    #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
-    fn rebuild_user_interface(&self, _: &RunningAppState, _: &ServoShellWindow) {}
     /// Inform the `Window` that the state of a `WebView` has changed and that it should
     /// do an incremental update of user interface state. Returns `true` if the user
     /// interface actually changed and a rebuild  and repaint is needed, `false` otherwise.
     fn update_user_interface_state(&self, _: &RunningAppState, _: &ServoShellWindow) -> bool {
         false
-    }
-    /// Handle a winit [`WindowEvent`]. Returns `true` if the event loop should continue
-    /// and `false` otherwise.
-    ///
-    /// TODO: This should be handled internally in the winit window if possible so that it
-    /// makes more sense when we are mixing headed and headless windows.
-    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-    fn handle_winit_window_event(
-        &self,
-        _: Rc<RunningAppState>,
-        _: &ServoShellWindow,
-        _: winit::event::WindowEvent,
-    ) {
-    }
-    /// Handle a winit [`AppEvent`]. Returns `true` if the event loop should continue and
-    /// `false` otherwise.
-    ///
-    /// TODO: This should be handled internally in the winit window if possible so that it
-    /// makes more sense when we are mixing headed and headless windows.
-    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-    fn handle_winit_app_event(&self, _: crate::desktop::event_loop::AppEvent) {}
-    fn take_user_interface_commands(&self) -> Vec<UserInterfaceCommand> {
-        Default::default()
     }
     /// Request that the window redraw itself. It is up to the window to do this
     /// once the windowing system is ready. If this is a headless window, the redraw
@@ -324,6 +460,7 @@ pub(crate) trait PlatformWindow {
     fn set_position(&self, _point: DeviceIntPoint) {}
     fn set_fullscreen(&self, _state: bool) {}
     fn set_cursor(&self, _cursor: Cursor) {}
+    fn clear_custom_cursors(&self, _cursors: &[CursorId]) {}
     #[cfg(all(
         feature = "webxr",
         not(any(target_os = "android", target_env = "ohos"))
@@ -339,7 +476,9 @@ pub(crate) trait PlatformWindow {
     }
     fn window_rect(&self) -> DeviceIndependentIntRect;
     fn maximize(&self, _: &WebView) {}
-    fn focused(&self) -> bool;
+    fn has_platform_focus(&self) -> bool {
+        true
+    }
 
     fn show_embedder_control(&self, _: WebViewId, _: EmbedderControl) {}
     fn hide_embedder_control(&self, _: WebViewId, _: EmbedderControlId) {}
@@ -347,8 +486,7 @@ pub(crate) trait PlatformWindow {
     fn show_bluetooth_device_dialog(
         &self,
         _: WebViewId,
-        _devices: Vec<String>,
-        _: GenericSender<Option<String>>,
+        _request: BluetoothDeviceSelectionRequest,
     ) {
     }
     fn show_permission_dialog(&self, _: WebViewId, _: PermissionRequest) {}
@@ -362,6 +500,20 @@ pub(crate) trait PlatformWindow {
     ) {
     }
 
-    fn notify_media_session_event(&self, _: MediaSessionEvent) {}
     fn notify_crashed(&self, _: WebView, _reason: String, _backtrace: Option<String>) {}
+    fn show_console_message(&self, _level: ConsoleLogLevel, _message: &str) {}
+
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    /// If this window is a headed window, access the concrete type.
+    fn as_headed_window(&self) -> Option<&crate::desktop::headed_window::HeadedWindow> {
+        None
+    }
+
+    #[cfg(any(target_os = "android", target_env = "ohos"))]
+    /// If this window is a headed window, access the concrete type.
+    fn as_headed_window(&self) -> Option<&crate::egl::app::EmbeddedPlatformWindow> {
+        None
+    }
+
+    fn notify_accessibility_tree_update(&self, _: WebView, _: accesskit::TreeUpdate) {}
 }

@@ -5,10 +5,13 @@
 use std::cell::Cell;
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::reflector::Reflector;
 use style::shared_lock::{SharedRwLock, SharedRwLockReadGuard};
 use style::stylesheets::{CssRule as StyleCssRule, CssRuleType};
 
 use super::cssfontfacerule::CSSFontFaceRule;
+use super::cssfontfeaturevaluesrule::CSSFontFeatureValuesRule;
 use super::cssimportrule::CSSImportRule;
 use super::csskeyframerule::CSSKeyframeRule;
 use super::csskeyframesrule::CSSKeyframesRule;
@@ -17,20 +20,22 @@ use super::csslayerstatementrule::CSSLayerStatementRule;
 use super::cssmediarule::CSSMediaRule;
 use super::cssnamespacerule::CSSNamespaceRule;
 use super::cssnesteddeclarations::CSSNestedDeclarations;
+use super::csspositiontryrule::CSSPositionTryRule;
+use super::csspropertyrule::CSSPropertyRule;
 use super::cssstylerule::CSSStyleRule;
 use super::cssstylesheet::CSSStyleSheet;
 use super::csssupportsrule::CSSSupportsRule;
 use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::Reflector;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::cssgroupingrule::CSSGroupingRule;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct CSSRule {
     reflector_: Reflector,
+    parent_rule: Option<Dom<CSSGroupingRule>>,
     parent_stylesheet: Dom<CSSStyleSheet>,
 
     /// Whether the parentStyleSheet attribute should return null.
@@ -40,10 +45,13 @@ pub(crate) struct CSSRule {
 }
 
 impl CSSRule {
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    pub(crate) fn new_inherited(parent_stylesheet: &CSSStyleSheet) -> CSSRule {
+    pub(crate) fn new_inherited(
+        parent_rule: Option<&CSSGroupingRule>,
+        parent_stylesheet: &CSSStyleSheet,
+    ) -> CSSRule {
         CSSRule {
             reflector_: Reflector::new(),
+            parent_rule: parent_rule.map(Dom::from_ref),
             parent_stylesheet: Dom::from_ref(parent_stylesheet),
             parent_stylesheet_removed: Cell::new(false),
         }
@@ -70,7 +78,13 @@ impl CSSRule {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSLayerStatementRule>() {
             rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSPositionTryRule>() {
+            rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSPropertyRule>() {
+            rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSFontFeatureValuesRule>() {
             rule as &dyn SpecificCSSRule
         } else {
             unreachable!()
@@ -80,61 +94,112 @@ impl CSSRule {
     // Given a StyleCssRule, create a new instance of a derived class of
     // CSSRule based on which rule it is
     pub(crate) fn new_specific(
+        cx: &mut JSContext,
         window: &Window,
+        parent_rule: Option<&CSSGroupingRule>,
         parent_stylesheet: &CSSStyleSheet,
         rule: StyleCssRule,
-        can_gc: CanGc,
     ) -> DomRoot<CSSRule> {
         // be sure to update the match in as_specific when this is updated
         match rule {
-            StyleCssRule::Import(s) => {
-                DomRoot::upcast(CSSImportRule::new(window, parent_stylesheet, s, can_gc))
-            },
-            StyleCssRule::Style(s) => {
-                DomRoot::upcast(CSSStyleRule::new(window, parent_stylesheet, s, can_gc))
-            },
-            StyleCssRule::FontFace(s) => {
-                DomRoot::upcast(CSSFontFaceRule::new(window, parent_stylesheet, s, can_gc))
-            },
-            StyleCssRule::FontFeatureValues(_) => unimplemented!(),
+            StyleCssRule::Import(s) => DomRoot::upcast(CSSImportRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::Style(s) => DomRoot::upcast(CSSStyleRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::FontFace(s) => DomRoot::upcast(CSSFontFaceRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::FontFeatureValues(rule) => DomRoot::upcast(
+                CSSFontFeatureValuesRule::new(cx, window, parent_rule, parent_stylesheet, rule),
+            ),
             StyleCssRule::CounterStyle(_) => unimplemented!(),
-            StyleCssRule::Keyframes(s) => {
-                DomRoot::upcast(CSSKeyframesRule::new(window, parent_stylesheet, s, can_gc))
-            },
-            StyleCssRule::Media(s) => {
-                DomRoot::upcast(CSSMediaRule::new(window, parent_stylesheet, s, can_gc))
-            },
-            StyleCssRule::Namespace(s) => {
-                DomRoot::upcast(CSSNamespaceRule::new(window, parent_stylesheet, s, can_gc))
-            },
-            StyleCssRule::Supports(s) => {
-                DomRoot::upcast(CSSSupportsRule::new(window, parent_stylesheet, s, can_gc))
-            },
+            StyleCssRule::Keyframes(s) => DomRoot::upcast(CSSKeyframesRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::Media(s) => DomRoot::upcast(CSSMediaRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::Namespace(s) => DomRoot::upcast(CSSNamespaceRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::Supports(s) => DomRoot::upcast(CSSSupportsRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
             StyleCssRule::Page(_) => unreachable!(),
             StyleCssRule::Container(_) => unimplemented!(), // TODO
             StyleCssRule::Document(_) => unimplemented!(),  // TODO
-            StyleCssRule::LayerBlock(s) => {
-                DomRoot::upcast(CSSLayerBlockRule::new(window, parent_stylesheet, s, can_gc))
-            },
-            StyleCssRule::LayerStatement(s) => DomRoot::upcast(CSSLayerStatementRule::new(
+            StyleCssRule::LayerBlock(s) => DomRoot::upcast(CSSLayerBlockRule::new(
+                cx,
                 window,
+                parent_rule,
                 parent_stylesheet,
                 s,
-                can_gc,
+            )),
+            StyleCssRule::LayerStatement(s) => DomRoot::upcast(CSSLayerStatementRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
             )),
             StyleCssRule::FontPaletteValues(_) => unimplemented!(), // TODO
-            StyleCssRule::Property(_) => unimplemented!(),          // TODO
-            StyleCssRule::Margin(_) => unimplemented!(),            // TODO
-            StyleCssRule::Scope(_) => unimplemented!(),             // TODO
-            StyleCssRule::StartingStyle(_) => unimplemented!(),     // TODO
-            StyleCssRule::PositionTry(_) => unimplemented!(),       // TODO
-            StyleCssRule::CustomMedia(_) => unimplemented!(),       // TODO
-            StyleCssRule::NestedDeclarations(s) => DomRoot::upcast(CSSNestedDeclarations::new(
+            StyleCssRule::Property(s) => DomRoot::upcast(CSSPropertyRule::new(
+                cx,
                 window,
+                parent_rule,
                 parent_stylesheet,
                 s,
-                can_gc,
             )),
+            StyleCssRule::Margin(_) => unimplemented!(), // TODO
+            StyleCssRule::Scope(_) => unimplemented!(),  // TODO
+            StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
+            StyleCssRule::PositionTry(s) => DomRoot::upcast(CSSPositionTryRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::CustomMedia(_) => unimplemented!(), // TODO
+            StyleCssRule::NestedDeclarations(s) => DomRoot::upcast(CSSNestedDeclarations::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                s,
+            )),
+            StyleCssRule::AppearanceBase(_) => unimplemented!(), // TODO
+            StyleCssRule::ViewTransition(_) => unimplemented!(), // TODO
         }
     }
 
@@ -153,12 +218,20 @@ impl CSSRule {
         self.as_specific().deparent_children();
     }
 
+    pub(crate) fn parent_rule(&self) -> Option<&CSSGroupingRule> {
+        self.parent_rule.as_deref()
+    }
+
     pub(crate) fn parent_stylesheet(&self) -> &CSSStyleSheet {
         &self.parent_stylesheet
     }
 
     pub(crate) fn shared_lock(&self) -> &SharedRwLock {
         self.parent_stylesheet.shared_lock()
+    }
+
+    pub(crate) fn rule_type(&self) -> CssRuleType {
+        self.as_specific().ty()
     }
 
     pub(crate) fn update_rule(&self, style_rule: &StyleCssRule, guard: &SharedRwLockReadGuard) {
@@ -214,17 +287,27 @@ impl CSSRule {
                 }
             },
             StyleCssRule::FontPaletteValues(_) => unimplemented!(), // TODO
-            StyleCssRule::Property(_) => unimplemented!(),          // TODO
-            StyleCssRule::Margin(_) => unimplemented!(),            // TODO
-            StyleCssRule::Scope(_) => unimplemented!(),             // TODO
-            StyleCssRule::StartingStyle(_) => unimplemented!(),     // TODO
-            StyleCssRule::PositionTry(_) => unimplemented!(),       // TODO
-            StyleCssRule::CustomMedia(_) => unimplemented!(),       // TODO
+            StyleCssRule::Property(s) => {
+                if let Some(rule) = self.downcast::<CSSPropertyRule>() {
+                    rule.update_rule(s.clone());
+                }
+            },
+            StyleCssRule::Margin(_) => unimplemented!(), // TODO
+            StyleCssRule::Scope(_) => unimplemented!(),  // TODO
+            StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
+            StyleCssRule::PositionTry(s) => {
+                if let Some(rule) = self.downcast::<CSSPositionTryRule>() {
+                    rule.update_rule(s.clone());
+                }
+            },
+            StyleCssRule::CustomMedia(_) => unimplemented!(), // TODO
             StyleCssRule::NestedDeclarations(s) => {
                 if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
                     rule.update_rule(s.clone(), guard);
                 }
             },
+            StyleCssRule::AppearanceBase(_) => unimplemented!(), // TODO
+            StyleCssRule::ViewTransition(_) => unimplemented!(), // TODO
         }
     }
 }
@@ -236,6 +319,13 @@ impl CSSRuleMethods<crate::DomTypeHolder> for CSSRule {
         // Per https://drafts.csswg.org/cssom/#dom-cssrule-type for constants > 15
         // we return 0.
         if rule_type > 15 { 0 } else { rule_type }
+    }
+
+    /// <https://drafts.csswg.org/cssom/#dom-cssrule-parentrule>
+    fn GetParentRule(&self) -> Option<DomRoot<CSSRule>> {
+        self.parent_rule
+            .as_ref()
+            .map(|rule| DomRoot::from_ref(rule.upcast::<CSSRule>()))
     }
 
     /// <https://drafts.csswg.org/cssom/#dom-cssrule-parentstylesheet>

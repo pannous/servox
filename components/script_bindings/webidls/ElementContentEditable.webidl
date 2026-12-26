@@ -5,7 +5,9 @@
 // https://html.spec.whatwg.org/multipage/#elementcontenteditable
 [Exposed=Window]
 interface mixin ElementContentEditable {
-  [CEReactions]
+  [CEReactions, SetterThrows]
   attribute DOMString contentEditable;
   readonly attribute boolean isContentEditable;
+  [CEReactions]
+  attribute DOMString inputMode;
 };

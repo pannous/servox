@@ -2,9 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
 use std::collections::hash_map::HashMap;
 use std::convert::TryFrom;
-use std::sync::Arc;
+use std::error::Error;
+use std::sync::{Arc, LazyLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
 use std::{fmt, io};
 
 use futures::task::{Context, Poll};
@@ -19,14 +23,16 @@ use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::client::legacy::connect::{
     Connected, Connection, HttpConnector as HyperHttpConnector,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use log::warn;
+use net_traits::ConnectionTimingInfo;
 use parking_lot::Mutex;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{ClientConnection, EchStatus};
-use rustls::crypto::{CryptoProvider, aws_lc_rs};
-use rustls::{ClientConfig, ProtocolVersion};
+use rustls::crypto::CryptoProvider;
+use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_config::pref;
 use tokio::net::TcpStream;
 use tower::Service;
@@ -39,6 +45,8 @@ pub const BUF_SIZE: usize = 32768;
 /// ALPN identifier for HTTP/2 (RFC 7540 §3.1).
 pub const ALPN_H2: &str = "h2";
 
+const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
+
 #[derive(Clone)]
 pub struct ServoHttpConnector {
     inner: HyperHttpConnector,
@@ -49,6 +57,7 @@ impl ServoHttpConnector {
         let mut inner = HyperHttpConnector::new();
         inner.enforce_http(false);
         inner.set_happy_eyeballs_timeout(None);
+        inner.set_connect_timeout(Some(Duration::from_secs(pref!(network_connection_timeout))));
         ServoHttpConnector { inner }
     }
 }
@@ -85,7 +94,7 @@ impl Service<Destination> for ServoHttpConnector {
         Box::pin(
             self.inner
                 .call(new_dest)
-                .map_err(|e| ConnectionError::HttpError(format!("{e}"))),
+                .map_err(|error| ConnectionError::HttpError(BoxError::from(error))),
         )
     }
 
@@ -115,7 +124,8 @@ impl<T> From<HyperRustlsHttpsConnector<T>> for InstrumentedConnector<T> {
 
 pub struct InstrumentedStream<T> {
     inner: MaybeHttpsStream<T>,
-    tls_info: Option<TlsHandshakeInfo>,
+    tls_info: RefCell<Option<TlsHandshakeInfo>>,
+    connection_timing_info: ConnectionTimingInfo,
 }
 
 impl<T: Unpin> Unpin for InstrumentedStream<T> {}
@@ -130,9 +140,9 @@ impl<T> fmt::Debug for InstrumentedStream<T> {
 
 #[derive(Clone, Debug)]
 pub struct TlsHandshakeInfo {
-    pub protocol_version: Option<String>,
-    pub cipher_suite: Option<String>,
-    pub kea_group_name: Option<String>,
+    pub protocol_version: Option<ProtocolVersion>,
+    pub cipher_suite: Option<CipherSuite>,
+    pub kea_group_name: Option<NamedGroup>,
     pub signature_scheme_name: Option<String>,
     pub alpn_protocol: Option<String>,
     pub certificate_chain_der: Vec<Vec<u8>>,
@@ -141,13 +151,11 @@ pub struct TlsHandshakeInfo {
 
 impl TlsHandshakeInfo {
     fn from_connection(conn: &ClientConnection) -> Self {
-        let protocol_version = conn.protocol_version().map(protocol_version_to_string);
-        let cipher_suite = conn
-            .negotiated_cipher_suite()
-            .map(|suite| format!("{:?}", suite.suite()));
+        let protocol_version = conn.protocol_version();
+        let cipher_suite = conn.negotiated_cipher_suite().map(|suite| suite.suite());
         let kea_group_name = conn
             .negotiated_key_exchange_group()
-            .map(|group| format!("{:?}", group.name()));
+            .map(|group| group.name());
         let certificate_chain_der = conn
             .peer_certificates()
             .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
@@ -169,31 +177,19 @@ impl TlsHandshakeInfo {
     }
 }
 
-fn protocol_version_to_string(version: ProtocolVersion) -> String {
-    match version {
-        ProtocolVersion::TLSv1_3 => "TLS 1.3".to_string(),
-        ProtocolVersion::TLSv1_2 => "TLS 1.2".to_string(),
-        ProtocolVersion::TLSv1_1 => "TLS 1.1".to_string(),
-        ProtocolVersion::TLSv1_0 => "TLS 1.0".to_string(),
-        ProtocolVersion::SSLv2 => "SSL 2.0".to_string(),
-        ProtocolVersion::SSLv3 => "SSL 3.0".to_string(),
-        ProtocolVersion::DTLSv1_0 => "DTLS 1.0".to_string(),
-        ProtocolVersion::DTLSv1_2 => "DTLS 1.2".to_string(),
-        ProtocolVersion::DTLSv1_3 => "DTLS 1.3".to_string(),
-        ProtocolVersion::Unknown(v) => format!("Unknown(0x{v:04x})"),
-        _ => format!("{version:?}"),
-    }
-}
-
 impl<T> InstrumentedStream<T>
 where
     T: Connection + hyper::rt::Read + hyper::rt::Write + Unpin,
 {
-    fn from_maybe_https_stream(stream: MaybeHttpsStream<T>) -> Self {
+    fn from_maybe_https_stream(
+        stream: MaybeHttpsStream<T>,
+        connection_timing_info: ConnectionTimingInfo,
+    ) -> Self {
         match stream {
             MaybeHttpsStream::Http(inner) => Self {
                 inner: MaybeHttpsStream::Http(inner),
-                tls_info: None,
+                tls_info: RefCell::new(None),
+                connection_timing_info,
             },
             MaybeHttpsStream::Https(tls_stream) => {
                 let (_tcp, tls) = tls_stream.inner().get_ref();
@@ -201,7 +197,8 @@ where
 
                 Self {
                     inner: MaybeHttpsStream::Https(tls_stream),
-                    tls_info: Some(tls_info),
+                    tls_info: RefCell::new(Some(tls_info)),
+                    connection_timing_info,
                 }
             },
         }
@@ -224,8 +221,9 @@ where
                 }
             },
         };
-        if let Some(info) = &self.tls_info {
-            connected.extra(info.clone())
+        let connected = connected.extra(self.connection_timing_info.clone());
+        if let Some(info) = self.tls_info.borrow_mut().take() {
+            connected.extra(info)
         } else {
             connected
         }
@@ -302,10 +300,29 @@ where
     }
 
     fn call(&mut self, dst: Destination) -> Self::Future {
+        // From: <https://fetch.spec.whatwg.org/#concept-connection-obtain>
+        // Step 3. Let timingInfo be a new connection timing info.
+
+        // From: <https://fetch.spec.whatwg.org/#create-a-connection>
+        // Step 1. Set timingInfo's connection start time to the unsafe shared current time.
+        //
+        // TODO: Revisit when domain lookup start and end are implemented. Fetch
+        // performs domain lookup before setting the connection start time, but the
+        // inner connector performs DNS here, so this timestamp currently includes it.
+        let connection_timing_info = ConnectionTimingInfo {
+            // Fetch defaults these to 0 until their steps run.
+            domain_lookup_start_time: None,
+            connection_start_time: Some(CrossProcessInstant::now()),
+            connection_end_time: None,
+            secure_connection_start_time: None,
+        };
         let future = self.inner.call(dst);
         Box::pin(async move {
             let stream = future.await.map_err(|error| -> BoxError { error })?;
-            Ok(InstrumentedStream::from_maybe_https_stream(stream))
+            Ok(InstrumentedStream::from_maybe_https_stream(
+                stream,
+                connection_timing_info,
+            ))
         })
     }
 }
@@ -375,6 +392,7 @@ pub enum CACertificates<'de> {
 /// FIXME: The `ignore_certificate_errors` argument ignores all certificate errors. This
 /// is used when running the WPT tests, because rustls currently rejects the WPT certificiate.
 /// See <https://github.com/servo/servo/issues/30080>
+#[servo_tracing::instrument(skip_all)]
 pub fn create_tls_config(
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
@@ -385,6 +403,8 @@ pub fn create_tls_config(
         ignore_certificate_errors,
         override_manager,
     );
+    // TODO: After <https://github.com/rustls/rustls-platform-verifier/pull/204> is merged,
+    // `dangerous` can be removed.
     rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
@@ -400,6 +420,67 @@ where
 {
     fn execute(&self, fut: F) {
         spawn_task(fut);
+    }
+}
+
+static CRYPTO_PROVIDER_CACHE: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
+    CryptoProvider::get_default()
+        .cloned()
+        // The embedder should have initialized the default crypto provider before
+        // initializing servo, so this should never fail.
+        .unwrap_or_else(|| {
+            #[cfg(feature = "aws-lc-rs")]
+            {
+                warn!("Default crypto provider not initialized before first access in connector.");
+                Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+            }
+            #[cfg(not(feature = "aws-lc-rs"))]
+            {
+                panic!("Default crypto provider not initialized before first access in connector.");
+            }
+        })
+});
+
+/// A cache for the default rustls platform verifier.
+///
+/// Instantiating a new verifier can be expensive, since it can read through all certificates:
+/// <https://github.com/rustls/rustls-platform-verifier/blob/996b1c903491641b17b3c9afb65d1352f6fc6b76/rustls-platform-verifier/src/verification/others.rs#L92>
+static RUSTLS_PLATFORM_VERIFIER_CACHE: LazyLock<Arc<rustls_platform_verifier::Verifier>> =
+    LazyLock::new(|| {
+        Arc::new(
+            rustls_platform_verifier::Verifier::new(CRYPTO_PROVIDER_CACHE.clone())
+                .expect("Could not initialize platform certificate verifier"),
+        )
+    });
+
+/// Prewarm the TLS stack to speed up the first connection
+///
+/// Currently, this force-seeds the crypto provider (from aws_lc_rs),
+/// which on my system takes around 30-50ms according to samply, spent in
+/// `tree_jitter_initialize_once`. If we don't call this function, then
+/// the initialization will happen much later, on a tokio runtime thread.
+/// The returned handle must be joined when servo exits, since aws-lc will abort
+/// if the seed happens after it's destructors ran, which can happen in fast runs.
+#[inline]
+pub fn prewarm_tls() -> Option<JoinHandle<()>> {
+    #[servo_tracing::instrument]
+    fn prewarm_tls_impl() {
+        let mut sink = [0u8; 32];
+        // The first access can be slow, if the provider needs to gather entropy.
+        let _ = CRYPTO_PROVIDER_CACHE.secure_random.fill(&mut sink);
+        // Note: We don't need to explicitly force initialize RUSTLS_PLATFORM_VERIFIER_CACHE,
+        // since the resource manager thread will do that during startup.
+    }
+
+    match std::thread::Builder::new()
+        .name("Net-TLS-prewarm".into())
+        .spawn(prewarm_tls_impl)
+    {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            warn!("Failed to spawn thread to prewarm TLS: {error:?}");
+            None
+        },
     }
 }
 
@@ -426,25 +507,25 @@ impl CertificateVerificationOverrideVerifier {
         // on Android.
         let use_webpki_roots = cfg!(target_os = "android") || pref!(network_use_webpki_roots);
         let main_verifier = if !use_webpki_roots {
-            let crypto_provider = CryptoProvider::get_default()
-                .unwrap_or(&Arc::new(aws_lc_rs::default_provider()))
-                .clone();
             let verifier = match ca_certficates {
-                CACertificates::Default => rustls_platform_verifier::Verifier::new(crypto_provider),
+                CACertificates::Default => RUSTLS_PLATFORM_VERIFIER_CACHE.clone(),
                 // Android doesn't support `Verifier::new_with_extra_roots`, but currently Android
                 // never uses the platform verifier at all.
                 CACertificates::Override(_certificates) => {
                     #[cfg(target_os = "android")]
                     unreachable!("Android should always use the WebPKI verifier.");
                     #[cfg(not(target_os = "android"))]
-                    rustls_platform_verifier::Verifier::new_with_extra_roots(
-                        _certificates,
-                        crypto_provider,
-                    )
+                    {
+                        let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
+                            _certificates,
+                            CRYPTO_PROVIDER_CACHE.clone(),
+                        )
+                        .expect("Could not initialize platform certificate verifier");
+                        Arc::new(verifier)
+                    }
                 },
-            }
-            .expect("Could not initialize platform certificate verifier");
-            Arc::new(verifier) as Arc<dyn ServerCertVerifier>
+            };
+            verifier as Arc<dyn ServerCertVerifier>
         } else {
             let mut root_store =
                 rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -538,30 +619,12 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
 
 pub type BoxedBody = BoxBody<Bytes, hyper::Error>;
 
-fn create_maybe_proxy_connector() -> MaybeProxyConnector {
-    let network_http_proxy_uri = servo_config::pref!(network_http_proxy_uri);
-    if !network_http_proxy_uri.is_empty() {
-        if let Ok(http_proxy_uri) = network_http_proxy_uri.parse() {
-            log::info!("Using proxy specified via {:?}", http_proxy_uri);
-            return MaybeProxyConnector::Right(TunnelErrorMasker(Tunnel::new(
-                http_proxy_uri,
-                ServoHttpConnector::new(),
-            )));
-        }
-    }
-
-    MaybeProxyConnector::Left(ServoHttpConnector::new())
-}
-
-/// Either a proxy tunnel or the ServoHttpConnector
-pub type MaybeProxyConnector = tower::util::Either<ServoHttpConnector, TunnelErrorMasker>;
-
 #[derive(Debug)]
 /// The error type for the MaybeProxyConnector
 pub enum ConnectionError {
-    HttpError(String),
+    HttpError(BoxError),
     // It looks like currently the type is not exported.
-    ProxyError(String),
+    ProxyError(BoxError),
 }
 
 impl std::fmt::Display for ConnectionError {
@@ -570,46 +633,95 @@ impl std::fmt::Display for ConnectionError {
     }
 }
 
-impl std::error::Error for ConnectionError {}
+impl std::error::Error for ConnectionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            ConnectionError::HttpError(error) => error.source(),
+            ConnectionError::ProxyError(error) => error.source(),
+        }
+    }
+}
 
 #[derive(Clone)]
-/// This is just used to give us control over the error types 'Tunnel<>' returns.
-pub struct TunnelErrorMasker(Tunnel<ServoHttpConnector>);
+/// A proxy connector. This will automatically open a proxy connection if the uri matches the proxy uri.
+/// Also respects 'no_proxy'.
+pub struct ProxyConnector {
+    /// A client without proxy for `no_proxy` matches.
+    client: ServoHttpConnector,
+    /// Matcher to see if we should forward to the proxy or not.
+    matcher: std::sync::Arc<hyper_util::client::proxy::matcher::Matcher>,
+}
+
+impl ProxyConnector {
+    fn new() -> Self {
+        let matcher_builder = hyper_util::client::proxy::matcher::Matcher::builder()
+            .http(servo_config::pref!(network_http_proxy_uri))
+            .https(servo_config::pref!(network_https_proxy_uri))
+            .no(servo_config::pref!(network_http_no_proxy));
+        ProxyConnector {
+            client: ServoHttpConnector::new(),
+            matcher: std::sync::Arc::new(matcher_builder.build()),
+        }
+    }
+}
 
 // Just forward everything to the inner type except that we modify the errors returned.
-impl Service<Destination> for TunnelErrorMasker {
+impl Service<Destination> for ProxyConnector {
     type Response = TokioIo<TcpStream>;
     type Error = ConnectionError;
     type Future =
         std::pin::Pin<Box<dyn Future<Output = Result<TokioIo<TcpStream>, ConnectionError>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.0
+        self.client
             .poll_ready(cx)
-            .map_err(|e| ConnectionError::ProxyError(format!("{e}")))
+            .map_err(|error| ConnectionError::ProxyError(BoxError::from(error)))
     }
 
     fn call(&mut self, req: Destination) -> Self::Future {
-        Box::pin(
-            self.0
+        match self.matcher.intercept(&req) {
+            Some(intercept) => {
+                let mut tunnel = Tunnel::new(intercept.uri().clone(), self.client.clone());
+                let final_tunnel = if let Some(auth) = intercept.basic_auth() {
+                    tunnel.with_auth(auth.clone())
+                } else {
+                    tunnel
+                }
                 .call(req)
-                .map_err(|e| ConnectionError::ProxyError(format!("{e}"))),
-        )
+                .map_err(|error| ConnectionError::ProxyError(BoxError::from(error)));
+                Box::pin(final_tunnel)
+            },
+            None => Box::pin(
+                self.client
+                    .call(req)
+                    .map_err(|error| ConnectionError::ProxyError(BoxError::from(error))),
+            ),
+        }
     }
 }
 
-pub type ServoClient = Client<InstrumentedConnector<MaybeProxyConnector>, BoxedBody>;
+pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
 
 pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
-    let maybe_proxy_connector = create_maybe_proxy_connector();
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(maybe_proxy_connector);
+        .wrap_connector(ProxyConnector::new());
 
     Client::builder(TokioExecutor {})
         .http1_title_case_headers(true)
+        // The default 16 KiB size is insufficient for certain sites like YouTube
+        .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+        // This is necessary to allow hyper to perform various background tasks for HTTP/2.
+        .timer(TokioTimer::new())
+        // This is necessary for hyper to reap unused idle keep-alive connections.
+        .pool_timer(TokioTimer::new())
+        // Other browsers control the maximum connections per host, tyipcally set to 6, but hyper
+        // does not allow controlling this directly. Until we have code to manually do that, this
+        // limit controls the maximum idle connections per host, which we still don't want to grow
+        // without bound.
+        .pool_max_idle_per_host(6)
         .build(InstrumentedConnector::from(connector))
 }

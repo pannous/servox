@@ -2,31 +2,23 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::collections::HashMap;
+
+use atomic_refcell::AtomicRefCell;
+use devtools_traits::{DebuggerValue, EnvironmentInfo};
+use malloc_size_of_derive::MallocSizeOf;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::actor::{Actor, ActorEncode, ActorRegistry};
-use crate::actors::object::ObjectActorMsg;
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EnvironmentType {
-    Function,
-    _Block,
-    _Object,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EnvironmentScope {
-    Function,
-    _Global,
-}
+use crate::actor::{Actor, ActorEncode, ActorRegistry, ActorScope, MemoryCategory, new_actor_name};
+use crate::actors::console::ConsoleActor;
+use crate::actors::object::ObjectPropertyDescriptor;
+use crate::debugger_value_to_json;
 
 #[derive(Serialize)]
 struct EnvironmentBindings {
     arguments: Vec<Value>,
-    variables: Map<String, Value>,
+    variables: HashMap<String, ObjectPropertyDescriptor>,
 }
 
 #[derive(Serialize)]
@@ -37,11 +29,11 @@ struct EnvironmentFunction {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct EnvironmentActorMsg {
+pub(crate) struct EnvironmentActorMsg {
     actor: String,
     #[serde(rename = "type")]
-    type_: EnvironmentType,
-    scope_kind: EnvironmentScope,
+    type_: Option<String>,
+    scope_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent: Option<Box<EnvironmentActorMsg>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,39 +43,157 @@ pub struct EnvironmentActorMsg {
     function: Option<EnvironmentFunction>,
     /// Should be set if `type_` is `EnvironmentType::Object`
     #[serde(skip_serializing_if = "Option::is_none")]
-    object: Option<ObjectActorMsg>,
+    object: Option<Value>,
 }
 
 /// Resposible for listing the bindings in an environment and assigning new values to them.
 /// Referenced by `FrameActor` when replying to `getEnvironment` messages.
 /// <https://searchfox.org/firefox-main/source/devtools/server/actors/environment.js>
-pub struct EnvironmentActor {
-    pub name: String,
-    pub parent: Option<String>,
+#[derive(MallocSizeOf)]
+pub(crate) struct EnvironmentActor {
+    name: String,
+    scope: ActorScope,
+    environment: AtomicRefCell<EnvironmentInfo>,
+    parent_name: Option<String>,
 }
 
 impl Actor for EnvironmentActor {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Debugger
+    }
+
+    fn is_client_session_actor(&self) -> bool {
+        true
+    }
+}
+
+impl EnvironmentActor {
+    pub fn register_or_update(
+        registry: &ActorRegistry,
+        scope: ActorScope,
+        environment: EnvironmentInfo,
+        parent_name: Option<String>,
+        actor_name: Option<String>,
+    ) -> String {
+        if let Some(ref actor_name) = actor_name &&
+            let Some(environment_actor) = registry.try_find::<Self>(actor_name)
+        {
+            *environment_actor.environment.borrow_mut() = environment;
+            return actor_name.clone();
+        }
+
+        let environment_name = actor_name.unwrap_or_else(new_actor_name::<Self>);
+        let environment_actor = Self {
+            name: environment_name.clone(),
+            scope,
+            parent_name,
+            environment: environment.into(),
+        };
+        registry.register(environment_actor);
+        environment_name
+    }
+
+    /// Recursively searches for property and variable names in this lineage of environments.
+    /// The resulting vec is sorted and deduplicated. Intended for autocomplete.
+    pub(crate) fn search_identifiers_recursive(
+        &self,
+        registry: &ActorRegistry,
+        prefix: &str,
+    ) -> Vec<String> {
+        let mut names: Vec<String> = vec![];
+        self.recurse_identifiers(registry, prefix, &mut names);
+
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    fn recurse_identifiers(&self, registry: &ActorRegistry, prefix: &str, names: &mut Vec<String>) {
+        let environment = self.environment.borrow();
+        names.extend(
+            environment
+                .binding_variables
+                .iter()
+                .map(|bind| &bind.name)
+                .filter(|name| ConsoleActor::autocomplete_match(prefix, name))
+                .cloned(),
+        );
+
+        if let Some(DebuggerValue::ObjectValue {
+            preview: Some(preview),
+            ..
+        }) = &environment.object &&
+            let Some(props) = &preview.own_properties
+        {
+            names.extend(
+                props
+                    .iter()
+                    .map(|p| &p.name)
+                    .filter(|name| ConsoleActor::autocomplete_match(prefix, name))
+                    .cloned(),
+            );
+        }
+
+        if let Some(parent_name) = &self.parent_name {
+            registry
+                .find::<EnvironmentActor>(parent_name)
+                .recurse_identifiers(registry, prefix, names);
+        }
     }
 }
 
 impl ActorEncode<EnvironmentActorMsg> for EnvironmentActor {
     fn encode(&self, registry: &ActorRegistry) -> EnvironmentActorMsg {
         let parent = self
-            .parent
+            .parent_name
             .as_ref()
             .map(|p| registry.find::<EnvironmentActor>(p))
             .map(|p| Box::new(p.encode(registry)));
-        // TODO: Change hardcoded values.
+        let environment = self.environment.borrow();
+        let bindings = match environment.type_.as_deref() {
+            Some("object") | Some("with") => None,
+            _ => Some(EnvironmentBindings {
+                arguments: [].to_vec(),
+                variables: environment
+                    .binding_variables
+                    .clone()
+                    .into_iter()
+                    .map(|ref property_descriptor| {
+                        (
+                            property_descriptor.name.clone(),
+                            ObjectPropertyDescriptor::from_property_descriptor(
+                                registry,
+                                self.scope,
+                                property_descriptor,
+                            ),
+                        )
+                    })
+                    .collect(),
+            }),
+        };
+
         EnvironmentActorMsg {
-            actor: self.name(),
-            type_: EnvironmentType::Function,
-            scope_kind: EnvironmentScope::Function,
+            actor: self.name().to_string(),
+            type_: environment.type_.clone(),
+            scope_kind: environment.scope_kind.clone(),
             parent,
-            bindings: None,
-            function: None,
-            object: None,
+            function: environment
+                .function_display_name
+                .clone()
+                .map(|display_name| EnvironmentFunction { display_name }),
+            object: environment
+                .object
+                .clone()
+                .map(|object| debugger_value_to_json(registry, self.scope, object)),
+            bindings,
         }
     }
 }

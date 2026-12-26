@@ -1,37 +1,77 @@
-/*
-https://html.spec.whatwg.org/multipage/#form-controls
-*/
-
 @namespace url(http://www.w3.org/1999/xhtml);
+@namespace math url(http://www.w3.org/1998/Math/MathML);
 
-[hidden], area, base, basefont, datalist, head, link, menu[type=popup i], meta,
-noembed, noframes, param, rp, script, source, style, template, track, title {
+/* https://w3c.github.io/mathml-core/#user-agent-stylesheet
+ * Servo doesn't implement MathML math layout yet, so `block math` would render
+ * MathML content as stacked block boxes. Use `inline math` instead to keep math
+ * content rendering inline until math layout is implemented. */
+math|* {
+  display: inline math;
+  writing-mode: horizontal-tb !important;
+}
+math|math[display="block" i] {
+  display: block math;
+}
+/* <mtable>/<mtr>/<mtd> use native CSS table layout. */
+math|mtable {
+  display: inline-table;
+}
+math|mtr {
+  display: table-row;
+}
+math|mtd {
+  display: table-cell;
+}
+
+/* https://html.spec.whatwg.org/multipage#hidden-elements */
+area, base, basefont, datalist, head, link, meta, noembed,
+noframes, param, rp, script, style, template, title {
+  display: none;
+}
+
+/* The final `not()` here contains some table parts that aren't in the specification.
+   This is necessary because this rule would otherwise override the specified
+   `visibility: collapse` rule specified in the table section for these parts when hidden.
+   Adding them here prevents that issue. See: <https://github.com/whatwg/html/issues/12589> */
+[hidden]:not([hidden=until-found i]):not(embed, colgroup, col, thead, tbody, tfoot, tr) {
+  display: none;
+}
+
+/* TODO: This should be `content-visibility: hidden`, once Servo supports that feature */
+[hidden=until-found i]:not(embed, colgroup, col, thead, tbody, tfoot, tr) {
   display: none;
 }
 
 embed[hidden] { display: inline; height: 0; width: 0; }
-
-/* FIXME: only if scripting is enabled */
-noscript { display: none !important; }
-
 input[type=hidden i] { display: none !important; }
 
+/* TODO: This should be guarded by `@media (scripting)` once Servo supports that feature. */
+noscript { display: none !important; }
 
+menu[type=popup i] {
+    display: none;
+}
+
+/* https://html.spec.whatwg.org/multipage/rendering.html#the-page */
 html, body { display: block; }
 
+/* > For each property in the table below, given a body element, the first attribute that
+ * > exists maps to the pixel length property on the body element. If none of the attributes for
+ * > a property are found, or if the value of the attribute that was found cannot be parsed
+ * > successfully, then a default value of 8px is expected to be used for that property instead. */
 body { margin: 8px; }
 
-
+/* https://html.spec.whatwg.org/multipage/#flow-content-3 */
 address, blockquote, center, div, figure, figcaption, footer, form, header, hr,
 legend, listing, main, p, plaintext, pre, summary, xmp {
   display: block;
 }
 
 blockquote, figure, listing, p, plaintext, pre, xmp {
-  margin-top: 1em; margin-bottom: 1em;
+  margin-block: 1em;
 }
 
-blockquote, figure { margin-left: 40px; margin-right: 40px; }
+blockquote, figure { margin-inline: 40px; }
 
 address { font-style: italic; }
 listing, plaintext, pre, xmp {
@@ -41,34 +81,87 @@ listing, plaintext, pre, xmp {
 dialog:not([open]) { display: none; }
 dialog {
   position: absolute;
-  left: 0; right: 0;
-  /* FIXME: support fit-content */
+  inset-inline-start: 0; inset-inline-end: 0;
   width: fit-content;
   height: fit-content;
   margin: auto;
   border: solid;
   padding: 1em;
-  background: white;
-  color: black;
+  background-color: Canvas;
+  color: CanvasText;
 }
-/* FIXME: support ::backdrop */
-dialog::backdrop {
+dialog:modal {
   position: fixed;
-  top: 0; right: 0; bottom: 0; left: 0;
+  overflow: auto;
+  inset-block: 0;
+  max-width: calc(100% - 6px - 2em);
+  max-height: calc(100% - 6px - 2em);
+  -servo-top-layer: auto !important;
+}
+dialog::backdrop {
   background: rgba(0,0,0,0.1);
 }
 
-/* for small devices, modal dialogs go full-screen */
-@media screen and (max-width: 540px) {
-  /* FIXME: support :modal */
-  dialog:modal {
-    top: 0;
-    width: auto;
-    margin: 1em;
-  }
+[popover]:not(:popover-open):not(dialog[open]) {
+  display: none;
 }
 
+dialog:popover-open {
+  display: block;
+}
 
+[popover] {
+  position: fixed;
+  inset: 0;
+  width: fit-content;
+  height: fit-content;
+  margin: auto;
+  border: solid;
+  padding: 0.25em;
+  overflow: auto;
+  color: CanvasText;
+  background-color: Canvas;
+}
+
+:popover-open {
+  -servo-top-layer: auto !important;
+}
+
+:popover-open::backdrop {
+  position: fixed;
+  inset: 0;
+  pointer-events: none !important;
+  background-color: transparent;
+}
+
+/* https://drafts.csswg.org/css-position-4/#backdrop */
+::backdrop {
+  position: fixed;
+  inset: 0;
+  -servo-top-layer: auto !important;
+}
+
+/* The internal-only -moz-inert property is used for propagating the inertness imposed by HTML.
+   https://html.spec.whatwg.org/multipage/#the-inert-attribute
+   https://html.spec.whatwg.org/multipage/#modal-dialogs-and-inert-subtrees
+   https://html.spec.whatwg.org/multipage/#the-button-element:inert
+   Adapted from Gecko:
+   https://searchfox.org/firefox-main/rev/efd2d1e6f77570ae6bc5294731a68101e45c81a3/layout/style/res/ua.css#187-190
+   https://searchfox.org/firefox-main/rev/efd2d1e6f77570ae6bc5294731a68101e45c81a3/layout/style/res/ua.css#379-384 */
+:-moz-inert { -moz-inert: inert; }
+select > button:first-child { -moz-inert: inert; }
+:-moz-topmost-modal:not([inert]) {
+  -moz-inert: none;
+  user-select: text;
+}
+
+/* The UA stylesheet is not specified yet. These rules match what the WPT tests expect.
+   https://drafts.csswg.org/css-ui-4/#inertness */
+[inert] { interactivity: inert !important; }
+dialog:modal { interactivity: auto; }
+:fullscreen { interactivity: auto; }
+
+/* https://html.spec.whatwg.org/multipage#phrasing-content-3 */
 cite, dfn, em, i, var { font-style: italic; }
 b, strong { font-weight: bolder; }
 code, kbd, samp, tt { font-family: monospace; }
@@ -87,8 +180,9 @@ rt { display: ruby-text; }
  * disables style sharing, so we want to apply pseudo-class selectors to as few elements as
  * possible.
  */
-a:link, area:link, link:link { color: #0000EE; }
-a:visited, area:visited, link:visited { color: #551A8B; }
+a:link, area:link, link:link { color: LinkText; }
+a:visited, area:visited, link:visited { color: VisitedText; }
+a:any-link:active, area:any-link:active, link:any-link:active { color: ActiveText; }
 a:link, a:visited,
 area:link, area:visited,
 link:link, link:visited { text-decoration: underline; cursor: pointer; }
@@ -96,18 +190,9 @@ a:link[rel~=help], a:visited[rel~=help],
 area:link[rel~=help], area:visited[rel~=help],
 link:link[rel~=help], link:visited[rel~=help] { cursor: help; }
 
-/*
- * FIXME: use `outline: auto;`
- */
-a:focus, area:focus {
-  outline: thin dotted;
-}
+:focus-visible { outline: auto; }
 
-input:focus, textarea:focus, button:focus {
-  outline: thin solid black;
-}
-
-mark { background: yellow; color: black; }
+mark { background: Mark; color: MarkText; }
 
 abbr[title], acronym[title] { text-decoration: dotted underline; }
 ins, u { text-decoration: underline; }
@@ -121,7 +206,6 @@ q::after { content: close-quote; }
 br::before { content: "\A"; white-space: pre }
 
 nobr { white-space: nowrap; }
-wbr { display-outside: break-opportunity; } /* this also has bidi implications */
 nobr wbr { white-space: normal; }
 
 
@@ -213,55 +297,34 @@ article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section {
   display: block;
 }
 
-h1 { margin-top: 0.67em; margin-bottom: 0.67em; font-size: 2.00em; font-weight: bold; }
-h2 { margin-top: 0.83em; margin-bottom: 0.83em; font-size: 1.50em; font-weight: bold; }
-h3 { margin-top: 1.00em; margin-bottom: 1.00em; font-size: 1.17em; font-weight: bold; }
-h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-size: 1.00em; font-weight: bold; }
-h5 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; font-weight: bold; }
-h6 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; font-weight: bold; }
-
-:matches(article, aside, nav, section) h1 { margin-top: 0.83em; margin-bottom: 0.83em; font-size: 1.50em; }
-:matches(article, aside, nav, section) :matches(article, aside, nav, section) h1 { margin-top: 1.00em; margin-bottom: 1.00em; font-size: 1.17em; }
-:matches(article, aside, nav, section) :matches(article, aside, nav, section) :matches(article, aside, nav, section) h1 { margin-top: 1.33em; margin-bottom: 1.33em; font-size: 1.00em; }
-:matches(article, aside, nav, section) :matches(article, aside, nav, section) :matches(article, aside, nav, section) :matches(article, aside, nav, section) h1 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; }
-:matches(article, aside, nav, section) :matches(article, aside, nav, section) :matches(article, aside, nav, section) :matches(article, aside, nav, section) :matches(article, aside, nav, section) h1 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; }
-
-:matches(article, aside, nav, section) hgroup > h1 ~ h2 { margin-top: 1.00em; margin-bottom: 1.00em; font-size: 1.17em; }
-:matches(article, aside, nav, section) :matches(article, aside, nav, section) hgroup > h1 ~ h2 { margin-top: 1.33em; margin-bottom: 1.33em; font-size: 1.00em; }
-:matches(article, aside, nav, section) :matches(article, aside, nav, section) :matches(article, aside, nav, section) hgroup > h1 ~ h2 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; }
-:matches(article, aside, nav, section) :matches(article, aside, nav, section) :matches(article, aside, nav, section) :matches(article, aside, nav, section) hgroup > h1 ~ h2 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; }
-
-:matches(article, aside, nav, section) hgroup > h1 ~ h3 { margin-top: 1.33em; margin-bottom: 1.33em; font-size: 1.00em; }
-:matches(article, aside, nav, section) :matches(article, aside, nav, section) hgroup > h1 ~ h3 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; }
-:matches(article, aside, nav, section) :matches(article, aside, nav, section) :matches(article, aside, nav, section) hgroup > h1 ~ h3 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; }
-
-:matches(article, aside, nav, section) hgroup > h1 ~ h4 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; }
-:matches(article, aside, nav, section) :matches(article, aside, nav, section) hgroup > h1 ~ h4 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; }
-
-:matches(article, aside, nav, section) hgroup > h1 ~ h5 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; }
-
+h1 { margin-block: 0.67em; font-size: 2.00em; font-weight: bold; }
+h2 { margin-block: 0.83em; font-size: 1.50em; font-weight: bold; }
+h3 { margin-block: 1.00em; font-size: 1.17em; font-weight: bold; }
+h4 { margin-block: 1.33em; font-size: 1.00em; font-weight: bold; }
+h5 { margin-block: 1.67em; font-size: 0.83em; font-weight: bold; }
+h6 { margin-block: 2.33em; font-size: 0.67em; font-weight: bold; }
 
 dir, dd, dl, dt, menu, ol, ul { display: block; }
-li { display: list-item; }
+li { display: list-item; text-align: match-parent; }
 
-dir, dl, menu, ol, ul { margin-top: 1em; margin-bottom: 1em; }
+dir, dl, menu, ol, ul { margin-block: 1em; }
 
-:matches(dir, dl, menu, ol, ul) :matches(dir, dl, menu, ol, ul) {
-  margin-top: 0; margin-bottom: 0;
+:is(dir, dl, menu, ol, ul) :is(dir, dl, menu, ol, ul) {
+  margin-block: 0;
 }
 
-dd { margin-left: 40px; } /* FIXME: use margin-inline-start when supported */
-dir, menu, ol, ul { padding-left: 40px; } /* FIXME: use padding-inline-start when supported */
+dd { margin-inline-start: 40px; }
+dir, menu, ol, ul { padding-inline-start: 40px; }
 
 ol { list-style-type: decimal; }
 
 dir, menu, ul { list-style-type: disc; }
 
-:matches(dir, menu, ol, ul) :matches(dir, menu, ul) {
+:is(dir, menu, ol, ul) :is(dir, menu, ul) {
   list-style-type: circle;
 }
 
-:matches(dir, menu, ol, ul) :matches(dir, menu, ol, ul) :matches(dir, menu, ul) {
+:is(dir, menu, ol, ul) :is(dir, menu, ol, ul) :is(dir, menu, ul) {
   list-style-type: square;
 }
 
@@ -280,7 +343,7 @@ tr, tr[hidden] { display: table-row; }
 td, th, td[hidden], th[hidden] { display: table-cell; }
 
 colgroup[hidden], col[hidden], thead[hidden], tbody[hidden],
-tfoot[hidden], tr[hidden], td[hidden], th[hidden] {
+tfoot[hidden], tr[hidden] {
   visibility: collapse;
 }
 
@@ -299,40 +362,24 @@ th {
 thead, tbody, tfoot, table > tr { vertical-align: middle; }
 tr, td, th { vertical-align: inherit; }
 
-
-table, td, th { border-color: gray; }
 thead, tbody, tfoot, tr { border-color: inherit; }
-table:matches(
+
+table:is(
   [rules=none i], [rules=groups i], [rules=rows i],
-  [rules=cols i], [rules=all i],
+  [rules=cols i],
   [frame=void i], [frame=above i], [frame=below i],
   [frame=hsides i], [frame=lhs i], [frame=rhs i],
   [frame=vsides i], [frame=box i], [frame=border i]
 ),
-table:matches(
+table:is(
   [rules=none i], [rules=groups i], [rules=rows i],
-  [rules=cols i], [rules=all i]
-) > tr > :matches(td, th),
-table:matches(
+  [rules=cols i]
+) > tr > :is(td, th),
+table:is(
   [rules=none i], [rules=groups i], [rules=rows i],
-  [rules=cols i], [rules=all i]
-) > :matches(thead, tbody, tfoot) > tr > :matches(td, th) {
+  [rules=cols i]
+) > :is(thead, tbody, tfoot) > tr > :is(td, th) {
   border-color: black;
-}
-
-
-:matches(table, thead, tbody, tfoot, tr) > form {
-  display: none !important;
-}
-
-input, select, button, textarea {
-  letter-spacing: initial;
-  word-spacing: initial;
-  line-height: initial;
-  text-transform: initial;
-  text-indent: initial;
-  text-shadow: initial;
-  appearance: auto;
 }
 
 input:not([type=image i], [type=range i], [type=checkbox i], [type=radio i]) {
@@ -379,55 +426,94 @@ hr {
 
 fieldset {
   display: block; /* https://www.w3.org/Bugs/Public/show_bug.cgi?id=27018 */
-  margin-left: 2px; margin-right: 2px;
-  border: groove 2px;
-  border-color: ThreeDFace; /* FIXME: system color */
-  padding: 0.35em 0.625em 0.75em;
-  min-width: min-content;
+  margin-inline: 2px;
+  border: groove 2px ThreeDFace;
+  padding-block: 0.35em 0.625em;
+  padding-inline: 0.75em;
+  min-inline-size: min-content;
 }
 
 legend {
-  padding-left: 2px; padding-right: 2px;
+  padding-inline: 2px;
 }
 
 iframe:not([seamless]) { border: 2px inset; }
 iframe[seamless] { display: block; }
 video { object-fit: contain; }
 
+audio:not([controls]) {
+  display: none !important;
+}
+
 
 textarea { white-space: pre-wrap; }
 
 *|*:not(:root):fullscreen {
-  position:fixed !important;
-  top:0 !important; right:0 !important; bottom:0 !important; left:0 !important;
-  margin:0 !important;
-  box-sizing:border-box !important;
-  min-width:0 !important;
-  max-width:none !important;
-  min-height:0 !important;
-  max-height:none !important;
-  width:100% !important;
-  height:100% !important;
-  transform:none !important;
+  position: fixed !important;
+  inset: 0 !important;
+  margin: 0 !important;
+  box-sizing: border-box !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  width: 100% !important;
+  height: 100% !important;
+  transform: none !important;
 
   /* intentionally not !important */
-  object-fit:contain;
+  object-fit: contain;
 
   /* The internal-only -servo-top-layer property is used
      to implement https://fullscreen.spec.whatwg.org/#top-layer */
-  -servo-top-layer: top;
+  -servo-top-layer: auto !important;
 }
 
 iframe:fullscreen {
-  border:none !important;
-  padding:0 !important;
+  border: none !important;
+  padding: 0 !important;
+}
+
+*|*:not(:root):fullscreen::backdrop {
+  background: black;
 }
 
 /* https://drafts.csswg.org/css-lists-3/#ua-stylesheet */
 *::marker {
   text-align: end;
+  text-align-last: end;
+  text-indent: 0;
   text-transform: none;
   unicode-bidi: isolate;
   font-variant-numeric: tabular-nums;
   white-space: pre;
+}
+
+/* https://html.spec.whatwg.org/multipage/#the-marquee-element-2 */
+marquee {
+  display: inline-block;
+  text-align: initial;
+  overflow: hidden !important;
+  inline-size: stretch;
+  vertical-align: text-bottom;
+  white-space: nowrap;
+}
+
+/* https://drafts.csswg.org/css-ui-4/#content-selection
+
+   There seem to be discrepencies between browsers about which input types should have
+   what `user-select` values. See
+   https://github.com/w3c/csswg-drafts/issues/9709#issuecomment-2041439088
+*/
+button, meter, progress, select,
+input:is(
+    [type=button],
+    [type=color],
+    [type=file],
+    [type=range],
+    [type=reset],
+    [type=submit]
+)
+{
+  user-select: none;
 }

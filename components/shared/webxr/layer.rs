@@ -7,15 +7,14 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use euclid::{Rect, Size2D};
+use malloc_size_of_derive::MallocSizeOf;
+use serde::{Deserialize, Serialize};
+use servo_base::id::PainterId;
 
 use crate::{Error, Viewport, Viewports};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[cfg_attr(feature = "ipc", derive(Deserialize, Serialize))]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
 pub struct ContextId(pub u64);
-
-#[cfg(feature = "ipc")]
-use serde::{Deserialize, Serialize};
 
 pub trait GLTypes {
     type Device;
@@ -25,6 +24,9 @@ pub trait GLTypes {
 
 pub trait GLContexts<GL: GLTypes> {
     fn device(&self, context_id: ContextId) -> Option<GL::Device>;
+    /// An XRSession can technically be requested before a WebGL context exists,
+    /// so initial acquisition of the SurfmanDevice needs to be done by PainterId.
+    fn device_for_painter(&mut self, painter_id: PainterId) -> Option<GL::Device>;
     fn bindings(&mut self, context_id: ContextId) -> Option<&GL::Bindings>;
     fn context(&mut self, context_id: ContextId) -> Option<&mut GL::Context>;
 }
@@ -37,6 +39,10 @@ impl GLTypes for () {
 
 impl GLContexts<()> for () {
     fn device(&self, _: ContextId) -> Option<()> {
+        Some(())
+    }
+
+    fn device_for_painter(&mut self, _: PainterId) -> Option<()> {
         Some(())
     }
 
@@ -170,7 +176,7 @@ impl Drop for LayerManager {
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity)]
 pub struct LayerManagerFactory<GL: GLTypes>(
     Box<dyn Send + FnOnce(&mut dyn GLContexts<GL>) -> Result<Box<dyn LayerManagerAPI<GL>>, Error>>,
 );
@@ -198,8 +204,7 @@ impl<GL: GLTypes> LayerManagerFactory<GL> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[cfg_attr(feature = "ipc", derive(Deserialize, Serialize))]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize, MallocSizeOf)]
 pub struct LayerId(usize);
 
 static NEXT_LAYER_ID: AtomicUsize = AtomicUsize::new(0);
@@ -210,8 +215,7 @@ impl Default for LayerId {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "ipc", derive(Deserialize, Serialize))]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum LayerInit {
     /// <https://www.w3.org/TR/webxr/#dictdef-xrwebgllayerinit>
     WebGLLayer {
@@ -255,8 +259,7 @@ impl LayerInit {
 }
 
 /// <https://immersive-web.github.io/layers/#enumdef-xrlayerlayout>
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "ipc", derive(Deserialize, Serialize))]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum LayerLayout {
     // TODO: Default
     // Allocates one texture
@@ -267,8 +270,7 @@ pub enum LayerLayout {
     StereoTopBottom,
 }
 
-#[derive(Clone, Debug)]
-#[cfg_attr(feature = "ipc", derive(Deserialize, Serialize))]
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct SubImages {
     pub layer_id: LayerId,
     pub sub_image: Option<SubImage>,
@@ -276,8 +278,7 @@ pub struct SubImages {
 }
 
 /// <https://immersive-web.github.io/layers/#xrsubimagetype>
-#[derive(Clone, Debug)]
-#[cfg_attr(feature = "ipc", derive(Deserialize, Serialize))]
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct SubImage {
     pub color_texture: Option<NonZeroU32>,
     pub depth_stencil_texture: Option<NonZeroU32>,

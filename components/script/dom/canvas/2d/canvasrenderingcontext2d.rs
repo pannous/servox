@@ -2,29 +2,31 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use base::Epoch;
-use canvas_traits::canvas::{Canvas2dMsg, CanvasId};
 use dom_struct::dom_struct;
 use euclid::default::Size2D;
-use ipc_channel::ipc;
+use js::context::{JSContext, NoGC};
 use pixels::Snapshot;
-use servo_url::ServoUrl;
+use script_bindings::reflector::{AssociatedMemory, Reflector, reflect_dom_object};
+use servo_base::{Epoch, generic_channel};
+use servo_canvas_traits::canvas::{CanvasCommand, CanvasId};
 use webrender_api::ImageKey;
 
 use super::canvas_state::CanvasState;
 use crate::canvas_context::{CanvasContext, CanvasHelpers, HTMLCanvasElementOrOffscreenCanvas};
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::{
-    CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap, CanvasLineJoin,
-    CanvasRenderingContext2DMethods, CanvasTextAlign, CanvasTextBaseline,
+    CanvasColorType, CanvasDirection, CanvasFillRule, CanvasImageSource, CanvasLineCap,
+    CanvasLineJoin, CanvasRenderingContext2DMethods, CanvasRenderingContext2DSettings,
+    CanvasTextAlign, CanvasTextBaseline, PredefinedColorSpace,
 };
 use crate::dom::bindings::codegen::Bindings::DOMMatrixBinding::DOMMatrix2DInit;
 use crate::dom::bindings::codegen::UnionTypes::{
     HTMLCanvasElementOrOffscreenCanvas as RootedHTMLCanvasElementOrOffscreenCanvas,
     StringOrCanvasGradientOrCanvasPattern,
+    UnrestrictedDoubleOrDOMPointInitOrUnrestrictedDoubleOrDOMPointInitSequence,
 };
 use crate::dom::bindings::error::{ErrorResult, Fallible};
 use crate::dom::bindings::num::Finite;
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::canvasgradient::CanvasGradient;
@@ -35,22 +37,65 @@ use crate::dom::html::htmlcanvaselement::HTMLCanvasElement;
 use crate::dom::imagedata::ImageData;
 use crate::dom::path2d::Path2D;
 use crate::dom::textmetrics::TextMetrics;
-use crate::script_runtime::CanGc;
 
-// https://html.spec.whatwg.org/multipage/#canvasrenderingcontext2d
+/// <https://html.spec.whatwg.org/multipage/#canvasrenderingcontext2d>
 #[dom_struct]
 pub(crate) struct CanvasRenderingContext2D {
-    reflector_: Reflector,
+    reflector_: Reflector<AssociatedMemory>,
     canvas: HTMLCanvasElementOrOffscreenCanvas,
     canvas_state: CanvasState,
+    /// <https://html.spec.whatwg.org/multipage/#concept-canvas-alpha>
+    alpha: bool,
+    /// <https://html.spec.whatwg.org/multipage/#concept-canvas-desynchronized>
+    desynchronized: bool,
+    /// <https://html.spec.whatwg.org/multipage/#concept-canvas-color-space>
+    color_space: PredefinedColorSpace,
+    /// <https://html.spec.whatwg.org/multipage/#concept-canvas-color-type>
+    color_type: CanvasColorType,
+    /// <https://html.spec.whatwg.org/multipage/#concept-canvas-will-read-frequently>
+    will_read_frequently: bool,
 }
 
 impl CanvasRenderingContext2D {
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    const RGBA8_BYTES_PER_PIXEL: usize = 4;
+    /// Ideally this would be two bitmap buffers, unfortunately we currently have ~4 copies
+    /// which are all retained until GC:
+    ///
+    /// 1. The draw target's backing bitmap in the canvas paint thread
+    ///    (`CanvasData::draw_target`, e.g. `pixmap` in `VelloCPUDrawTarget`).
+    /// 2. Additional backend resources (approximated with 1 bitmap buffer, actually depends on backend):
+    ///    e.g. `ctx` and `resources` in `VelloCPUDrawTarget` for vello_cpu.
+    ///    TODO: #46785 tracks getting accurate statistics from the backend.
+    /// 3. `CachedImageData::Raw` in WebRender (cpu memory copy).
+    /// 4. GPU memory in webrender / driver (also lives in RAM on unified memory systems).
+    ///
+    /// This metric is only used to inform the GC about memory pressure, so it doesn't need to
+    /// be completely accurate, but undercounting may delay GCs and hence increase memory usage.
+    /// On mobile devices this slightly undercounts (usually unified memory), on desktop this
+    /// slightly overcounts, since GPU memory is separate.
+    const ASSOCIATED_MEMORY_BUFFER_COUNT: usize = 4;
+
+    fn associated_memory_size(size: Size2D<u64>) -> usize {
+        (size.width as usize)
+            .saturating_mul(size.height as usize)
+            .saturating_mul(Self::RGBA8_BYTES_PER_PIXEL)
+            .saturating_mul(Self::ASSOCIATED_MEMORY_BUFFER_COUNT)
+    }
+
+    pub(crate) fn update_associated_memory_size(&self) {
+        self.reflector_.update_memory_size(
+            self,
+            Self::associated_memory_size(self.canvas_state.bitmap_dimensions()),
+        );
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#canvas-setting-init-bitmap>
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new_inherited(
         global: &GlobalScope,
         canvas: HTMLCanvasElementOrOffscreenCanvas,
         size: Size2D<u32>,
+        settings: &CanvasRenderingContext2DSettings,
     ) -> Option<CanvasRenderingContext2D> {
         let canvas_state =
             CanvasState::new(global, Size2D::new(size.width as u64, size.height as u64))?;
@@ -58,33 +103,41 @@ impl CanvasRenderingContext2D {
             reflector_: Reflector::new(),
             canvas,
             canvas_state,
+            // Step 1. Set context's alpha to settings["alpha"].
+            alpha: settings.alpha,
+            // Step 2. Set context's desynchronized to settings["desynchronized"].
+            desynchronized: settings.desynchronized,
+            // Step 3. Set context's color space to settings["colorSpace"].
+            color_space: settings.colorSpace,
+            // Step 4. Set context's color type to settings["colorType"].
+            color_type: settings.colorType,
+            // Step 5. Set context's will read frequently to settings["willReadFrequently"].
+            will_read_frequently: settings.willReadFrequently,
         })
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         canvas: &HTMLCanvasElement,
         size: Size2D<u32>,
-        can_gc: CanGc,
+        settings: &CanvasRenderingContext2DSettings,
     ) -> Option<DomRoot<CanvasRenderingContext2D>> {
         CanvasRenderingContext2D::new_inherited(
             global,
             HTMLCanvasElementOrOffscreenCanvas::HTMLCanvasElement(Dom::from_ref(canvas)),
             size,
+            settings,
         )
-        .map(|context| reflect_dom_object(Box::new(context), global, can_gc))
+        .map(|context| {
+            let context = reflect_dom_object(cx, Box::new(context), global);
+            context.update_associated_memory_size();
+            context
+        })
     }
 
-    pub(crate) fn take_missing_image_urls(&self) -> Vec<ServoUrl> {
-        std::mem::take(&mut self.canvas_state.get_missing_image_urls().borrow_mut())
-    }
-
-    pub(crate) fn get_canvas_id(&self) -> CanvasId {
-        self.canvas_state.get_canvas_id()
-    }
-
-    pub(crate) fn send_canvas_2d_msg(&self, msg: Canvas2dMsg) {
-        self.canvas_state.send_canvas_2d_msg(msg)
+    pub(crate) fn send_canvas_command_immediate(&self, msg: CanvasCommand) {
+        self.canvas_state.send_canvas_command_immediate(msg)
     }
 
     pub(crate) fn set_image_key(&self, image_key: ImageKey) {
@@ -112,6 +165,7 @@ impl CanvasContext for CanvasRenderingContext2D {
 
     fn resize(&self) {
         self.canvas_state.set_bitmap_dimensions(self.size().cast());
+        self.update_associated_memory_size();
     }
 
     fn reset_bitmap(&self) {
@@ -123,9 +177,9 @@ impl CanvasContext for CanvasRenderingContext2D {
             return None;
         }
 
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         self.canvas_state
-            .send_canvas_2d_msg(Canvas2dMsg::GetImageData(None, sender));
+            .send_canvas_command_immediate(CanvasCommand::GetImageData(None, sender));
         Some(receiver.recv().unwrap().to_owned())
     }
 
@@ -148,6 +202,20 @@ impl CanvasContext for CanvasRenderingContext2D {
 //
 // FIXME: this behavior should might be generated by some annotations to idl.
 impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingContext2D {
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-canvas-getcontextattributes>
+    fn GetContextAttributes(&self) -> CanvasRenderingContext2DSettings {
+        // The getContextAttributes() method steps are to return «[ "alpha" → this's alpha,
+        // "desynchronized" → this's desynchronized, "colorSpace" → this's color space,
+        // "colorType" → this's color type, "willReadFrequently" → this's will read frequently ]».
+        CanvasRenderingContext2DSettings {
+            alpha: self.alpha,
+            desynchronized: self.desynchronized,
+            colorSpace: self.color_space,
+            colorType: self.color_type,
+            willReadFrequently: self.will_read_frequently,
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-canvas>
     fn Canvas(&self) -> DomRoot<HTMLCanvasElement> {
         match &self.canvas {
@@ -161,7 +229,6 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
         self.canvas_state.save()
     }
 
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-restore>
     fn Restore(&self) {
         self.canvas_state.restore()
@@ -193,8 +260,8 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-gettransform>
-    fn GetTransform(&self, can_gc: CanGc) -> DomRoot<DOMMatrix> {
-        self.canvas_state.get_transform(&self.global(), can_gc)
+    fn GetTransform(&self, cx: &mut JSContext) -> DomRoot<DOMMatrix> {
+        self.canvas_state.get_transform(cx, &self.global())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-settransform>
@@ -308,8 +375,16 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-filltext>
-    fn FillText(&self, text: DOMString, x: f64, y: f64, max_width: Option<f64>) {
+    fn FillText(
+        &self,
+        cx: &mut JSContext,
+        text: DOMString,
+        x: f64,
+        y: f64,
+        max_width: Option<f64>,
+    ) {
         self.canvas_state.fill_text(
+            cx,
             &self.global(),
             self.canvas.canvas().as_deref(),
             text,
@@ -321,8 +396,16 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-stroketext>
-    fn StrokeText(&self, text: DOMString, x: f64, y: f64, max_width: Option<f64>) {
+    fn StrokeText(
+        &self,
+        cx: &mut JSContext,
+        text: DOMString,
+        x: f64,
+        y: f64,
+        max_width: Option<f64>,
+    ) {
         self.canvas_state.stroke_text(
+            cx,
             &self.global(),
             self.canvas.canvas().as_deref(),
             text,
@@ -334,13 +417,9 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
     }
 
     /// <https://html.spec.whatwg.org/multipage/#textmetrics>
-    fn MeasureText(&self, text: DOMString, can_gc: CanGc) -> DomRoot<TextMetrics> {
-        self.canvas_state.measure_text(
-            &self.global(),
-            self.canvas.canvas().as_deref(),
-            text,
-            can_gc,
-        )
+    fn MeasureText(&self, cx: &mut JSContext, text: DOMString) -> DomRoot<TextMetrics> {
+        self.canvas_state
+            .measure_text(cx, &self.global(), self.canvas.canvas().as_deref(), text)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-font>
@@ -349,9 +428,9 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-font>
-    fn SetFont(&self, value: DOMString) {
+    fn SetFont(&self, cx: &mut JSContext, value: DOMString) {
         self.canvas_state
-            .set_font(self.canvas.canvas().as_deref(), value)
+            .set_font(cx, &self.global(), self.canvas.canvas().as_deref(), value)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-textalign>
@@ -445,6 +524,18 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
         self.canvas_state.rect(x, y, width, height)
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-roundrect>
+    fn RoundRect(
+        &self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        radii: UnrestrictedDoubleOrDOMPointInitOrUnrestrictedDoubleOrDOMPointInitSequence,
+    ) -> ErrorResult {
+        self.canvas_state.round_rect(x, y, width, height, radii)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-quadraticcurveto>
     fn QuadraticCurveTo(&self, cpx: f64, cpy: f64, x: f64, y: f64) {
         self.canvas_state.quadratic_curve_to(cpx, cpy, x, y)
@@ -498,9 +589,9 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokestyle>
-    fn SetStrokeStyle(&self, value: StringOrCanvasGradientOrCanvasPattern) {
+    fn SetStrokeStyle(&self, cx: &mut JSContext, value: StringOrCanvasGradientOrCanvasPattern) {
         self.canvas_state
-            .set_stroke_style(self.canvas.canvas().as_deref(), value)
+            .set_stroke_style(cx, self.canvas.canvas().as_deref(), value)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokestyle>
@@ -509,49 +600,56 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-strokestyle>
-    fn SetFillStyle(&self, value: StringOrCanvasGradientOrCanvasPattern) {
+    fn SetFillStyle(&self, cx: &mut JSContext, value: StringOrCanvasGradientOrCanvasPattern) {
         self.canvas_state
-            .set_fill_style(self.canvas.canvas().as_deref(), value)
+            .set_fill_style(cx, self.canvas.canvas().as_deref(), value)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createimagedata>
-    fn CreateImageData(&self, sw: i32, sh: i32, can_gc: CanGc) -> Fallible<DomRoot<ImageData>> {
+    fn CreateImageData(
+        &self,
+        cx: &mut JSContext,
+        sw: i32,
+        sh: i32,
+    ) -> Fallible<DomRoot<ImageData>> {
         self.canvas_state
-            .create_image_data(&self.global(), sw, sh, can_gc)
+            .create_image_data(cx, &self.global(), sw, sh)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createimagedata>
     fn CreateImageData_(
         &self,
+        cx: &mut JSContext,
         imagedata: &ImageData,
-        can_gc: CanGc,
     ) -> Fallible<DomRoot<ImageData>> {
         self.canvas_state
-            .create_image_data_(&self.global(), imagedata, can_gc)
+            .create_image_data_(cx, &self.global(), imagedata)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-getimagedata>
     fn GetImageData(
         &self,
+        cx: &mut JSContext,
         sx: i32,
         sy: i32,
         sw: i32,
         sh: i32,
-        can_gc: CanGc,
     ) -> Fallible<DomRoot<ImageData>> {
         self.canvas_state
-            .get_image_data(self.canvas.size(), &self.global(), sx, sy, sw, sh, can_gc)
+            .get_image_data(cx, self.canvas.size(), &self.global(), sx, sy, sw, sh)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>
-    fn PutImageData(&self, imagedata: &ImageData, dx: i32, dy: i32) {
+    fn PutImageData(&self, no_gc: &NoGC, imagedata: &ImageData, dx: i32, dy: i32) {
         self.canvas_state
-            .put_image_data(self.canvas.size(), imagedata, dx, dy)
+            .put_image_data(no_gc, self.canvas.size(), imagedata, dx, dy);
+        self.mark_as_dirty();
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>
     fn PutImageData_(
         &self,
+        no_gc: &NoGC,
         imagedata: &ImageData,
         dx: i32,
         dy: i32,
@@ -561,6 +659,7 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
         dirty_height: i32,
     ) {
         self.canvas_state.put_image_data_(
+            no_gc,
             self.canvas.size(),
             imagedata,
             dx,
@@ -576,40 +675,40 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createlineargradient>
     fn CreateLinearGradient(
         &self,
+        cx: &mut JSContext,
         x0: Finite<f64>,
         y0: Finite<f64>,
         x1: Finite<f64>,
         y1: Finite<f64>,
-        can_gc: CanGc,
     ) -> DomRoot<CanvasGradient> {
         self.canvas_state
-            .create_linear_gradient(&self.global(), x0, y0, x1, y1, can_gc)
+            .create_linear_gradient(cx, &self.global(), x0, y0, x1, y1)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createradialgradient>
     fn CreateRadialGradient(
         &self,
+        cx: &mut JSContext,
         x0: Finite<f64>,
         y0: Finite<f64>,
         r0: Finite<f64>,
         x1: Finite<f64>,
         y1: Finite<f64>,
         r1: Finite<f64>,
-        can_gc: CanGc,
     ) -> Fallible<DomRoot<CanvasGradient>> {
         self.canvas_state
-            .create_radial_gradient(&self.global(), x0, y0, r0, x1, y1, r1, can_gc)
+            .create_radial_gradient(cx, &self.global(), x0, y0, r0, x1, y1, r1)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-createpattern>
     fn CreatePattern(
         &self,
+        cx: &mut JSContext,
         image: CanvasImageSource,
         repetition: DOMString,
-        can_gc: CanGc,
     ) -> Fallible<Option<DomRoot<CanvasPattern>>> {
         self.canvas_state
-            .create_pattern(&self.global(), image, repetition, can_gc)
+            .create_pattern(cx, &self.global(), image, repetition)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-linewidth>
@@ -708,8 +807,8 @@ impl CanvasRenderingContext2DMethods<crate::DomTypeHolder> for CanvasRenderingCo
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-shadowcolor>
-    fn SetShadowColor(&self, value: DOMString) {
+    fn SetShadowColor(&self, cx: &mut JSContext, value: DOMString) {
         self.canvas_state
-            .set_shadow_color(self.canvas.canvas().as_deref(), value)
+            .set_shadow_color(cx, self.canvas.canvas().as_deref(), value)
     }
 }

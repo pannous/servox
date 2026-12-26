@@ -8,42 +8,43 @@ use std::collections::hash_map::Entry;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::{slice, thread};
 
-use base::Epoch;
-use base::generic_channel::RoutedReceiver;
-use base::id::PainterId;
-use bitflags::bitflags;
 use byteorder::{ByteOrder, NativeEndian, WriteBytesExt};
-use canvas_traits::webgl;
-#[cfg(feature = "webxr")]
-use canvas_traits::webgl::WebXRCommand;
-use canvas_traits::webgl::{
-    ActiveAttribInfo, ActiveUniformBlockInfo, ActiveUniformInfo, AlphaTreatment,
-    GLContextAttributes, GLLimits, GlType, InternalFormatIntVec, ProgramLinkInfo, TexDataType,
-    TexFormat, WebGLBufferId, WebGLChan, WebGLCommand, WebGLCommandBacktrace, WebGLContextId,
-    WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLMsg,
-    WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLReceiver, WebGLRenderbufferId,
-    WebGLSLVersion, WebGLSamplerId, WebGLSender, WebGLShaderId, WebGLSyncId, WebGLTextureId,
-    WebGLVersion, WebGLVertexArrayId, YAxisTreatment,
-};
-use compositing_traits::{
-    CrossProcessPaintApi, PainterSurfmanDetailsMap, SerializableImageData,
-    WebRenderExternalImageIdManager, WebRenderImageHandlerType,
-};
 use euclid::default::Size2D;
 use glow::{
     self as gl, ActiveTransformFeedback, Context as Gl, HasContext, NativeTransformFeedback,
     NativeUniformLocation, NativeVertexArray, PixelUnpackData, ShaderPrecisionFormat,
-    bytes_per_type, components_per_format,
+    bytes_per_type,
 };
 use half::f16;
-use ipc_channel::ipc::IpcSharedMemory;
 use itertools::Itertools;
 use log::{debug, error, trace, warn};
+use paint_api::{
+    CrossProcessPaintApi, PainterSurfmanDetailsMap, SerializableImageData,
+    WebRenderExternalImageIdManager, WebRenderImageHandlerType,
+};
 use parking_lot::RwLock;
 use pixels::{self, PixelFormat, SnapshotAlphaMode, unmultiply_inplace};
 use rustc_hash::FxHashMap;
+use servo_base::Epoch;
+use servo_base::generic_channel::{
+    GenericReceiver, GenericSender, GenericSharedMemory, RoutedReceiver,
+};
+use servo_base::id::PainterId;
+use servo_canvas_traits::webgl;
+#[cfg(feature = "webxr")]
+use servo_canvas_traits::webgl::WebXRCommand;
+use servo_canvas_traits::webgl::{
+    ActiveAttribInfo, ActiveUniformBlockInfo, ActiveUniformInfo, AlphaTreatment,
+    GLContextAttributes, GLLimits, GlType, InternalFormatIntVec, ProgramLinkInfo, TexDataType,
+    TexFormat, WebGLBufferId, WebGLChan, WebGLCommand, WebGLCommandBacktrace, WebGLContextId,
+    WebGLCreateContextResult, WebGLFramebufferBindingRequest, WebGLFramebufferId, WebGLMsg,
+    WebGLMsgSender, WebGLProgramId, WebGLQueryId, WebGLRenderbufferId, WebGLSLVersion,
+    WebGLSamplerId, WebGLShaderId, WebGLSyncId, WebGLTextureId, WebGLVersion, WebGLVertexArrayId,
+    YAxisTreatment, bytes_per_pixel,
+};
 use surfman::chains::{PreserveBuffer, SwapChains, SwapChainsAPI};
 use surfman::{
     self, Context, ContextAttributeFlags, ContextAttributes, Device, GLVersion, SurfaceAccess,
@@ -84,7 +85,7 @@ pub(crate) struct GLContextData {
 
 #[derive(Debug)]
 pub struct GLState {
-    _webgl_version: WebGLVersion,
+    webgl_version: WebGLVersion,
     _gl_version: GLVersion,
     requested_flags: ContextAttributeFlags,
     // This is the WebGL view of the color mask
@@ -96,6 +97,8 @@ pub struct GLState {
     scissor_test_enabled: bool,
     // The WebGL view of the stencil write mask (see comment re `color_write_mask`)
     stencil_write_mask: (u32, u32),
+    // Kept here rather than read back: glGetIntegerv cannot return a full GLuint.
+    stencil_value_mask: (u32, u32),
     stencil_test_enabled: bool,
     stencil_clear_value: i32,
     // The WebGL view of the depth write mask (see comment re `color_write_mask`)
@@ -128,16 +131,20 @@ impl GLState {
 
     // We maintain invariants between the GLState object and the GL state.
     fn restore_invariant(&self, gl: &Gl) {
-        self.restore_clear_color_invariant(gl);
+        self.restore_clear_invariant(gl);
         self.restore_scissor_invariant(gl);
         self.restore_alpha_invariant(gl);
         self.restore_depth_invariant(gl);
         self.restore_stencil_invariant(gl);
     }
 
-    fn restore_clear_color_invariant(&self, gl: &Gl) {
+    fn restore_clear_invariant(&self, gl: &Gl) {
         let (r, g, b, a) = self.clear_color;
-        unsafe { gl.clear_color(r, g, b, a) };
+        unsafe {
+            gl.clear_color(r, g, b, a);
+            gl.clear_depth(self.depth_clear_value);
+            gl.clear_stencil(self.stencil_clear_value);
+        }
     }
 
     fn restore_scissor_invariant(&self, gl: &Gl) {
@@ -196,13 +203,14 @@ impl Default for GLState {
     fn default() -> GLState {
         GLState {
             _gl_version: GLVersion { major: 1, minor: 0 },
-            _webgl_version: WebGLVersion::WebGL1,
+            webgl_version: WebGLVersion::WebGL1,
             requested_flags: ContextAttributeFlags::empty(),
             color_write_mask: [true, true, true, true],
             clear_color: (0., 0., 0., 0.),
             scissor_test_enabled: false,
-            // Should these be 0xFFFF_FFFF?
-            stencil_write_mask: (0, 0),
+            // GL's initial stencil writemask is all ones.
+            stencil_write_mask: (u32::MAX, u32::MAX),
+            stencil_value_mask: (u32::MAX, u32::MAX),
             stencil_test_enabled: false,
             stencil_clear_value: 0,
             depth_write_mask: true,
@@ -233,7 +241,7 @@ pub(crate) struct WebGLThread {
     /// The receiver that will be used for processing WebGL messages.
     receiver: RoutedReceiver<WebGLMsg>,
     /// The receiver that should be used to send WebGL messages for processing.
-    sender: WebGLSender<WebGLMsg>,
+    sender: GenericSender<WebGLMsg>,
     /// The swap chains used by webrender
     webrender_swap_chains: SwapChains<WebGLContextId, Device>,
     /// The per-painter details of the underlying surfman connection.
@@ -251,8 +259,8 @@ pub(crate) struct WebGLThread {
 pub(crate) struct WebGLThreadInit {
     pub paint_api: CrossProcessPaintApi,
     pub external_image_id_manager: WebRenderExternalImageIdManager,
-    pub sender: WebGLSender<WebGLMsg>,
-    pub receiver: WebGLReceiver<WebGLMsg>,
+    pub sender: GenericSender<WebGLMsg>,
+    pub receiver: GenericReceiver<WebGLMsg>,
     pub webrender_swap_chains: SwapChains<WebGLContextId, Device>,
     pub painter_surfman_details_map: PainterSurfmanDetailsMap,
     pub busy_webgl_context_map: WebGLContextBusyMap,
@@ -297,14 +305,14 @@ impl WebGLThread {
 
     /// Perform all initialization required to run an instance of WebGLThread
     /// in parallel on its own dedicated thread.
-    pub(crate) fn run_on_own_thread(init: WebGLThreadInit) {
+    pub(crate) fn run_on_own_thread(init: WebGLThreadInit) -> JoinHandle<()> {
         thread::Builder::new()
             .name("WebGL".to_owned())
             .spawn(move || {
                 let mut data = WebGLThread::new(init);
                 data.process();
             })
-            .expect("Thread spawning failed");
+            .expect("Thread spawning failed")
     }
 
     fn process(&mut self) {
@@ -317,6 +325,33 @@ impl WebGLThread {
         }
     }
 
+    /// Enable GL_POINT_SPRITE and GL_PROGRAM_POINT_SIZE on desktop OpenGL.
+    ///
+    /// FIXME(nox): Should probably be done by surfman.
+    /// FIXME(sagudev): Do we even need to do this?
+    fn ensure_point_sprite_and_program_point_size_enabled(gl_context_data: &GLContextData) {
+        // Points sprites are enabled by default in OpenGL 3.2 core
+        // and in GLES.
+        if gl_context_data.gl.version().is_embedded {
+            return;
+        }
+
+        // Rather than doing version detection, it does not hurt to enable GL_POINT_SPRITE and
+        // PROGRAM_POINT_SIZE always.
+        const GL_POINT_SPRITE: u32 = 0x8861;
+        unsafe { gl_context_data.gl.enable(GL_POINT_SPRITE) };
+        let error = unsafe { gl_context_data.gl.get_error() };
+        if error != 0 {
+            warn!("Error enabling GL point sprites: {error}");
+        }
+
+        unsafe { gl_context_data.gl.enable(gl::PROGRAM_POINT_SIZE) };
+        let error = unsafe { gl_context_data.gl.get_error() };
+        if error != 0 {
+            warn!("Error enabling GL program point size: {error}");
+        }
+    }
+
     /// Handles a generic WebGLMsg message
     fn handle_msg(&mut self, msg: WebGLMsg, webgl_chan: &WebGLChan) -> bool {
         trace!("processing {:?}", msg);
@@ -325,10 +360,13 @@ impl WebGLThread {
                 let result = self.create_webgl_context(painter_id, version, size, attributes);
 
                 result_sender
-                    .send(result.map(|(id, limits)| {
+                    .send(result.map(|(id, limits, size)| {
                         let data = self
                             .make_current_if_needed(id)
                             .expect("WebGLContext not found");
+
+                        Self::ensure_point_sprite_and_program_point_size_enabled(data);
+
                         let glsl_version = Self::get_glsl_version(&data.gl);
                         let api_type = if data.gl.version().is_embedded {
                             GlType::Gles
@@ -336,34 +374,12 @@ impl WebGLThread {
                             GlType::Gl
                         };
 
-                        // FIXME(nox): Should probably be done by surfman.
-                        if api_type != GlType::Gles {
-                            // Points sprites are enabled by default in OpenGL 3.2 core
-                            // and in GLES. Rather than doing version detection, it does
-                            // not hurt to enable them anyways.
-
-                            unsafe {
-                                // XXX: Do we even need to this?
-                                const GL_POINT_SPRITE: u32 = 0x8861;
-                                data.gl.enable(GL_POINT_SPRITE);
-                                let err = data.gl.get_error();
-                                if err != 0 {
-                                    warn!("Error enabling GL point sprites: {}", err);
-                                }
-
-                                data.gl.enable(gl::PROGRAM_POINT_SIZE);
-                                let err = data.gl.get_error();
-                                if err != 0 {
-                                    warn!("Error enabling GL program point size: {}", err);
-                                }
-                            }
-                        }
-
                         WebGLCreateContextResult {
                             sender: WebGLMsgSender::new(id, webgl_chan.clone()),
                             limits,
                             glsl_version,
                             api_type,
+                            size,
                         }
                     }))
                     .unwrap();
@@ -371,8 +387,8 @@ impl WebGLThread {
             WebGLMsg::SetImageKey(ctx_id, image_key) => {
                 self.handle_set_image_key(ctx_id, image_key);
             },
-            WebGLMsg::ResizeContext(ctx_id, size, sender) => {
-                let _ = sender.send(self.resize_webgl_context(ctx_id, size));
+            WebGLMsg::ResizeContext(ctx_id, size, sender, size_returner) => {
+                let _ = sender.send(self.resize_webgl_context(ctx_id, size, size_returner));
             },
             WebGLMsg::RemoveContext(ctx_id) => {
                 self.remove_webgl_context(ctx_id);
@@ -390,15 +406,17 @@ impl WebGLThread {
             WebGLMsg::FinishedRenderingToContext(context_id) => {
                 self.handle_finished_rendering_to_context(context_id);
             },
-            WebGLMsg::Exit(sender) => {
+            WebGLMsg::ClearPainterResources(painter_id, sender) => {
+                self.device_map.remove(&painter_id);
+                if let Err(error) = sender.send(()) {
+                    warn!("Failed to send response to WebGLMsg::ClearPainterResources ({error})");
+                }
+            },
+            WebGLMsg::Exit => {
                 // Call remove_context functions in order to correctly delete WebRender image keys.
                 let context_ids: Vec<WebGLContextId> = self.contexts.keys().copied().collect();
                 for id in context_ids {
                     self.remove_webgl_context(id);
-                }
-
-                if let Err(e) = sender.send(()) {
-                    warn!("Failed to send response to WebGLMsg::Exit ({e})");
                 }
                 return true;
             },
@@ -407,22 +425,30 @@ impl WebGLThread {
         false
     }
 
-    fn get_or_create_device_for_painter(&mut self, painter_id: PainterId) -> Rc<Device> {
-        self.device_map
-            .entry(painter_id)
-            .or_insert_with(|| {
-                let surfman_details = self
-                    .painter_surfman_details_map
-                    .get(painter_id)
-                    .expect("no surfman details found for painter");
-                let device = surfman_details
-                    .connection
-                    .create_device(&surfman_details.adapter)
-                    .expect("Couldn't open WebGL device!");
+    pub(crate) fn get_or_create_device_for_painter(
+        &mut self,
+        painter_id: PainterId,
+    ) -> Result<Rc<Device>, String> {
+        let entry = self.device_map.entry(painter_id);
+        if let Entry::Occupied(entry) = entry {
+            return Ok(entry.get().clone());
+        }
 
-                Rc::new(device)
-            })
-            .clone()
+        // This can happen if the Webview was dropped while one of its ScriptThreads
+        // is still issuing asynchronous commands to the WebGL thread.
+        let Some(surfman_details) = self.painter_surfman_details_map.get(painter_id) else {
+            return Err(format!("No PainterSurfmanDetails found for {painter_id:?}"));
+        };
+
+        // Gracefully handle failure to create a device.
+        let Ok(device) = surfman_details
+            .connection
+            .create_device(&surfman_details.adapter)
+        else {
+            return Err("Could not open WebGL device".into());
+        };
+
+        Ok(entry.or_insert(Rc::new(device)).clone())
     }
 
     #[cfg(feature = "webxr")]
@@ -509,7 +535,7 @@ impl WebGLThread {
         webgl_version: WebGLVersion,
         requested_size: Size2D<u32>,
         attributes: GLContextAttributes,
-    ) -> Result<(WebGLContextId, webgl::GLLimits), String> {
+    ) -> Result<(WebGLContextId, webgl::GLLimits, Size2D<u32>), String> {
         debug!(
             "WebGLThread::create_webgl_context({:?}, {:?}, {:?})",
             webgl_version, requested_size, attributes
@@ -518,10 +544,15 @@ impl WebGLThread {
         // Creating a new GLContext may make the current bound context_id dirty.
         // Clear it to ensure that  make_current() is called in subsequent commands.
         self.bound_context_id = None;
-        let painter_surfman_details = self
-            .painter_surfman_details_map
-            .get(painter_id)
-            .expect("PainterSurfmanDetails not found for PainterId");
+
+        // This can happen if the Webview was dropped while one of its ScriptThreads
+        // is still issuing asynchronous commands to the WebGL thread.
+        let Some(painter_surfman_details) = self.painter_surfman_details_map.get(painter_id) else {
+            return Err(format!(
+                "PainterSurfmanDetails not found for {painter_id:?}"
+            ));
+        };
+
         let api_type = match painter_surfman_details.connection.gl_api() {
             surfman::GLApi::GL => GlType::Gl,
             surfman::GLApi::GLES => GlType::Gles,
@@ -543,7 +574,7 @@ impl WebGLThread {
             flags,
         };
 
-        let device = self.get_or_create_device_for_painter(painter_id);
+        let device = self.get_or_create_device_for_painter(painter_id)?;
         let context_descriptor = device
             .create_context_descriptor(context_attributes)
             .map_err(|err| format!("Failed to create context descriptor: {:?}", err))?;
@@ -581,10 +612,9 @@ impl WebGLThread {
             .create_attached_swap_chain(context_id, &*device, &mut ctx, surface_access)
             .map_err(|err| format!("Failed to create swap chain: {:?}", err))?;
 
-        let swap_chain = self
-            .webrender_swap_chains
-            .get(context_id)
-            .expect("Failed to get the swap chain");
+        let Some(swap_chain) = self.webrender_swap_chains.get(context_id) else {
+            return Err("Failed to get the swap chain".into());
+        };
 
         debug!(
             "Created webgl context {:?}/{:?}",
@@ -592,20 +622,36 @@ impl WebGLThread {
             device.context_id(&ctx),
         );
 
+        let descriptor = device.context_descriptor(&ctx);
+        let descriptor_attributes = device.context_descriptor_attributes(&descriptor);
+        let gl_version = descriptor_attributes.version;
+
+        // On macOS, OpenGL.framework exports the core vertex array entry points even in
+        // a legacy (GL 2.1) context, where calling them fails with GL_INVALID_OPERATION.
+        // glow only falls back to the *APPLE entry points when the core ones fail to load,
+        // so hand it the APPLE ones under the core names.
+        // <https://github.com/servo/servo/issues/50104>
+        // <https://github.com/grovesNL/glow/issues/377>
+        let use_apple_vertex_array =
+            cfg!(target_os = "macos") && api_type == GlType::Gl && gl_version.major < 3;
         let gl = unsafe {
-            Rc::new(match api_type {
-                GlType::Gl => glow::Context::from_loader_function(|symbol_name| {
-                    device.get_proc_address(&ctx, symbol_name)
-                }),
-                GlType::Gles => glow::Context::from_loader_function(|symbol_name| {
-                    device.get_proc_address(&ctx, symbol_name)
-                }),
-            })
+            Rc::new(glow::Context::from_loader_function(|symbol_name| {
+                let symbol_name = match symbol_name {
+                    "glGenVertexArrays" if use_apple_vertex_array => "glGenVertexArraysAPPLE",
+                    "glBindVertexArray" if use_apple_vertex_array => "glBindVertexArrayAPPLE",
+                    "glDeleteVertexArrays" if use_apple_vertex_array => "glDeleteVertexArraysAPPLE",
+                    "glIsVertexArray" if use_apple_vertex_array => "glIsVertexArrayAPPLE",
+                    symbol_name => symbol_name,
+                };
+                device.get_proc_address(&ctx, symbol_name)
+            }))
         };
 
         let limits = GLLimits::detect(&gl, webgl_version);
 
         let size = clamp_viewport(&gl, requested_size);
+        debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
+
         if safe_size != size {
             debug!("Resizing swap chain from {:?} to {:?}", safe_size, size);
             swap_chain
@@ -613,9 +659,6 @@ impl WebGLThread {
                 .map_err(|err| format!("Failed to resize swap chain: {:?}", err))?;
         }
 
-        let descriptor = device.context_descriptor(&ctx);
-        let descriptor_attributes = device.context_descriptor_attributes(&descriptor);
-        let gl_version = descriptor_attributes.version;
         let has_alpha = requested_flags.contains(ContextAttributeFlags::ALPHA);
 
         device.make_context_current(&ctx).unwrap();
@@ -638,15 +681,16 @@ impl WebGLThread {
         }
 
         let default_vao = if let Some(vao) = WebGLImpl::create_vertex_array(&gl) {
-            WebGLImpl::bind_vertex_array(&gl, Some(vao.glow()));
+            unsafe { gl.bind_vertex_array(Some(vao.glow())) }
             Some(vao.glow())
         } else {
             None
         };
+        debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
 
         let state = GLState {
             _gl_version: gl_version,
-            _webgl_version: webgl_version,
+            webgl_version,
             requested_flags,
             default_vao,
             ..Default::default()
@@ -677,7 +721,7 @@ impl WebGLThread {
             },
         );
 
-        Ok((context_id, limits))
+        Ok((context_id, limits, size))
     }
 
     /// Resizes a WebGLContext
@@ -685,16 +729,18 @@ impl WebGLThread {
         &mut self,
         context_id: WebGLContextId,
         requested_size: Size2D<u32>,
+        size_returner: GenericSender<Size2D<u32>>,
     ) -> Result<(), String> {
-        self.make_current_if_needed(context_id)
-            .expect("Missing WebGL context!");
+        self.make_current_if_needed(context_id);
 
-        let data = self
-            .contexts
-            .get_mut(&context_id)
-            .expect("Missing WebGL context!");
+        let Some(data) = self.contexts.get_mut(&context_id) else {
+            return Err("Missing WebGL context!".into());
+        };
 
         let size = clamp_viewport(&data.gl, requested_size);
+        debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
+
+        let _ = size_returner.send(size);
 
         // Check to see if any of the current framebuffer bindings are the surface we're about to
         // throw out. If so, we'll have to reset them after destroying the surface.
@@ -825,8 +871,12 @@ impl WebGLThread {
                 .get_mut(&context_id)
                 .expect("Missing WebGL context");
 
-            // Ensure there are no pending GL errors from other parts of the pipeline.
-            debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
+            // Some surfman backends fail to create the next surface while a GL error is pending.
+            let pending_error = unsafe { data.gl.get_error() };
+            debug_assert_eq!(pending_error, gl::NO_ERROR);
+            if pending_error != gl::NO_ERROR {
+                warn!("Discarding GL error {pending_error:#x} before swapping {context_id:?}");
+            }
 
             // Check to see if any of the current framebuffer bindings are the surface we're about
             // to swap out. If so, we'll have to reset them after destroying the surface.
@@ -893,9 +943,6 @@ impl WebGLThread {
                 .contains(ContextAttributeFlags::ALPHA);
             self.update_webrender_image_for_context(context_id, size, has_alpha, canvas_epoch);
         }
-
-        #[expect(unused)]
-        let mut end_swap = 0;
     }
 
     /// Which access mode to use
@@ -910,11 +957,11 @@ impl WebGLThread {
     ) -> Option<&GLContextData> {
         let data = self.contexts.get(&context_id);
 
-        if let Some(data) = data {
-            if Some(context_id) != self.bound_context_id {
-                data.device.make_context_current(&data.ctx).unwrap();
-                self.bound_context_id = Some(context_id);
-            }
+        if let Some(data) = data &&
+            Some(context_id) != self.bound_context_id
+        {
+            data.device.make_context_current(&data.ctx).unwrap();
+            self.bound_context_id = Some(context_id);
         }
 
         data
@@ -926,11 +973,11 @@ impl WebGLThread {
         context_id: WebGLContextId,
     ) -> Option<&mut GLContextData> {
         let data = self.contexts.get_mut(&context_id);
-        if let Some(ref data) = data {
-            if Some(context_id) != self.bound_context_id {
-                data.device.make_context_current(&data.ctx).unwrap();
-                self.bound_context_id = Some(context_id);
-            }
+        if let Some(ref data) = data &&
+            Some(context_id) != self.bound_context_id
+        {
+            data.device.make_context_current(&data.ctx).unwrap();
+            self.bound_context_id = Some(context_id);
         }
 
         data
@@ -1007,8 +1054,12 @@ impl WebGLThread {
             return;
         }
 
-        self.paint_api
-            .add_image(image_key, info.image_descriptor(), external_image_data);
+        self.paint_api.add_image(
+            image_key,
+            info.image_descriptor(),
+            external_image_data,
+            false,
+        );
     }
 }
 
@@ -1047,8 +1098,6 @@ impl WebGLImpl {
         command: WebGLCommand,
         _backtrace: WebGLCommandBacktrace,
     ) {
-        debug!("WebGLImpl::apply({:?})", command);
-
         // Ensure there are no pending GL errors from other parts of the pipeline.
         debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
 
@@ -1098,7 +1147,8 @@ impl WebGLImpl {
                     gl::MAP_READ_BIT,
                 );
                 let data: &[u8] = slice::from_raw_parts(ptr as _, length);
-                sender.send(data).unwrap();
+                let buffer = GenericSharedMemory::from_bytes(data);
+                sender.send(buffer).unwrap();
                 gl.unmap_buffer(buffer_type);
             },
             WebGLCommand::Clear(mask) => {
@@ -1237,9 +1287,8 @@ impl WebGLImpl {
                 gl.polygon_offset(factor, units)
             },
             WebGLCommand::ReadPixels(rect, format, pixel_type, ref sender) => {
-                let len = bytes_per_type(pixel_type) *
-                    components_per_format(format) *
-                    rect.size.area() as usize;
+                let len =
+                    read_pixels_bytes_per_pixel(format, pixel_type) * rect.size.area() as usize;
                 let mut pixels = vec![0; len];
                 unsafe {
                     // We don't want any alignment padding on pixel rows.
@@ -1259,7 +1308,7 @@ impl WebGLImpl {
                     (false, _) => SnapshotAlphaMode::Opaque,
                 };
                 sender
-                    .send((IpcSharedMemory::from_bytes(&pixels), alpha_mode))
+                    .send((GenericSharedMemory::from_vec(pixels), alpha_mode))
                     .unwrap();
             },
             WebGLCommand::ReadPixelsPP(rect, format, pixel_type, offset) => unsafe {
@@ -1294,21 +1343,32 @@ impl WebGLImpl {
                 // that can happen in the real world.
                 unsafe { gl.scissor(x, y, width as i32, height as i32) };
             },
-            WebGLCommand::StencilFunc(func, ref_, mask) => unsafe {
-                gl.stencil_func(func, ref_, mask)
+            WebGLCommand::StencilFunc(func, ref_, mask) => {
+                state.stencil_value_mask = (mask, mask);
+                unsafe { gl.stencil_func(func, ref_, mask) }
             },
-            WebGLCommand::StencilFuncSeparate(face, func, ref_, mask) => unsafe {
-                gl.stencil_func_separate(face, func, ref_, mask)
+            WebGLCommand::StencilFuncSeparate(face, func, ref_, mask) => {
+                if face != gl::BACK {
+                    state.stencil_value_mask.0 = mask;
+                }
+                if face != gl::FRONT {
+                    state.stencil_value_mask.1 = mask;
+                }
+                unsafe { gl.stencil_func_separate(face, func, ref_, mask) }
             },
             WebGLCommand::StencilMask(mask) => {
                 state.stencil_write_mask = (mask, mask);
                 state.restore_stencil_invariant(gl);
             },
             WebGLCommand::StencilMaskSeparate(face, mask) => {
-                if face == gl::FRONT {
-                    state.stencil_write_mask.0 = mask;
-                } else {
-                    state.stencil_write_mask.1 = mask;
+                match face {
+                    gl::FRONT => state.stencil_write_mask.0 = mask,
+                    gl::BACK => state.stencil_write_mask.1 = mask,
+                    gl::FRONT_AND_BACK => state.stencil_write_mask = (mask, mask),
+                    _ => debug_assert!(
+                        false,
+                        "stencilMaskSeparate face {face:#x} should have been rejected by the DOM"
+                    ),
                 }
                 state.restore_stencil_invariant(gl);
             },
@@ -1623,6 +1683,9 @@ impl WebGLImpl {
                     offset as _,
                 )
             },
+            WebGLCommand::VertexAttribIPointer(attrib_id, size, data_type, stride, offset) => unsafe {
+                gl.vertex_attrib_pointer_i32(attrib_id, size, data_type, stride, offset as _)
+            },
             WebGLCommand::SetViewport(x, y, width, height) => unsafe {
                 gl.viewport(x, y, width, height)
             },
@@ -1642,7 +1705,7 @@ impl WebGLImpl {
                 ref data,
             } => {
                 let pixels = prepare_pixels(
-                    internal_format,
+                    format,
                     data_type,
                     size,
                     unpacking_alignment,
@@ -1683,7 +1746,7 @@ impl WebGLImpl {
                 ref data,
             } => {
                 let pixels = prepare_pixels(
-                    internal_format,
+                    format,
                     data_type,
                     size,
                     unpacking_alignment,
@@ -1820,7 +1883,17 @@ impl WebGLImpl {
                     internal_format.as_gl_constant(),
                     width as i32,
                     height as i32,
-                )
+                );
+                // Zero-initialize the texture for security
+                Self::zero_initialize_texture(
+                    gl,
+                    target,
+                    internal_format,
+                    width,
+                    height,
+                    1,
+                    levels,
+                );
             },
             WebGLCommand::TexStorage3D(target, levels, internal_format, width, height, depth) => unsafe {
                 gl.tex_storage_3d(
@@ -1830,23 +1903,17 @@ impl WebGLImpl {
                     width as i32,
                     height as i32,
                     depth as i32,
-                )
-            },
-            WebGLCommand::DrawingBufferWidth(ref sender) => {
-                let size = device
-                    .context_surface_info(ctx)
-                    .unwrap()
-                    .expect("Where's the front buffer?")
-                    .size;
-                sender.send(size.width).unwrap()
-            },
-            WebGLCommand::DrawingBufferHeight(ref sender) => {
-                let size = device
-                    .context_surface_info(ctx)
-                    .unwrap()
-                    .expect("Where's the front buffer?")
-                    .size;
-                sender.send(size.height).unwrap()
+                );
+                // Zero-initialize the texture for security
+                Self::zero_initialize_texture(
+                    gl,
+                    target,
+                    internal_format,
+                    width,
+                    height,
+                    depth,
+                    levels,
+                );
             },
             WebGLCommand::Finish(ref sender) => Self::finish(gl, sender),
             WebGLCommand::Flush => unsafe { gl.flush() },
@@ -1856,11 +1923,11 @@ impl WebGLImpl {
                 let _ = chan.send(id);
             },
             WebGLCommand::DeleteVertexArray(id) => {
-                Self::delete_vertex_array(gl, id);
+                unsafe { gl.delete_vertex_array(id.glow()) };
             },
             WebGLCommand::BindVertexArray(id) => {
                 let id = id.map(WebGLVertexArrayId::glow).or(state.default_vao);
-                Self::bind_vertex_array(gl, id);
+                unsafe { gl.bind_vertex_array(id) }
             },
             WebGLCommand::GetParameterBool(param, ref sender) => {
                 let value = match param {
@@ -1898,13 +1965,52 @@ impl WebGLImpl {
                 sender.send(value).unwrap()
             },
             WebGLCommand::GetParameterInt(param, ref sender) => {
+                // The core profiles used for WebGL 2 dropped the `*_BITS` queries.
+                let webgl2 = state.webgl_version == WebGLVersion::WebGL2;
                 let value = match param {
                     webgl::ParameterInt::AlphaBits if state.fake_no_alpha() => 0,
                     webgl::ParameterInt::DepthBits if state.fake_no_depth() => 0,
                     webgl::ParameterInt::StencilBits if state.fake_no_stencil() => 0,
-                    webgl::ParameterInt::StencilWritemask => state.stencil_write_mask.0 as i32,
-                    webgl::ParameterInt::StencilBackWritemask => state.stencil_write_mask.1 as i32,
+                    webgl::ParameterInt::RedBits if webgl2 => Self::read_draw_framebuffer_bits(
+                        gl,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::FRAMEBUFFER_ATTACHMENT_RED_SIZE,
+                    ),
+                    webgl::ParameterInt::GreenBits if webgl2 => Self::read_draw_framebuffer_bits(
+                        gl,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::FRAMEBUFFER_ATTACHMENT_GREEN_SIZE,
+                    ),
+                    webgl::ParameterInt::BlueBits if webgl2 => Self::read_draw_framebuffer_bits(
+                        gl,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::FRAMEBUFFER_ATTACHMENT_BLUE_SIZE,
+                    ),
+                    webgl::ParameterInt::AlphaBits if webgl2 => Self::read_draw_framebuffer_bits(
+                        gl,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE,
+                    ),
+                    webgl::ParameterInt::DepthBits if webgl2 => Self::read_draw_framebuffer_bits(
+                        gl,
+                        gl::DEPTH_ATTACHMENT,
+                        gl::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE,
+                    ),
+                    webgl::ParameterInt::StencilBits if webgl2 => Self::read_draw_framebuffer_bits(
+                        gl,
+                        gl::STENCIL_ATTACHMENT,
+                        gl::FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE,
+                    ),
                     _ => unsafe { gl.get_parameter_i32(param as u32) },
+                };
+                sender.send(value).unwrap()
+            },
+            WebGLCommand::GetParameterUInt(param, ref sender) => {
+                let value = match param {
+                    webgl::ParameterUInt::StencilWritemask => state.stencil_write_mask.0,
+                    webgl::ParameterUInt::StencilBackWritemask => state.stencil_write_mask.1,
+                    webgl::ParameterUInt::StencilValueMask => state.stencil_value_mask.0,
+                    webgl::ParameterUInt::StencilBackValueMask => state.stencil_value_mask.1,
                 };
                 sender.send(value).unwrap()
             },
@@ -1941,6 +2047,14 @@ impl WebGLImpl {
                 unsafe {
                     gl.get_parameter_f32_slice(param as u32, &mut value);
                 }
+                sender.send(value).unwrap()
+            },
+            WebGLCommand::GetParameterString(param, ref sender) => {
+                let gl_param = match param {
+                    webgl::ParameterString::UnmaskedVendor => gl::VENDOR,
+                    webgl::ParameterString::UnmaskedRenderer => gl::RENDERER,
+                };
+                let value = unsafe { gl.get_parameter_string(gl_param) };
                 sender.send(value).unwrap()
             },
             WebGLCommand::GetProgramValidateStatus(program, ref sender) => sender
@@ -2009,7 +2123,7 @@ impl WebGLImpl {
                 gl.tex_parameter_f32(target, param, value)
             },
             WebGLCommand::LinkProgram(program_id, ref sender) => {
-                return sender.send(Self::link_program(gl, program_id)).unwrap();
+                sender.send(Self::link_program(gl, program_id)).unwrap()
             },
             WebGLCommand::UseProgram(program_id) => unsafe {
                 gl.use_program(program_id.map(|p| p.glow()))
@@ -2470,8 +2584,16 @@ impl WebGLImpl {
                     attach(attachment)
                 }
             },
-            WebGLCommand::ReadBuffer(buffer) => unsafe { gl.read_buffer(buffer) },
-            WebGLCommand::DrawBuffers(ref buffers) => unsafe { gl.draw_buffers(buffers) },
+            WebGLCommand::ReadBuffer(buffer) => unsafe {
+                gl.read_buffer(Self::default_framebuffer_color_buffer(buffer, ctx, device))
+            },
+            WebGLCommand::DrawBuffers(ref buffers) => {
+                let buffers: Vec<_> = buffers
+                    .iter()
+                    .map(|&buffer| Self::default_framebuffer_color_buffer(buffer, ctx, device))
+                    .collect();
+                unsafe { gl.draw_buffers(&buffers) }
+            },
         }
 
         // If debug asertions are enabled, then check the error state.
@@ -2502,6 +2624,127 @@ impl WebGLImpl {
                     error,
                     error,
                     command
+                );
+            }
+        }
+    }
+
+    /// Zero-initializes a texture after texStorage allocation using tex_sub_image_2d or tex_sub_image_3d.
+    /// This is required by WebGL for security to prevent information leakage
+    /// from uninitialized GPU memory without causing state corruption or format incompatibility.
+    fn zero_initialize_texture(
+        gl: &Gl,
+        target: u32,
+        internal_format: TexFormat,
+        width: u32,
+        height: u32,
+        depth: u32,
+        levels: u32,
+    ) {
+        // TODO: Zero-initialize compressed formats with compressedTexSubImage2D/3D.
+        if internal_format.is_compressed() {
+            return;
+        }
+        let Some(&data_type) = internal_format.compatible_data_types().first() else {
+            return;
+        };
+        let unsized_format = internal_format.to_unsized();
+        let bpp = bytes_per_pixel(unsized_format, data_type) as usize;
+
+        let gl_type = if data_type == TexDataType::HalfFloat {
+            gl::HALF_FLOAT
+        } else {
+            data_type.as_gl_constant()
+        };
+
+        // Temporarily unbind PIXEL_UNPACK_BUFFER if bound.
+        let prev_pbo = unsafe { gl.get_parameter_i32(gl::PIXEL_UNPACK_BUFFER_BINDING) };
+        if prev_pbo != 0 {
+            unsafe { gl.bind_buffer(gl::PIXEL_UNPACK_BUFFER, None) };
+        }
+        unsafe { gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, 1) };
+
+        // Upload in bands of rows using a buffer capped to at most 1 MiB to avoid OOM crashes on huge textures.
+        const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+        let mut zeros = Vec::new();
+
+        let is_3d_target = target == gl::TEXTURE_3D || target == gl::TEXTURE_2D_ARRAY;
+
+        for level in 0..levels {
+            let level_width = (width >> level).max(1);
+            let level_height = (height >> level).max(1);
+            let row_bytes = level_width as usize * bpp;
+            let rows_per_chunk = (MAX_CHUNK_BYTES / row_bytes).clamp(1, level_height as usize);
+            let chunk_bytes = rows_per_chunk * row_bytes;
+
+            if zeros.len() < chunk_bytes {
+                zeros.resize(chunk_bytes, 0);
+            }
+
+            let level_depth = if target == gl::TEXTURE_3D {
+                (depth >> level).max(1)
+            } else {
+                depth
+            };
+
+            let num_images = if target == gl::TEXTURE_CUBE_MAP {
+                6
+            } else {
+                level_depth
+            };
+
+            for img in 0..num_images {
+                let mut y = 0;
+                while y < level_height {
+                    let rows = (level_height - y).min(rows_per_chunk as u32);
+                    let upload_bytes = rows as usize * row_bytes;
+                    let slice = &zeros[..upload_bytes];
+
+                    unsafe {
+                        if is_3d_target {
+                            gl.tex_sub_image_3d(
+                                target,
+                                level as i32,
+                                0,
+                                y as i32,
+                                img as i32,
+                                level_width as i32,
+                                rows as i32,
+                                1,
+                                unsized_format.as_gl_constant(),
+                                gl_type,
+                                PixelUnpackData::Slice(Some(slice)),
+                            );
+                        } else {
+                            let img_target = if target == gl::TEXTURE_CUBE_MAP {
+                                gl::TEXTURE_CUBE_MAP_POSITIVE_X + img
+                            } else {
+                                target
+                            };
+                            gl.tex_sub_image_2d(
+                                img_target,
+                                level as i32,
+                                0,
+                                y as i32,
+                                level_width as i32,
+                                rows as i32,
+                                unsized_format.as_gl_constant(),
+                                gl_type,
+                                PixelUnpackData::Slice(Some(slice)),
+                            );
+                        }
+                    }
+
+                    y += rows;
+                }
+            }
+        }
+
+        if prev_pbo != 0 {
+            unsafe {
+                gl.bind_buffer(
+                    gl::PIXEL_UNPACK_BUFFER,
+                    NonZeroU32::new(prev_pbo as u32).map(gl::NativeBuffer),
                 );
             }
         }
@@ -2626,7 +2869,7 @@ impl WebGLImpl {
         }
     }
 
-    fn finish(gl: &Gl, chan: &WebGLSender<()>) {
+    fn finish(gl: &Gl, chan: &GenericSender<()>) {
         unsafe { gl.finish() };
         chan.send(()).unwrap();
     }
@@ -2635,7 +2878,7 @@ impl WebGLImpl {
         gl: &Gl,
         shader_type: u32,
         precision_type: u32,
-        chan: &WebGLSender<(i32, i32, i32)>,
+        chan: &GenericSender<(i32, i32, i32)>,
     ) {
         let ShaderPrecisionFormat {
             range_min,
@@ -2655,7 +2898,7 @@ impl WebGLImpl {
 
     /// This is an implementation of `getSupportedExtensions()` from
     /// <https://registry.khronos.org/webgl/specs/latest/1.0/#5.14>
-    fn get_extensions(gl: &Gl, result_sender: &WebGLSender<String>) {
+    fn get_extensions(gl: &Gl, result_sender: &GenericSender<String>) {
         let _ = result_sender.send(gl.supported_extensions().iter().join(" "));
     }
 
@@ -2665,74 +2908,94 @@ impl WebGLImpl {
         target: u32,
         attachment: u32,
         pname: u32,
-        chan: &WebGLSender<i32>,
+        chan: &GenericSender<i32>,
     ) {
         let parameter =
             unsafe { gl.get_framebuffer_attachment_parameter_i32(target, attachment, pname) };
         chan.send(parameter).unwrap();
     }
 
+    /// Reads one component size of a draw framebuffer attachment, or 0 when
+    /// nothing is attached, as OpenGL ES 3.0.6 §4.4.5 defines the `*_BITS` values.
+    fn read_draw_framebuffer_bits(gl: &Gl, attachment: u32, pname: u32) -> i32 {
+        unsafe {
+            let object_type = gl.get_framebuffer_attachment_parameter_i32(
+                gl::DRAW_FRAMEBUFFER,
+                attachment,
+                gl::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+            );
+            if object_type as u32 == gl::NONE {
+                return 0;
+            }
+            gl.get_framebuffer_attachment_parameter_i32(gl::DRAW_FRAMEBUFFER, attachment, pname)
+        }
+    }
+
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.7>
-    fn get_renderbuffer_parameter(gl: &Gl, target: u32, pname: u32, chan: &WebGLSender<i32>) {
+    fn get_renderbuffer_parameter(gl: &Gl, target: u32, pname: u32, chan: &GenericSender<i32>) {
         let parameter = unsafe { gl.get_renderbuffer_parameter_i32(target, pname) };
         chan.send(parameter).unwrap();
     }
 
-    fn uniform_location(gl: &Gl, program_id: WebGLProgramId, name: &str, chan: &WebGLSender<i32>) {
+    fn uniform_location(
+        gl: &Gl,
+        program_id: WebGLProgramId,
+        name: &str,
+        chan: &GenericSender<Option<i32>>,
+    ) {
         let location = unsafe {
             gl.get_uniform_location(program_id.glow(), &to_name_in_compiled_shader(name))
         };
         // (#34300): replace this with WebGLUniformId
-        chan.send(location.map(|l| l.0).unwrap_or_default() as i32)
-            .unwrap();
+        chan.send(location.map(|l| l.0 as i32)).unwrap();
     }
 
-    fn shader_info_log(gl: &Gl, shader_id: WebGLShaderId, chan: &WebGLSender<String>) {
+    fn shader_info_log(gl: &Gl, shader_id: WebGLShaderId, chan: &GenericSender<String>) {
         let log = unsafe { gl.get_shader_info_log(shader_id.glow()) };
         chan.send(log).unwrap();
     }
 
-    fn program_info_log(gl: &Gl, program_id: WebGLProgramId, chan: &WebGLSender<String>) {
+    fn program_info_log(gl: &Gl, program_id: WebGLProgramId, chan: &GenericSender<String>) {
         let log = unsafe { gl.get_program_info_log(program_id.glow()) };
         chan.send(log).unwrap();
     }
 
-    fn create_buffer(gl: &Gl, chan: &WebGLSender<Option<WebGLBufferId>>) {
+    fn create_buffer(gl: &Gl, chan: &GenericSender<Option<WebGLBufferId>>) {
         let buffer = unsafe { gl.create_buffer() }
             .ok()
             .map(WebGLBufferId::from_glow);
         chan.send(buffer).unwrap();
     }
 
-    fn create_framebuffer(gl: &Gl, chan: &WebGLSender<Option<WebGLFramebufferId>>) {
+    fn create_framebuffer(gl: &Gl, chan: &GenericSender<Option<WebGLFramebufferId>>) {
         let framebuffer = unsafe { gl.create_framebuffer() }
             .ok()
             .map(WebGLFramebufferId::from_glow);
         chan.send(framebuffer).unwrap();
     }
 
-    fn create_renderbuffer(gl: &Gl, chan: &WebGLSender<Option<WebGLRenderbufferId>>) {
+    fn create_renderbuffer(gl: &Gl, chan: &GenericSender<Option<WebGLRenderbufferId>>) {
         let renderbuffer = unsafe { gl.create_renderbuffer() }
             .ok()
             .map(WebGLRenderbufferId::from_glow);
         chan.send(renderbuffer).unwrap();
     }
 
-    fn create_texture(gl: &Gl, chan: &WebGLSender<Option<WebGLTextureId>>) {
+    fn create_texture(gl: &Gl, chan: &GenericSender<Option<WebGLTextureId>>) {
         let texture = unsafe { gl.create_texture() }
             .ok()
             .map(WebGLTextureId::from_glow);
         chan.send(texture).unwrap();
     }
 
-    fn create_program(gl: &Gl, chan: &WebGLSender<Option<WebGLProgramId>>) {
+    fn create_program(gl: &Gl, chan: &GenericSender<Option<WebGLProgramId>>) {
         let program = unsafe { gl.create_program() }
             .ok()
             .map(WebGLProgramId::from_glow);
         chan.send(program).unwrap();
     }
 
-    fn create_shader(gl: &Gl, shader_type: u32, chan: &WebGLSender<Option<WebGLShaderId>>) {
+    fn create_shader(gl: &Gl, shader_type: u32, chan: &GenericSender<Option<WebGLShaderId>>) {
         let shader = unsafe { gl.create_shader(shader_type) }
             .ok()
             .map(WebGLShaderId::from_glow);
@@ -2748,16 +3011,6 @@ impl WebGLImpl {
             warn!("Failed to create vertex array with error code {:x}", code);
         }
         vao
-    }
-
-    fn bind_vertex_array(gl: &Gl, vao: Option<NativeVertexArray>) {
-        unsafe { gl.bind_vertex_array(vao) }
-        debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
-    }
-
-    fn delete_vertex_array(gl: &Gl, vao: WebGLVertexArrayId) {
-        unsafe { gl.delete_vertex_array(vao.glow()) };
-        debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
     }
 
     #[inline]
@@ -2787,6 +3040,23 @@ impl WebGLImpl {
             state.drawing_to_default_framebuffer =
                 request == WebGLFramebufferBindingRequest::Default;
             state.restore_invariant(gl);
+        }
+    }
+
+    /// Maps a WebGL default framebuffer color buffer to its GL name: when the surface is backed
+    /// by a framebuffer object, GL rejects `BACK` and uses `COLOR_ATTACHMENT0` for the color
+    /// buffer.
+    fn default_framebuffer_color_buffer(buffer: u32, ctx: &Context, device: &Device) -> u32 {
+        if buffer != gl::BACK {
+            return buffer;
+        }
+        let surface_info = device
+            .context_surface_info(ctx)
+            .expect("WebGL commands run with their context current")
+            .expect("WebGL contexts are created with a surface attached");
+        match surface_info.framebuffer_object {
+            Some(_) => gl::COLOR_ATTACHMENT0,
+            None => gl::BACK,
         }
     }
 
@@ -2837,9 +3107,9 @@ fn map_dot_separated<F: Fn(&str, &mut String)>(s: &str, f: F) -> String {
     mapped
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn prepare_pixels(
-    internal_format: TexFormat,
+    format: TexFormat,
     data_type: TexDataType,
     size: Size2D<u32>,
     unpacking_alignment: u32,
@@ -2857,7 +3127,7 @@ fn prepare_pixels(
                 }
                 premultiply_inplace(TexFormat::RGBA, TexDataType::UnsignedByte, pixels.to_mut());
             } else {
-                premultiply_inplace(internal_format, data_type, pixels.to_mut());
+                premultiply_inplace(format, data_type, pixels.to_mut());
             }
         },
         Some(AlphaTreatment::Unmultiply) => {
@@ -2868,26 +3138,19 @@ fn prepare_pixels(
     }
 
     if let Some(pixel_format) = pixel_format {
-        pixels = image_to_tex_image_data(
-            pixel_format,
-            internal_format,
-            data_type,
-            pixels.into_owned(),
-        )
-        .into();
+        pixels = image_to_tex_image_data(pixel_format, format, data_type, pixels);
     }
 
     if y_axis_treatment == YAxisTreatment::Flipped {
-        // FINISHME: Consider doing premultiply and flip in a single mutable Vec.
+        // FINISHME: Apply alpha conversion and Y-axis flipping in a single pass.
         pixels = flip_pixels_y(
-            internal_format,
+            format,
             data_type,
             size.width as usize,
             size.height as usize,
             unpacking_alignment as usize,
-            pixels.into_owned(),
-        )
-        .into();
+            pixels,
+        );
     }
 
     pixels
@@ -2895,26 +3158,27 @@ fn prepare_pixels(
 
 /// Translates an image in rgba8 (red in the first byte) format to
 /// the format that was requested of TexImage.
-fn image_to_tex_image_data(
+fn image_to_tex_image_data<'a>(
     pixel_format: PixelFormat,
     format: TexFormat,
     data_type: TexDataType,
-    mut pixels: Vec<u8>,
-) -> Vec<u8> {
+    mut pixels: Cow<'a, [u8]>,
+) -> Cow<'a, [u8]> {
     // hint for vector allocation sizing.
     let pixel_count = pixels.len() / 4;
 
     match pixel_format {
-        PixelFormat::BGRA8 => pixels::rgba8_byte_swap_colors_inplace(&mut pixels),
+        PixelFormat::BGRA8 => pixels::rgba8_byte_swap_colors_inplace(pixels.to_mut()),
         PixelFormat::RGBA8 => {},
         _ => unimplemented!("unsupported pixel format ({:?})", pixel_format),
     }
 
     match (format, data_type) {
         (TexFormat::RGBA, TexDataType::UnsignedByte) |
-        (TexFormat::RGBA8, TexDataType::UnsignedByte) => pixels,
+        (TexFormat::RGBAInteger, TexDataType::UnsignedByte) => pixels,
         (TexFormat::RGB, TexDataType::UnsignedByte) |
-        (TexFormat::RGB8, TexDataType::UnsignedByte) => {
+        (TexFormat::RGBInteger, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let rgb = {
                     let rgb = &pixels[i * 4..i * 4 + 3];
@@ -2923,25 +3187,30 @@ fn image_to_tex_image_data(
                 pixels[i * 3..i * 3 + 3].copy_from_slice(&rgb);
             }
             pixels.truncate(pixel_count * 3);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::Alpha, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = pixels[i * 4 + 3];
                 pixels[i] = p;
             }
             pixels.truncate(pixel_count);
-            pixels
+            Cow::Owned(pixels)
         },
-        (TexFormat::Luminance, TexDataType::UnsignedByte) => {
+        (TexFormat::Luminance, TexDataType::UnsignedByte) |
+        (TexFormat::Red, TexDataType::UnsignedByte) |
+        (TexFormat::RedInteger, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = pixels[i * 4];
                 pixels[i] = p;
             }
             pixels.truncate(pixel_count);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::LuminanceAlpha, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let (lum, a) = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -2951,9 +3220,24 @@ fn image_to_tex_image_data(
                 pixels[i * 2 + 1] = a;
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
+        },
+        (TexFormat::RG, TexDataType::UnsignedByte) |
+        (TexFormat::RGInteger, TexDataType::UnsignedByte) => {
+            let mut pixels = pixels.into_owned();
+            for i in 0..pixel_count {
+                let (r, g) = {
+                    let rgba = &pixels[i * 4..i * 4 + 4];
+                    (rgba[0], rgba[1])
+                };
+                pixels[i * 2] = r;
+                pixels[i * 2 + 1] = g;
+            }
+            pixels.truncate(pixel_count * 2);
+            Cow::Owned(pixels)
         },
         (TexFormat::RGBA, TexDataType::UnsignedShort4444) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -2965,9 +3249,10 @@ fn image_to_tex_image_data(
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::RGBA, TexDataType::UnsignedShort5551) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = {
                     let rgba = &pixels[i * 4..i * 4 + 4];
@@ -2979,9 +3264,10 @@ fn image_to_tex_image_data(
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::RGB, TexDataType::UnsignedShort565) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
                 let p = {
                     let rgb = &pixels[i * 4..i * 4 + 3];
@@ -2992,116 +3278,169 @@ fn image_to_tex_image_data(
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
+            Cow::Owned(pixels)
+        },
+        // The packed `_REV` types hold the first component in the lowest bits.
+        (TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev) => {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
+                let p = rescale_unorm8(rgba8[0], 10) |
+                    (rescale_unorm8(rgba8[1], 10) << 10) |
+                    (rescale_unorm8(rgba8[2], 10) << 20) |
+                    (rescale_unorm8(rgba8[3], 2) << 30);
+                NativeEndian::write_u32(rgba8, p);
+            }
             pixels
         },
-        (TexFormat::RGBA, TexDataType::Float) | (TexFormat::RGBA32f, TexDataType::Float) => {
+        (TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev) => {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
+                let p = unorm8_to_ufloat_bits(rgba8[0], 6) |
+                    (unorm8_to_ufloat_bits(rgba8[1], 6) << 11) |
+                    (unorm8_to_ufloat_bits(rgba8[2], 5) << 22);
+                NativeEndian::write_u32(rgba8, p);
+            }
+            pixels
+        },
+        (TexFormat::RGBA, TexDataType::Float) => {
             let mut rgbaf32 = Vec::<u8>::with_capacity(pixel_count * 16);
             for rgba8 in pixels.chunks(4) {
-                rgbaf32.write_f32::<NativeEndian>(rgba8[0] as f32).unwrap();
-                rgbaf32.write_f32::<NativeEndian>(rgba8[1] as f32).unwrap();
-                rgbaf32.write_f32::<NativeEndian>(rgba8[2] as f32).unwrap();
-                rgbaf32.write_f32::<NativeEndian>(rgba8[3] as f32).unwrap();
+                rgbaf32
+                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
+                    .unwrap();
+                rgbaf32
+                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
+                    .unwrap();
+                rgbaf32
+                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[2]))
+                    .unwrap();
+                rgbaf32
+                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[3]))
+                    .unwrap();
             }
-            rgbaf32
+            Cow::Owned(rgbaf32)
         },
 
-        (TexFormat::RGB, TexDataType::Float) | (TexFormat::RGB32f, TexDataType::Float) => {
+        (TexFormat::RGB, TexDataType::Float) => {
             let mut rgbf32 = Vec::<u8>::with_capacity(pixel_count * 12);
             for rgba8 in pixels.chunks(4) {
-                rgbf32.write_f32::<NativeEndian>(rgba8[0] as f32).unwrap();
-                rgbf32.write_f32::<NativeEndian>(rgba8[1] as f32).unwrap();
-                rgbf32.write_f32::<NativeEndian>(rgba8[2] as f32).unwrap();
+                rgbf32
+                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
+                    .unwrap();
+                rgbf32
+                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
+                    .unwrap();
+                rgbf32
+                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[2]))
+                    .unwrap();
             }
-            rgbf32
+            Cow::Owned(rgbf32)
         },
 
-        (TexFormat::Alpha, TexDataType::Float) | (TexFormat::Alpha32f, TexDataType::Float) => {
-            for rgba8 in pixels.chunks_mut(4) {
-                let p = rgba8[3] as f32;
+        (TexFormat::Alpha, TexDataType::Float) => {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
+                let p = unorm8_to_float(rgba8[3]);
                 NativeEndian::write_f32(rgba8, p);
             }
             pixels
         },
 
-        (TexFormat::Luminance, TexDataType::Float) |
-        (TexFormat::Luminance32f, TexDataType::Float) => {
-            for rgba8 in pixels.chunks_mut(4) {
-                let p = rgba8[0] as f32;
+        (TexFormat::Luminance, TexDataType::Float) | (TexFormat::Red, TexDataType::Float) => {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
+                let p = unorm8_to_float(rgba8[0]);
                 NativeEndian::write_f32(rgba8, p);
             }
             pixels
         },
 
-        (TexFormat::LuminanceAlpha, TexDataType::Float) |
-        (TexFormat::LuminanceAlpha32f, TexDataType::Float) => {
+        (TexFormat::LuminanceAlpha, TexDataType::Float) => {
             let mut data = Vec::<u8>::with_capacity(pixel_count * 8);
             for rgba8 in pixels.chunks(4) {
-                data.write_f32::<NativeEndian>(rgba8[0] as f32).unwrap();
-                data.write_f32::<NativeEndian>(rgba8[3] as f32).unwrap();
+                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
+                    .unwrap();
+                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[3]))
+                    .unwrap();
             }
-            data
+            Cow::Owned(data)
         },
 
-        (TexFormat::RGBA, TexDataType::HalfFloat) |
-        (TexFormat::RGBA16f, TexDataType::HalfFloat) => {
+        (TexFormat::RG, TexDataType::Float) => {
+            let mut data = Vec::<u8>::with_capacity(pixel_count * 8);
+            for rgba8 in pixels.chunks(4) {
+                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
+                    .expect("Writing to a Vec cannot fail");
+                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
+                    .expect("Writing to a Vec cannot fail");
+            }
+            Cow::Owned(data)
+        },
+
+        (TexFormat::RGBA, TexDataType::HalfFloat) => {
             let mut rgbaf16 = Vec::<u8>::with_capacity(pixel_count * 8);
             for rgba8 in pixels.chunks(4) {
                 rgbaf16
-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[0] as f32).to_bits())
+                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[0])).to_bits())
                     .unwrap();
                 rgbaf16
-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[1] as f32).to_bits())
+                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[1])).to_bits())
                     .unwrap();
                 rgbaf16
-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[2] as f32).to_bits())
+                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[2])).to_bits())
                     .unwrap();
                 rgbaf16
-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[3] as f32).to_bits())
+                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[3])).to_bits())
                     .unwrap();
             }
-            rgbaf16
+            Cow::Owned(rgbaf16)
         },
 
-        (TexFormat::RGB, TexDataType::HalfFloat) | (TexFormat::RGB16f, TexDataType::HalfFloat) => {
+        (TexFormat::RGB, TexDataType::HalfFloat) => {
             let mut rgbf16 = Vec::<u8>::with_capacity(pixel_count * 6);
             for rgba8 in pixels.chunks(4) {
                 rgbf16
-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[0] as f32).to_bits())
+                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[0])).to_bits())
                     .unwrap();
                 rgbf16
-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[1] as f32).to_bits())
+                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[1])).to_bits())
                     .unwrap();
                 rgbf16
-                    .write_u16::<NativeEndian>(f16::from_f32(rgba8[2] as f32).to_bits())
+                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[2])).to_bits())
                     .unwrap();
             }
-            rgbf16
+            Cow::Owned(rgbf16)
         },
-        (TexFormat::Alpha, TexDataType::HalfFloat) |
-        (TexFormat::Alpha16f, TexDataType::HalfFloat) => {
+        (TexFormat::Alpha, TexDataType::HalfFloat) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
-                let p = f16::from_f32(pixels[i * 4 + 3] as f32).to_bits();
+                let p = f16::from_f32(unorm8_to_float(pixels[i * 4 + 3])).to_bits();
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
         (TexFormat::Luminance, TexDataType::HalfFloat) |
-        (TexFormat::Luminance16f, TexDataType::HalfFloat) => {
+        (TexFormat::Red, TexDataType::HalfFloat) => {
+            let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
-                let p = f16::from_f32(pixels[i * 4] as f32).to_bits();
+                let p = f16::from_f32(unorm8_to_float(pixels[i * 4])).to_bits();
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
-            pixels
+            Cow::Owned(pixels)
         },
-        (TexFormat::LuminanceAlpha, TexDataType::HalfFloat) |
-        (TexFormat::LuminanceAlpha16f, TexDataType::HalfFloat) => {
-            for rgba8 in pixels.chunks_mut(4) {
-                let lum = f16::from_f32(rgba8[0] as f32).to_bits();
-                let a = f16::from_f32(rgba8[3] as f32).to_bits();
+        (TexFormat::LuminanceAlpha, TexDataType::HalfFloat) => {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
+                let lum = f16::from_f32(unorm8_to_float(rgba8[0])).to_bits();
+                let a = f16::from_f32(unorm8_to_float(rgba8[3])).to_bits();
                 NativeEndian::write_u16(&mut rgba8[0..2], lum);
                 NativeEndian::write_u16(&mut rgba8[2..4], a);
+            }
+            pixels
+        },
+        (TexFormat::RG, TexDataType::HalfFloat) => {
+            for rgba8 in pixels.to_mut().chunks_mut(4) {
+                let r = f16::from_f32(unorm8_to_float(rgba8[0])).to_bits();
+                let g = f16::from_f32(unorm8_to_float(rgba8[1])).to_bits();
+                NativeEndian::write_u16(&mut rgba8[0..2], r);
+                NativeEndian::write_u16(&mut rgba8[2..4], g);
             }
             pixels
         },
@@ -3111,6 +3450,25 @@ fn image_to_tex_image_data(
         // into an enum yet so there's a default case here.
         _ => unreachable!("Unsupported formats {:?} {:?}", format, data_type),
     }
+}
+
+/// Converts an 8-bit normalized value to a float in `0.0..=1.0`.
+fn unorm8_to_float(value: u8) -> f32 {
+    value as f32 / u8::MAX as f32
+}
+
+/// Rescales an 8-bit normalized value to `bits` bits, rounded to nearest.
+fn rescale_unorm8(value: u8, bits: u32) -> u32 {
+    let max = u8::MAX as u32;
+    (value as u32 * ((1 << bits) - 1) + max / 2) / max
+}
+
+/// Encodes an 8-bit normalized value as an unsigned float with the half-float exponent and
+/// `mantissa_bits` mantissa bits, rounded to nearest.
+fn unorm8_to_ufloat_bits(value: u8, mantissa_bits: u32) -> u32 {
+    let half = f16::from_f32(unorm8_to_float(value)).to_bits() as u32;
+    let dropped_bits = f16::MANTISSA_DIGITS - 1 - mantissa_bits;
+    (half + (1 << (dropped_bits - 1))) >> dropped_bits
 }
 
 fn premultiply_inplace(format: TexFormat, data_type: TexDataType, pixels: &mut [u8]) {
@@ -3152,31 +3510,48 @@ fn premultiply_inplace(format: TexFormat, data_type: TexDataType, pixels: &mut [
     }
 }
 
-/// Flips the pixels in the Vec on the Y axis.
-fn flip_pixels_y(
-    internal_format: TexFormat,
+/// Flips the pixels on the Y axis, reusing the buffer if already owned.
+fn flip_pixels_y<'a>(
+    format: TexFormat,
     data_type: TexDataType,
     width: usize,
     height: usize,
     unpacking_alignment: usize,
-    pixels: Vec<u8>,
-) -> Vec<u8> {
-    let cpp = (data_type.element_size() * internal_format.components() /
-        data_type.components_per_element()) as usize;
+    pixels: Cow<'a, [u8]>,
+) -> Cow<'a, [u8]> {
+    let row_bytes = width * bytes_per_pixel(format, data_type) as usize;
+    let stride = (row_bytes + unpacking_alignment - 1) & !(unpacking_alignment - 1);
+    let row_padding = stride - row_bytes;
 
-    let stride = (width * cpp + unpacking_alignment - 1) & !(unpacking_alignment - 1);
+    match pixels {
+        Cow::Owned(mut pixels) => {
+            // The input may omit padding after the last row.
+            pixels.resize(height * stride, 0);
 
-    let mut flipped = Vec::<u8>::with_capacity(pixels.len());
+            for row in 0..height / 2 {
+                let top_start = row * stride;
+                let bottom_start = (height - 1 - row) * stride;
+                let (before_bottom, from_bottom) = pixels.split_at_mut(bottom_start);
+                // Swap only the pixel data so padding bytes stay in place.
+                let top = &mut before_bottom[top_start..top_start + row_bytes];
+                let bottom = &mut from_bottom[..row_bytes];
+                top.swap_with_slice(bottom);
+            }
 
-    for y in 0..height {
-        let flipped_y = height - 1 - y;
-        let start = flipped_y * stride;
+            Cow::Owned(pixels)
+        },
+        Cow::Borrowed(pixels) => {
+            let mut flipped = Vec::with_capacity(height * stride);
 
-        flipped.extend_from_slice(&pixels[start..(start + width * cpp)]);
-        flipped.extend(vec![0u8; stride - width * cpp]);
+            for source_row in (0..height).rev() {
+                let start = source_row * stride;
+                flipped.extend_from_slice(&pixels[start..start + row_bytes]);
+                flipped.resize(flipped.len() + row_padding, 0);
+            }
+
+            Cow::Owned(flipped)
+        },
     }
-
-    flipped
 }
 
 // Clamp a size to the current GL context's max viewport
@@ -3187,7 +3562,6 @@ fn clamp_viewport(gl: &Gl, size: Size2D<u32>) -> Size2D<u32> {
     unsafe {
         gl.get_parameter_i32_slice(gl::MAX_VIEWPORT_DIMS, &mut max_viewport);
         gl.get_parameter_i32_slice(gl::MAX_RENDERBUFFER_SIZE, &mut max_renderbuffer);
-        debug_assert_eq!(gl.get_error(), gl::NO_ERROR);
     }
     Size2D::new(
         size.width
@@ -3245,75 +3619,385 @@ impl SurfmanContextAttributeFlagsConvert for GLContextAttributes {
     }
 }
 
-bitflags! {
-    struct FramebufferRebindingFlags: u8 {
-        const REBIND_READ_FRAMEBUFFER = 0x1;
-        const REBIND_DRAW_FRAMEBUFFER = 0x2;
-    }
-}
-
 struct FramebufferRebindingInfo {
-    flags: FramebufferRebindingFlags,
+    read_framebuffer: Option<gl::Framebuffer>,
+    draw_framebuffer: Option<gl::Framebuffer>,
+    surface_framebuffer: Option<gl::Framebuffer>,
     viewport: [GLint; 4],
 }
 
 impl FramebufferRebindingInfo {
+    /// Snapshot the current READ/DRAW framebuffer bindings, surface FBO, and viewport rectngle.
     fn detect(device: &Device, context: &Context, gl: &Gl) -> FramebufferRebindingInfo {
         unsafe {
             let read_framebuffer = gl.get_parameter_framebuffer(gl::READ_FRAMEBUFFER_BINDING);
             let draw_framebuffer = gl.get_parameter_framebuffer(gl::DRAW_FRAMEBUFFER_BINDING);
-
-            let context_surface_framebuffer = device
+            let surface_framebuffer = device
                 .context_surface_info(context)
                 .unwrap()
                 .unwrap()
                 .framebuffer_object;
 
-            let mut flags = FramebufferRebindingFlags::empty();
-            if context_surface_framebuffer == read_framebuffer {
-                flags.insert(FramebufferRebindingFlags::REBIND_READ_FRAMEBUFFER);
-            }
-            if context_surface_framebuffer == draw_framebuffer {
-                flags.insert(FramebufferRebindingFlags::REBIND_DRAW_FRAMEBUFFER);
-            }
-
             let mut viewport = [0; 4];
             gl.get_parameter_i32_slice(gl::VIEWPORT, &mut viewport);
 
-            FramebufferRebindingInfo { flags, viewport }
+            FramebufferRebindingInfo {
+                read_framebuffer,
+                draw_framebuffer,
+                surface_framebuffer,
+                viewport,
+            }
         }
     }
 
+    /// Restore the saved framebuffer bindings and viewport rectngle.
+    /// Remap old surface FBO binding to the current surface FBO.
     fn apply(self, device: &Device, context: &Context, gl: &Gl) {
-        if self.flags.is_empty() {
-            return;
-        }
-
-        let context_surface_framebuffer = device
+        let current_surface_framebuffer = device
             .context_surface_info(context)
             .unwrap()
             .unwrap()
             .framebuffer_object;
-        if self
-            .flags
-            .contains(FramebufferRebindingFlags::REBIND_READ_FRAMEBUFFER)
-        {
-            unsafe { gl.bind_framebuffer(gl::READ_FRAMEBUFFER, context_surface_framebuffer) };
-        }
-        if self
-            .flags
-            .contains(FramebufferRebindingFlags::REBIND_DRAW_FRAMEBUFFER)
-        {
-            unsafe { gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, context_surface_framebuffer) };
-        }
+        // If previously bound to surface FBO, bind to current one.
+        // Don't change Offscreen FBO.
+        let remap = |framebuffer| {
+            if framebuffer == self.surface_framebuffer {
+                current_surface_framebuffer
+            } else {
+                framebuffer
+            }
+        };
 
         unsafe {
+            gl.bind_framebuffer(gl::READ_FRAMEBUFFER, remap(self.read_framebuffer));
+            gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, remap(self.draw_framebuffer));
             gl.viewport(
                 self.viewport[0],
                 self.viewport[1],
                 self.viewport[2],
                 self.viewport[3],
-            )
+            );
+        }
+    }
+}
+
+/// Returns the bytes per pixel of a `readPixels` format and type, including the integer
+/// formats and the packed types that glow's size helpers reject.
+fn read_pixels_bytes_per_pixel(format: u32, pixel_type: u32) -> usize {
+    let components = match format {
+        gl::RED | gl::RED_INTEGER | gl::ALPHA | gl::LUMINANCE => 1,
+        gl::RG | gl::RG_INTEGER | gl::LUMINANCE_ALPHA => 2,
+        gl::RGB | gl::RGB_INTEGER => 3,
+        gl::RGBA | gl::RGBA_INTEGER => 4,
+        _ => unreachable!("readPixels formats are validated on the script side"),
+    };
+    match pixel_type {
+        gl::UNSIGNED_SHORT_4_4_4_4 | gl::UNSIGNED_SHORT_5_5_5_1 | gl::UNSIGNED_SHORT_5_6_5 => 2,
+        gl::UNSIGNED_INT_2_10_10_10_REV |
+        gl::UNSIGNED_INT_10F_11F_11F_REV |
+        gl::UNSIGNED_INT_5_9_9_9_REV => 4,
+        _ => components * bytes_per_type(pixel_type),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use servo_canvas_traits::webgl::{TexDataType, TexFormat};
+
+    use super::*;
+
+    #[test]
+    fn test_bytes_per_pixel() {
+        // Standard uncompressed formats
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedByte),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedByte),
+            3
+        );
+        assert_eq!(bytes_per_pixel(TexFormat::RG, TexDataType::UnsignedByte), 2);
+        assert_eq!(
+            bytes_per_pixel(TexFormat::Red, TexDataType::UnsignedByte),
+            1
+        );
+        assert_eq!(bytes_per_pixel(TexFormat::RGBA, TexDataType::Float), 16);
+        assert_eq!(bytes_per_pixel(TexFormat::RGBA, TexDataType::HalfFloat), 8);
+        assert_eq!(
+            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::UnsignedShort),
+            2
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::UnsignedInt),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::DepthComponent, TexDataType::Float),
+            4
+        );
+
+        // Packed types
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedShort565),
+            2
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedShort4444),
+            2
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedShort5551),
+            2
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::RGB, TexDataType::UnsignedInt5999Rev),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(TexFormat::DepthStencil, TexDataType::UnsignedInt248),
+            4
+        );
+        assert_eq!(
+            bytes_per_pixel(
+                TexFormat::DepthStencil,
+                TexDataType::Float32UnsignedInt248Rev
+            ),
+            8
+        );
+    }
+
+    #[test]
+    fn test_image_to_tex_image_data_packed_rev() {
+        let rgba8 = vec![255, 0, 128, 255];
+        let packed = |format, data_type| {
+            let bytes = image_to_tex_image_data(
+                PixelFormat::RGBA8,
+                format,
+                data_type,
+                rgba8.clone().into(),
+            );
+            NativeEndian::read_u32(&bytes)
         };
+
+        assert_eq!(
+            packed(TexFormat::RGBA, TexDataType::UnsignedInt2101010Rev),
+            1023 | (514 << 20) | (3 << 30)
+        );
+        // 255 and 128 encode as 1.0 and 0.5: exponent 15 and 14, mantissa 0.
+        assert_eq!(
+            packed(TexFormat::RGB, TexDataType::UnsignedInt10f11f11fRev),
+            (15 << 6) | ((14 << 5) << 22)
+        );
+    }
+
+    #[test]
+    fn test_sized_internal_formats_resolution() {
+        let test_formats = [
+            (TexFormat::R8, TexFormat::Red, TexDataType::UnsignedByte, 1),
+            (TexFormat::R8SNorm, TexFormat::Red, TexDataType::Byte, 1),
+            (TexFormat::R16f, TexFormat::Red, TexDataType::HalfFloat, 2),
+            (TexFormat::R32f, TexFormat::Red, TexDataType::Float, 4),
+            (
+                TexFormat::R8ui,
+                TexFormat::RedInteger,
+                TexDataType::UnsignedByte,
+                1,
+            ),
+            (TexFormat::R8i, TexFormat::RedInteger, TexDataType::Byte, 1),
+            (TexFormat::RG8, TexFormat::RG, TexDataType::UnsignedByte, 2),
+            (TexFormat::RG16f, TexFormat::RG, TexDataType::HalfFloat, 4),
+            (TexFormat::RG32f, TexFormat::RG, TexDataType::Float, 8),
+            (
+                TexFormat::RGB8,
+                TexFormat::RGB,
+                TexDataType::UnsignedByte,
+                3,
+            ),
+            (
+                TexFormat::SRGB8,
+                TexFormat::RGB,
+                TexDataType::UnsignedByte,
+                3,
+            ),
+            (
+                TexFormat::RGB565,
+                TexFormat::RGB,
+                TexDataType::UnsignedByte,
+                3,
+            ),
+            (
+                TexFormat::R11fG11fB10f,
+                TexFormat::RGB,
+                TexDataType::UnsignedInt10f11f11fRev,
+                4,
+            ),
+            (
+                TexFormat::RGB9E5,
+                TexFormat::RGB,
+                TexDataType::UnsignedInt5999Rev,
+                4,
+            ),
+            (TexFormat::RGB16f, TexFormat::RGB, TexDataType::HalfFloat, 6),
+            (TexFormat::RGB32f, TexFormat::RGB, TexDataType::Float, 12),
+            (
+                TexFormat::RGBA8,
+                TexFormat::RGBA,
+                TexDataType::UnsignedByte,
+                4,
+            ),
+            (
+                TexFormat::SRGB8Alpha8,
+                TexFormat::RGBA,
+                TexDataType::UnsignedByte,
+                4,
+            ),
+            (
+                TexFormat::RGB5A1,
+                TexFormat::RGBA,
+                TexDataType::UnsignedByte,
+                4,
+            ),
+            (
+                TexFormat::RGBA4,
+                TexFormat::RGBA,
+                TexDataType::UnsignedByte,
+                4,
+            ),
+            (
+                TexFormat::RGB10A2,
+                TexFormat::RGBA,
+                TexDataType::UnsignedInt2101010Rev,
+                4,
+            ),
+            (
+                TexFormat::RGBA16f,
+                TexFormat::RGBA,
+                TexDataType::HalfFloat,
+                8,
+            ),
+            (TexFormat::RGBA32f, TexFormat::RGBA, TexDataType::Float, 16),
+            (
+                TexFormat::RGBA8ui,
+                TexFormat::RGBAInteger,
+                TexDataType::UnsignedByte,
+                4,
+            ),
+            (
+                TexFormat::RGB10A2ui,
+                TexFormat::RGBAInteger,
+                TexDataType::UnsignedInt2101010Rev,
+                4,
+            ),
+            (
+                TexFormat::RGBA16ui,
+                TexFormat::RGBAInteger,
+                TexDataType::UnsignedShort,
+                8,
+            ),
+            (
+                TexFormat::RGBA32ui,
+                TexFormat::RGBAInteger,
+                TexDataType::UnsignedInt,
+                16,
+            ),
+            (
+                TexFormat::DepthComponent16,
+                TexFormat::DepthComponent,
+                TexDataType::UnsignedShort,
+                2,
+            ),
+            (
+                TexFormat::DepthComponent24,
+                TexFormat::DepthComponent,
+                TexDataType::UnsignedInt,
+                4,
+            ),
+            (
+                TexFormat::DepthComponent32f,
+                TexFormat::DepthComponent,
+                TexDataType::Float,
+                4,
+            ),
+            (
+                TexFormat::Depth24Stencil8,
+                TexFormat::DepthStencil,
+                TexDataType::UnsignedInt248,
+                4,
+            ),
+            (
+                TexFormat::Depth32fStencil8,
+                TexFormat::DepthStencil,
+                TexDataType::Float32UnsignedInt248Rev,
+                8,
+            ),
+        ];
+
+        for (sized, expected_unsized, expected_type, expected_bpp) in test_formats {
+            let unsized_format = sized.to_unsized();
+            assert_eq!(
+                unsized_format, expected_unsized,
+                "Unsized format mismatch for {:?}",
+                sized
+            );
+            let first_type = *sized
+                .compatible_data_types()
+                .first()
+                .expect("Compatible data type missing");
+            assert_eq!(
+                first_type, expected_type,
+                "Data type mismatch for {:?}",
+                sized
+            );
+            let bpp = bytes_per_pixel(unsized_format, first_type);
+            assert_eq!(bpp, expected_bpp, "Bpp mismatch for {:?}", sized);
+        }
+    }
+
+    #[test]
+    fn test_image_to_tex_image_data_float_range() {
+        let formats = [
+            TexFormat::RGBA,
+            TexFormat::RGB,
+            TexFormat::RG,
+            TexFormat::Red,
+            TexFormat::Luminance,
+            TexFormat::Alpha,
+            TexFormat::LuminanceAlpha,
+        ];
+        let white = || vec![u8::MAX; 4];
+        for format in formats {
+            let float = image_to_tex_image_data(
+                PixelFormat::RGBA8,
+                format,
+                TexDataType::Float,
+                white().into(),
+            );
+            assert!(
+                float
+                    .chunks(4)
+                    .all(|bytes| NativeEndian::read_f32(bytes) == 1.0),
+                "{format:?} FLOAT"
+            );
+            let half = image_to_tex_image_data(
+                PixelFormat::RGBA8,
+                format,
+                TexDataType::HalfFloat,
+                white().into(),
+            );
+            assert!(
+                half.chunks(2)
+                    .all(|bytes| f16::from_bits(NativeEndian::read_u16(bytes)) == f16::ONE),
+                "{format:?} HALF_FLOAT"
+            );
+        }
     }
 }

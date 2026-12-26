@@ -1,5 +1,5 @@
 // META: title=test WebNN API tensor operations
-// META: global=window,worker
+// META: global=window
 // META: variant=?cpu
 // META: variant=?gpu
 // META: variant=?npu
@@ -64,6 +64,7 @@ const testDestroyTensor = (testName) => {
           `Unable to create tensor for ${variant} variant. ${e}`);
     }
   });
+  add_completion_callback(() => mlContext && mlContext.destroy());
   promise_test(async () => {
     let mlTensor =
         await mlContext.createTensor({dataType: 'int32', shape: [2, 3]});
@@ -88,6 +89,7 @@ const testCreateTensor = (testName, tensorDescriptor) => {
           `Unable to create context for ${variant} variant. ${e}`);
     }
   });
+  add_completion_callback(() => mlContext && mlContext.destroy());
   promise_test(async t => {
     if (!mlContext.opSupportLimits().input.dataTypes.includes(
             tensorDescriptor.dataType)) {
@@ -121,6 +123,7 @@ const testCreateTensorFails = (testName, tensorDescriptor) => {
           `Unable to create context for ${variant} variant. ${e}`);
     }
   });
+  add_completion_callback(() => mlContext && mlContext.destroy());
   promise_test(async t => {
     await promise_rejects_js(
         t, TypeError, mlContext.createTensor(tensorDescriptor));
@@ -158,6 +161,7 @@ const testCreateConstantTensor = (testName, descriptor) => {
       }
     }
   });
+  add_completion_callback(() => mlContext && mlContext.destroy());
 
   promise_test(async t => {
     if (!isConstantTensorSupported) {
@@ -229,6 +233,7 @@ const testCreateConstantTensor = (testName, descriptor) => {
  */
 const testCreateConstantTensorFails = (testName, descriptor) => {
   let mlContext;
+  let isConstantTensorSupported = false;
 
   promise_setup(async () => {
     try {
@@ -237,9 +242,29 @@ const testCreateConstantTensorFails = (testName, descriptor) => {
       throw new AssertionError(
           `Unable to create context for ${variant} variant. ${error}`);
     }
+
+    // Check if WebNN has constant tensor support.
+    try {
+      await mlContext.createConstantTensor(
+          {
+            dataType: 'float32',
+            shape: [1],
+          },
+          new Float32Array([0xAA]));
+      isConstantTensorSupported = true;
+    } catch (error) {
+      if (error.name !== 'NotSupportedError') {
+        throw error;
+      }
+    }
   });
+  add_completion_callback(() => mlContext && mlContext.destroy());
 
   promise_test(async t => {
+    if (!isConstantTensorSupported) {
+      return;
+    }
+
     await promise_rejects_js(
         t, TypeError,
         mlContext.createConstantTensor(
@@ -252,7 +277,7 @@ const testCreateConstantTensorFails = (testName, descriptor) => {
 promise_test(async t => {
   const tensorDescriptor = {
     dataType: 'int32',
-    shape: [(context.opSupportLimits().maxTensorByteLength + 1) / 4],
+    shape: [context.opSupportLimits().maxTensorByteLength / 4 + 1],
     writable: true,
   };
   await promise_rejects_js(
@@ -294,6 +319,7 @@ const testWriteTensor = (testName) => {
           `Unable to create tensor for ${variant} variant. ${e}`);
     }
   });
+  add_completion_callback(() => mlContext && mlContext.destroy());
 
   if ('SharedArrayBuffer' in globalThis) {
     promise_test(async () => {
@@ -375,7 +401,7 @@ const testWriteTensor = (testName) => {
             mlTensor, new Uint8Array(sizeOfDescriptor(tensorDescriptor))));
   }, `${testName} / destroy`);
 
-  promise_test(async () => {
+  promise_test(async (t) => {
     const tensorDescriptor = {
       dataType: 'int32',
       shape: [2, 3],
@@ -384,6 +410,7 @@ const testWriteTensor = (testName) => {
     let mlTensor = await mlContext.createTensor(tensorDescriptor);
 
     let anotherMLContext = await navigator.ml.createContext(contextOptions);
+    t.add_cleanup(() => anotherMLContext.destroy());
     let anotherMLTensor = await anotherMLContext.createTensor(tensorDescriptor);
 
     let inputData =
@@ -458,6 +485,7 @@ const testReadTensor = (testName) => {
           `Unable to create tensor for ${variant} variant. ${e}`);
     }
   });
+  add_completion_callback(() => mlContext && mlContext.destroy());
 
   promise_test(async t => {
     let mlTensor = await mlContext.createTensor({
@@ -472,6 +500,29 @@ const testReadTensor = (testName) => {
     await promise_rejects_dom(
         t, 'InvalidStateError', mlContext.readTensor(mlTensor));
   }, `${testName} / read_after_destroy`);
+
+  promise_test(async () => {
+    const mlTensor = await mlContext.createTensor({
+      dataType: 'int32',
+      shape: [2, 2],
+      readable: true,
+      writable: true,
+    });
+    const dataA = new Int32Array([1, 2, 3, 4]);
+    const dataB = new Int32Array([5, 6, 7, 8]);
+
+    // A read observes the tensor as of the readTensor() call, even if a write
+    // is issued before the read completes.
+    mlContext.writeTensor(mlTensor, dataA);
+    const read1 = mlContext.readTensor(mlTensor);
+    const read2 = mlContext.readTensor(mlTensor);
+    mlContext.writeTensor(mlTensor, dataB);
+    const read3 = mlContext.readTensor(mlTensor);
+
+    assert_array_equals(new Int32Array(await read1), dataA, 'read1 sees A');
+    assert_array_equals(new Int32Array(await read2), dataA, 'read2 sees A');
+    assert_array_equals(new Int32Array(await read3), dataB, 'read3 sees B');
+  }, `${testName} / write_read_read_write_ordering`);
 
   promise_test(async t => {
     let mlTensor = await mlContext.createTensor({
@@ -524,6 +575,7 @@ const testReadTensor = (testName) => {
     let mlTensor = await mlContext.createTensor(tensorDescriptor);
 
     let anotherMLContext = await navigator.ml.createContext(contextOptions);
+    t.add_cleanup(() => anotherMLContext.destroy());
     let anotherMLTensor = await anotherMLContext.createTensor(tensorDescriptor);
 
     await promise_rejects_js(
@@ -612,9 +664,14 @@ const testDispatchTensor = (testName) => {
       'output2': await mlContext.createTensor(tensorDescriptor),
     };
   });
+  add_completion_callback(() => {
+    mlGraph && mlGraph.destroy();
+    mlContext && mlContext.destroy();
+  });
 
-  promise_test(async () => {
+  promise_test(async (t) => {
     let anotherMLContext = await navigator.ml.createContext(contextOptions);
+    t.add_cleanup(() => anotherMLContext.destroy());
 
     // Control case, same context.
     mlContext.dispatch(mlGraph, inputs, outputs);
@@ -1051,7 +1108,7 @@ const testDispatchTensor = (testName) => {
         new Float32Array(sizeOfShape(shape)).fill(8));
   }, `${testName} / outputs_as_inputs`);
 
-  promise_test(async () => {
+  promise_test(async (t) => {
     // Construct a simple graph: OUTPUT = LHS - RHS.
     const builder = new MLGraphBuilder(mlContext);
     const operandType = {dataType: 'float32', shape};
@@ -1059,6 +1116,7 @@ const testDispatchTensor = (testName) => {
     const rhsOperand = builder.input('rhs', operandType);
     const graph =
         await builder.build({'output': builder.sub(lhsOperand, rhsOperand)});
+    t.add_cleanup(() => graph.destroy());
 
     const lhsTensor =
         await mlContext.createTensor(getDescriptorFromTensor(inputs['lhs']));
@@ -1239,7 +1297,7 @@ const testDispatchTensor = (testName) => {
         new Float32Array(sizeOfShape(shape)).fill(3));
   }, `${testName} / same name diff outputs tensors destroy`);
 
-  promise_test(async () => {
+  promise_test(async (t) => {
     if (!isConstantTensorSupported) {
       return;
     }
@@ -1257,6 +1315,7 @@ const testDispatchTensor = (testName) => {
     const outputOperand = builder.add(lhsConstantOperand, rhsConstantOperand);
     const graphWithOnlyConstants =
         await builder.build({'output': outputOperand});
+    t.add_cleanup(() => graphWithOnlyConstants.destroy());
 
     const outputTensor = await mlContext.createTensor(
         getDescriptorFromTensor(outputs['output1']));
@@ -1269,7 +1328,7 @@ const testDispatchTensor = (testName) => {
         new Float32Array(sizeOfShape(shape)).fill(6.0));
   }, `${testName} / same constant same graph`);
 
-  promise_test(async () => {
+  promise_test(async (t) => {
     if (!isConstantTensorSupported) {
       return;
     }
@@ -1308,12 +1367,14 @@ const testDispatchTensor = (testName) => {
         {'output': outputTensor});
 
     // Create another graph reusing the same constants.
+    graphWithConstants.destroy();
     {
       const builder = new MLGraphBuilder(mlContext);
       const lhsOperand = builder.input('lhs', lhsInputOperandDesc);
       const rhsConstantOperand = builder.constant(rhsConstantTensor);
       const outputOperand = builder.sub(lhsOperand, rhsConstantOperand);
       graphWithConstants = await builder.build({'output': outputOperand});
+      t.add_cleanup(() => graphWithConstants.destroy());
     }
 
     mlContext.writeTensor(
@@ -1331,12 +1392,13 @@ const testDispatchTensor = (testName) => {
         new Float32Array(sizeOfShape(shape)).fill(1.0));
   }, `${testName} / same constant multiple graphs`);
 
-  promise_test(async () => {
+  promise_test(async (t) => {
     // Construct a simple graph: OUTPUT = IDENTITY(INPUT) to test whether the default
     // tensor is initialized to zero.
     const builder = new MLGraphBuilder(mlContext);
     const inputOperand = builder.input('input', {dataType: 'int32', shape: [1024]});
     const graph = await builder.build({'output': builder.identity(inputOperand)});
+    t.add_cleanup(() => graph.destroy());
 
     const inputTensor = await mlContext.createTensor({
       dataType: inputOperand.dataType,
@@ -1382,8 +1444,10 @@ const assert_gpu_buffer_data_equals =
 /**
  * Export to GPU operation test.
  * @param {String} testName - The name of the test operation.
+ * @param {String} dataType - The tensor data type used in the test.
+ * @param {String} powerPreference - The WebGPU adapter power preference.
  */
-const testExportToGPU = (testName, dataType) => {
+const testExportToGPU = (testName, dataType, powerPreference) => {
   let gpuAdapter;
   let gpuDevice;
   let mlContext;
@@ -1395,14 +1459,23 @@ const testExportToGPU = (testName, dataType) => {
 
   promise_setup(async () => {
     // Initialize GPU
-    gpuAdapter = navigator.gpu && await navigator.gpu.requestAdapter();
+    gpuAdapter =
+        navigator.gpu && await navigator.gpu.requestAdapter({powerPreference});
     if (!gpuAdapter) {
       isExportToGPUSupported = false;
       return;
     }
 
-    gpuDevice =
-        await gpuAdapter.requestDevice({requiredFeatures: ['shader-f16']});
+    const requiredFeatures = [];
+    if (dataType === 'float16') {
+      if (!gpuAdapter.features.has('shader-f16')) {
+        isExportToGPUSupported = false;
+        return;
+      }
+      requiredFeatures.push('shader-f16');
+    }
+
+    gpuDevice = await gpuAdapter.requestDevice({requiredFeatures});
     if (!gpuDevice) {
       isExportToGPUSupported = false;
       return;
@@ -1445,9 +1518,9 @@ const testExportToGPU = (testName, dataType) => {
     try {
       let mlTensor =
           await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
-      await mlContext.exportToGPU(mlTensor);
+      mlContext.exportToGPU(mlTensor);
     } catch (e) {
-      if (e.name === 'NotSupportedError') {
+      if (e.name === 'NotSupportedError' || e.name === 'TypeError') {
         isExportToGPUSupported = false;
         return;
       }
@@ -1461,6 +1534,10 @@ const testExportToGPU = (testName, dataType) => {
     const rhsOperand = mlBuilder.input('rhs', mlOperandDescriptor);
     mlGraph = await mlBuilder.build(
         {'output': mlBuilder.add(lhsOperand, rhsOperand)});
+  });
+  add_completion_callback(() => {
+    mlGraph && mlGraph.destroy();
+    mlContext && mlContext.destroy();
   });
 
   const dispatchGPU =
@@ -1494,7 +1571,7 @@ const testExportToGPU = (testName, dataType) => {
     const mlTensor = await mlContext.createExportableTensor(mlTensorDescriptor,
       gpuDevice);
 
-    const gpuTensorBuffer = await mlContext.exportToGPU(mlTensor);
+    const gpuTensorBuffer = mlContext.exportToGPU(mlTensor);
 
     assert_equals(
         gpuTensorBuffer.usage,
@@ -1510,7 +1587,7 @@ const testExportToGPU = (testName, dataType) => {
 
     const mlTensor = await mlContext.createTensor({dataType, shape});
 
-    await promise_rejects_js(t, TypeError, mlContext.exportToGPU(mlTensor));
+    assert_throws_js(TypeError, () => mlContext.exportToGPU(mlTensor));
   }, `${testName} / export wrong tensor`);
 
   promise_test(async t => {
@@ -1525,7 +1602,7 @@ const testExportToGPU = (testName, dataType) => {
     const mlTensor =
         await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
 
-    await mlContext.exportToGPU(mlTensor);
+    mlContext.exportToGPU(mlTensor);
   }, `${testName} / export big tensor`)
 
   promise_test(async () => {
@@ -1540,7 +1617,7 @@ const testExportToGPU = (testName, dataType) => {
     const inputData = new typedArray(sizeOfShape(shape)).fill(1.0);
     mlContext.writeTensor(mlTensor, inputData);
 
-    const gpuTensorBuffer = await mlContext.exportToGPU(mlTensor);
+    const gpuTensorBuffer = mlContext.exportToGPU(mlTensor);
     gpuTensorBuffer.destroy();
 
     await assert_tensor_data_equals(mlContext, mlTensor, inputData);
@@ -1558,7 +1635,7 @@ const testExportToGPU = (testName, dataType) => {
     const inputData = new typedArray(sizeOfShape(shape)).fill(1.0);
     mlContext.writeTensor(mlTensor, inputData);
 
-    const gpuTensorBuffer = await mlContext.exportToGPU(mlTensor);
+    const gpuTensorBuffer = mlContext.exportToGPU(mlTensor);
     mlTensor.destroy();
 
     await assert_gpu_buffer_data_equals(gpuDevice, gpuTensorBuffer, inputData);
@@ -1571,7 +1648,7 @@ const testExportToGPU = (testName, dataType) => {
 
     const mlTensor =
         await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
-    await mlContext.exportToGPU(mlTensor);
+    mlContext.exportToGPU(mlTensor);
     assert_throws_js(
         TypeError,
         () => mlContext.writeTensor(
@@ -1583,16 +1660,68 @@ const testExportToGPU = (testName, dataType) => {
       return;
     }
 
+    const mlTensor = await mlContext.createExportableTensor(
+        {dataType, shape, readable: true}, gpuDevice);
+    mlContext.exportToGPU(mlTensor);
+
+    await promise_rejects_js(t, TypeError, mlContext.readTensor(mlTensor));
+  }, `${testName} / read after export`);
+
+  promise_test(async t => {
+    if (!isExportToGPUSupported) {
+      return;
+    }
+
+    const mlTensorInput1 =
+        await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
+    const mlTensorInput2 =
+        await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
+    const mlTensorOutput1 =
+        await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
+    const mlTensorOutput2 =
+        await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
+    mlContext.exportToGPU(mlTensorInput1);
+
+    assert_throws_js(
+        TypeError,
+        () => mlContext.dispatch(
+            mlGraph, {'lhs': mlTensorInput1, 'rhs': mlTensorInput2},
+            {'output1': mlTensorOutput1, 'output2': mlTensorOutput2}));
+  }, `${testName} / dispatch as input after export`);
+
+  promise_test(async t => {
+    if (!isExportToGPUSupported) {
+      return;
+    }
+
+    const mlTensorInput1 = await mlContext.createExportableTensor(
+        {dataType, shape, writable: true}, gpuDevice);
+    const mlTensorInput2 = await mlContext.createExportableTensor(
+        {dataType, shape, writable: true}, gpuDevice);
+    const mlTensorOutput1 =
+        await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
+    const mlTensorOutput2 =
+        await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
+
+    mlContext.exportToGPU(mlTensorOutput1);
+
+    assert_throws_js(
+        TypeError,
+        () => mlContext.dispatch(
+            mlGraph, {'lhs': mlTensorInput1, 'rhs': mlTensorInput2},
+            {'output1': mlTensorOutput1, 'output2': mlTensorOutput2}));
+  }, `${testName} / dispatch as output after export`);
+
+  promise_test(async t => {
+    if (!isExportToGPUSupported) {
+      return;
+    }
+
     const mlTensor =
         await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
 
-    // Second call rejects because the first export is still pending and multiple
-    // exports aren’t allowed.
-    let export_promise = mlContext.exportToGPU(mlTensor);
-    await promise_rejects_js(t, TypeError, mlContext.exportToGPU(mlTensor));
-
-    let gpuTensorBuffer1 = await export_promise;
-    let gpuTensorBuffer2 = await mlContext.exportToGPU(mlTensor);
+    let gpuTensorBuffer1 = mlContext.exportToGPU(mlTensor);
+    let gpuTensorBuffer2 = mlContext.exportToGPU(mlTensor);
     assert_equals(
         gpuTensorBuffer1, gpuTensorBuffer2, 'Same buffers should be returned.');
   }, `${testName} / export twice`);
@@ -1612,8 +1741,8 @@ const testExportToGPU = (testName, dataType) => {
     let mlTensorOutput =
         await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
 
-    let gpuTensorBufferInput = await mlContext.exportToGPU(mlTensorInput);
-    let gpuTensorBufferOutput = await mlContext.exportToGPU(mlTensorOutput);
+    let gpuTensorBufferInput = mlContext.exportToGPU(mlTensorInput);
+    let gpuTensorBufferOutput = mlContext.exportToGPU(mlTensorOutput);
 
     dispatchGPU(
         gpuDevice, gpuComputePipeline, gpuTensorBufferInput,
@@ -1626,8 +1755,8 @@ const testExportToGPU = (testName, dataType) => {
     const inputData2 = new typedArray(sizeOfShape(shape)).fill(2.0);
     mlContext.writeTensor(mlTensorInput, inputData2);
 
-    gpuTensorBufferInput = await mlContext.exportToGPU(mlTensorInput);
-    gpuTensorBufferOutput = await mlContext.exportToGPU(mlTensorOutput);
+    gpuTensorBufferInput = mlContext.exportToGPU(mlTensorInput);
+    gpuTensorBufferOutput = mlContext.exportToGPU(mlTensorOutput);
 
     dispatchGPU(
         gpuDevice, gpuComputePipeline, gpuTensorBufferInput,
@@ -1642,18 +1771,45 @@ const testExportToGPU = (testName, dataType) => {
       return;
     }
 
+    const mlTensorInput = await mlContext.createExportableTensor(
+        {dataType, shape, writable: true}, gpuDevice);
+    const mlTensorOutput = await mlContext.createExportableTensor(
+        {dataType, shape, readable: true}, gpuDevice);
+
+    for (const value of [1.0, 2.0, 3.0]) {
+      const inputData = new typedArray(sizeOfShape(shape)).fill(value);
+      mlContext.writeTensor(mlTensorInput, inputData);
+
+      const gpuTensorBufferInput = mlContext.exportToGPU(mlTensorInput);
+      const gpuTensorBufferOutput = mlContext.exportToGPU(mlTensorOutput);
+      dispatchGPU(gpuDevice, gpuComputePipeline, gpuTensorBufferInput,
+                  gpuTensorBufferOutput, inputData);
+
+      gpuTensorBufferInput.destroy();
+      gpuTensorBufferOutput.destroy();
+
+      await assert_tensor_data_equals(mlContext, mlTensorOutput,
+                                      inputData.map(x => x + 1));
+    }
+  }, `${testName} / dispatch gpu then read tensor repeatedly`);
+
+  promise_test(async () => {
+    if (!isExportToGPUSupported) {
+      return;
+    }
+
     // Initialize the tensor buffers from WebNN.
     let mlTensorInput = await mlContext.createExportableTensor(
         {dataType, shape, writable: true}, gpuDevice);
 
-    const inputData = new typedArray(sizeOfShape(shape)).fill(1.0);
-    mlContext.writeTensor(mlTensorInput, inputData);
-
     let mlTensorOutput = await mlContext.createExportableTensor(
         {dataType, shape, readable: true}, gpuDevice);
 
-    let gpuTensorBufferInput = await mlContext.exportToGPU(mlTensorInput);
-    let gpuTensorBufferOutput = await mlContext.exportToGPU(mlTensorOutput);
+    const initialInputData = new typedArray(sizeOfShape(shape)).fill(1.0);
+    mlContext.writeTensor(mlTensorInput, initialInputData);
+
+    let gpuTensorBufferInput = mlContext.exportToGPU(mlTensorInput);
+    let gpuTensorBufferOutput = mlContext.exportToGPU(mlTensorOutput);
 
     gpuTensorBufferInput.destroy();
     gpuTensorBufferOutput.destroy();
@@ -1666,9 +1822,24 @@ const testExportToGPU = (testName, dataType) => {
         {
           'output': mlTensorOutput,
         });
+    await assert_tensor_data_equals(mlContext, mlTensorOutput,
+                                    initialInputData.map(x => x + x));
 
-    await assert_tensor_data_equals(
-        mlContext, mlTensorOutput, inputData.map(x => x + 1));
+    for (const value of [2.0, 3.0]) {
+      const inputData = new typedArray(sizeOfShape(shape)).fill(value);
+      mlContext.writeTensor(mlTensorInput, inputData);
+
+      mlContext.dispatch(mlGraph, {
+        'lhs': mlTensorInput,
+        'rhs': mlTensorInput,
+      },
+                         {
+                           'output': mlTensorOutput,
+                         });
+
+      await assert_tensor_data_equals(mlContext, mlTensorOutput,
+                                      inputData.map(x => x + x));
+    }
   }, `${testName} / webnn dispatch only`);
 
   promise_test(async () => {
@@ -1686,8 +1857,8 @@ const testExportToGPU = (testName, dataType) => {
     let mlTensorOutput =
         await mlContext.createExportableTensor({dataType, shape}, gpuDevice);
 
-    let gpuTensorBufferInput = await mlContext.exportToGPU(mlTensorInput);
-    let gpuTensorBufferOutput = await mlContext.exportToGPU(mlTensorOutput);
+    let gpuTensorBufferInput = mlContext.exportToGPU(mlTensorInput);
+    let gpuTensorBufferOutput = mlContext.exportToGPU(mlTensorOutput);
 
     dispatchGPU(
         gpuDevice, gpuComputePipeline, gpuTensorBufferInput,
@@ -1705,8 +1876,8 @@ const testExportToGPU = (testName, dataType) => {
           'output': mlTensorInput,
         });
 
-    gpuTensorBufferInput = await mlContext.exportToGPU(mlTensorInput);
-    gpuTensorBufferOutput = await mlContext.exportToGPU(mlTensorOutput);
+    gpuTensorBufferInput = mlContext.exportToGPU(mlTensorInput);
+    gpuTensorBufferOutput = mlContext.exportToGPU(mlTensorOutput);
 
     dispatchGPU(
         gpuDevice, gpuComputePipeline, gpuTensorBufferInput,
@@ -1730,7 +1901,7 @@ const testExportToGPU = (testName, dataType) => {
     const inputData = new typedArray(sizeOfShape(shape)).fill(1.0);
     anotherMLContext.writeTensor(mlTensor, inputData);
 
-    const gpuTensorBuffer = await anotherMLContext.exportToGPU(mlTensor);
+    const gpuTensorBuffer = anotherMLContext.exportToGPU(mlTensor);
 
     anotherMLContext.destroy();
 
@@ -1742,10 +1913,10 @@ const testExportToGPU = (testName, dataType) => {
       return;
     }
 
-    let anotherGPUAdapter = await navigator.gpu.requestAdapter();
-    let anotherGPUDevice = await anotherGPUAdapter.requestDevice(
-        {requiredFeatures: ['shader-f16']});
+    const anotherGPUAdapter = await navigator.gpu.requestAdapter();
+    const anotherGPUDevice = await anotherGPUAdapter.requestDevice();
     let anotherMLContext = await navigator.ml.createContext(contextOptions);
+    t.add_cleanup(() => anotherMLContext.destroy());
 
     let mlTensor = await anotherMLContext.createExportableTensor(
         {dataType, shape, readable: true, writable: true}, anotherGPUDevice);
@@ -1753,7 +1924,7 @@ const testExportToGPU = (testName, dataType) => {
     const inputData = new typedArray(sizeOfShape(shape)).fill(1.0);
     anotherMLContext.writeTensor(mlTensor, inputData);
 
-    const gpuTensorBuffer = await anotherMLContext.exportToGPU(mlTensor);
+    const gpuTensorBuffer = anotherMLContext.exportToGPU(mlTensor);
 
     anotherGPUDevice.destroy();
 
@@ -1767,10 +1938,10 @@ const testExportToGPU = (testName, dataType) => {
       return;
     }
 
-    let anotherGPUAdapter = await navigator.gpu.requestAdapter();
-    let anotherGPUDevice = await anotherGPUAdapter.requestDevice(
-        {requiredFeatures: ['shader-f16']});
+    const anotherGPUAdapter = await navigator.gpu.requestAdapter();
+    const anotherGPUDevice = await anotherGPUAdapter.requestDevice();
     let anotherMLContext = await navigator.ml.createContext(contextOptions);
+    t.add_cleanup(() => anotherMLContext.destroy());
 
     let mlTensor = await anotherMLContext.createExportableTensor(
         {dataType, shape, readable: true, writable: true}, anotherGPUDevice);
@@ -1779,8 +1950,8 @@ const testExportToGPU = (testName, dataType) => {
 
     anotherGPUDevice.destroy();
 
-    await promise_rejects_dom(
-        t, 'InvalidStateError', anotherMLContext.exportToGPU(mlTensor));
+    assert_throws_dom(
+        'InvalidStateError', () => anotherMLContext.exportToGPU(mlTensor));
   }, `${testName} / destroy device before export`);
 };
 
@@ -1809,8 +1980,12 @@ if (navigator.ml) {
   testReadTensor('read');
   testWriteTensor('write');
   testDispatchTensor('dispatch');
-  testExportToGPU('interop float16', 'float16');
-  testExportToGPU('interop float32', 'float32');
+  testExportToGPU('interop float16 low-power', 'float16', 'low-power');
+  testExportToGPU(
+      'interop float16 high-performance', 'float16', 'high-performance');
+  testExportToGPU('interop float32 low-power', 'float32', 'low-power');
+  testExportToGPU(
+      'interop float32 high-performance', 'float32', 'high-performance');
 } else {
   test(() => assert_implements(navigator.ml, 'missing navigator.ml'));
 }

@@ -21,9 +21,5 @@ interface CSSStyleDeclaration {
                                        optional [LegacyNullToEmptyString] DOMString priority = "");
   [CEReactions, Throws]
   DOMString removeProperty(DOMString property);
-  // readonly attribute CSSRule? parentRule;
-  [CEReactions, SetterThrows]
-           attribute DOMString cssFloat;
+  readonly attribute CSSRule? parentRule;
 };
-
-// Auto-generated in GlobalGen.py: accessors for each CSS property

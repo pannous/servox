@@ -3,13 +3,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use app_units::Au;
-use style::color::AbsoluteColor;
+use euclid::Box2D;
 use style::computed_values::image_rendering::T as ComputedImageRendering;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
 use style::computed_values::transform_style::T as ComputedTransformStyle;
+use style::properties::ComputedValues;
 use style::values::computed::Filter as ComputedFilter;
 use style::values::specified::border::BorderImageRepeatKeyword;
+use style_traits::CSSPixel;
 use webrender_api::{
     FilterOp, ImageRendering, LineStyle, MixBlendMode, RepeatMode, Shadow, TransformStyle, units,
 };
@@ -23,12 +25,12 @@ pub trait ToWebRender {
 
 pub trait FilterToWebRender {
     type Type;
-    fn to_webrender(&self, current_color: &AbsoluteColor) -> Self::Type;
+    fn to_webrender(&self, style: &ComputedValues) -> Self::Type;
 }
 
 impl FilterToWebRender for ComputedFilter {
     type Type = FilterOp;
-    fn to_webrender(&self, current_color: &AbsoluteColor) -> Self::Type {
+    fn to_webrender(&self, style: &ComputedValues) -> Self::Type {
         match *self {
             ComputedFilter::Blur(radius) => FilterOp::Blur(radius.px(), radius.px()),
             ComputedFilter::Brightness(amount) => FilterOp::Brightness(amount.0),
@@ -42,10 +44,11 @@ impl FilterToWebRender for ComputedFilter {
             ComputedFilter::DropShadow(ref shadow) => FilterOp::DropShadow(Shadow {
                 blur_radius: shadow.blur.px(),
                 offset: units::LayoutVector2D::new(shadow.horizontal.px(), shadow.vertical.px()),
-                color: super::rgba(shadow.color.clone().resolve_to_absolute(current_color)),
+                color: super::rgba(style.resolve_color(&shadow.color)),
             }),
-            // Statically check that Url is impossible.
-            ComputedFilter::Url(ref url) => match *url {},
+            // TODO: Support SVG filter references. These are only parsed behind the
+            // `layout.css.filter-urls.enabled` Stylo pref which Servo does not yet enable.
+            ComputedFilter::Url(_) => FilterOp::Identity,
         }
     }
 }
@@ -109,6 +112,13 @@ impl ToWebRender for PhysicalRect<Au> {
     }
 }
 
+impl ToWebRender for Box2D<Au, CSSPixel> {
+    type Type = units::LayoutRect;
+    fn to_webrender(&self) -> Self::Type {
+        units::LayoutRect::new(self.min.to_webrender(), self.max.to_webrender())
+    }
+}
+
 impl ToWebRender for PhysicalSides<Au> {
     type Type = units::LayoutSideOffsets;
     fn to_webrender(&self) -> Self::Type {
@@ -131,7 +141,7 @@ impl ToWebRender for ComputedTextDecorationStyle {
             ComputedTextDecorationStyle::Dotted => LineStyle::Dotted,
             ComputedTextDecorationStyle::Dashed => LineStyle::Dashed,
             ComputedTextDecorationStyle::Wavy => LineStyle::Wavy,
-            ComputedTextDecorationStyle::MozNone => {
+            ComputedTextDecorationStyle::None => {
                 unreachable!("Should never try to draw a moz-none text decoration")
             },
         }

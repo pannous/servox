@@ -4,13 +4,14 @@
 
 // https://www.khronos.org/registry/webgl/specs/latest/1.0/webgl.idl
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::dom::bindings::codegen::Bindings::WebGLActiveInfoBinding::WebGLActiveInfoMethods;
-use crate::dom::bindings::reflector::{Reflector, reflect_dom_object};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
-use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
+use crate::dom::globalscope::GlobalScope;
 
 #[dom_struct]
 pub(crate) struct WebGLActiveInfo {
@@ -18,7 +19,7 @@ pub(crate) struct WebGLActiveInfo {
     size: i32,
     // NOTE: `ty` stands for `type`, which is a reserved keyword
     ty: u32,
-    name: DOMString,
+    name: TracedDOMString,
 }
 
 impl WebGLActiveInfo {
@@ -27,21 +28,21 @@ impl WebGLActiveInfo {
             reflector_: Reflector::new(),
             size,
             ty,
-            name,
+            name: name.traced(),
         }
     }
 
     pub(crate) fn new(
-        window: &Window,
+        cx: &mut JSContext,
+        global: &GlobalScope,
         size: i32,
         ty: u32,
         name: DOMString,
-        can_gc: CanGc,
     ) -> DomRoot<WebGLActiveInfo> {
         reflect_dom_object(
+            cx,
             Box::new(WebGLActiveInfo::new_inherited(size, ty, name)),
-            window,
-            can_gc,
+            global,
         )
     }
 }
@@ -59,6 +60,6 @@ impl WebGLActiveInfoMethods<crate::DomTypeHolder> for WebGLActiveInfo {
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.11.1>
     fn Name(&self) -> DOMString {
-        self.name.clone()
+        self.name.clone().root()
     }
 }

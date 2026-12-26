@@ -2,12 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use ipc_channel::ipc::IpcSender;
+use servo_base::generic_channel::GenericCallback;
 
 use crate::WebView;
 
 pub struct StringRequest {
-    pub(crate) result_sender: IpcSender<Result<String, String>>,
+    pub(crate) result_sender: GenericCallback<Result<String, String>>,
     response_sent: bool,
 }
 
@@ -23,8 +23,8 @@ impl StringRequest {
     }
 }
 
-impl From<IpcSender<Result<String, String>>> for StringRequest {
-    fn from(result_sender: IpcSender<Result<String, String>>) -> Self {
+impl From<GenericCallback<Result<String, String>>> for StringRequest {
+    fn from(result_sender: GenericCallback<Result<String, String>>) -> Self {
         Self {
             result_sender,
             response_sent: false,
@@ -122,10 +122,10 @@ mod clipboard {
     use super::StringRequest;
     use crate::clipboard_delegate::fallback_clipboard;
 
-    /// A shared clipboard for use by the [`DefaultClipboardDelegate`]. This is protected by
-    /// a mutex so that it can only be used by one thread at a time. The `arboard` documentation
-    /// suggests that more than one thread shouldn't try to access the Windows clipboard at a
-    /// time. See <https://docs.rs/arboard/latest/arboard/struct.Clipboard.html>.
+    /// A shared clipboard for use by the [`DefaultClipboardDelegate`](super::DefaultClipboardDelegate).
+    /// This is protected by a mutex so that it can only be used by one thread at a time.
+    /// The `arboard` documentation suggests that more than one thread shouldn't try to access
+    /// the Windows clipboard at a time. See <https://docs.rs/arboard/latest/arboard/struct.Clipboard.html>.
     static SHARED_CLIPBOARD: OnceLock<Option<Mutex<Clipboard>>> = OnceLock::new();
 
     fn with_shared_clipboard<ResultType>(
@@ -158,7 +158,47 @@ mod clipboard {
     }
 }
 
-#[cfg(any(not(feature = "clipboard"), target_os = "android", target_env = "ohos"))]
+#[cfg(all(feature = "clipboard", target_env = "ohos"))]
+mod clipboard {
+    use super::StringRequest;
+    use crate::clipboard_delegate::fallback_clipboard;
+
+    pub(super) fn clear() {
+        if let Err(error) = ohos_pasteboard::clear() {
+            log::warn!(
+                "OHOS pasteboard clear failed ({error}); using in-memory fallback_clipboard"
+            );
+            fallback_clipboard::clear();
+        }
+    }
+
+    pub(super) fn get_text(request: StringRequest) {
+        match ohos_pasteboard::get_text() {
+            Ok(text) => request.success(text),
+            Err(ohos_pasteboard::Error::NoText) => request.success(String::new()),
+            Err(error) => {
+                log::warn!(
+                    "OHOS pasteboard get_text failed ({error}); using in-memory fallback_clipboard"
+                );
+                fallback_clipboard::get_text(request);
+            },
+        }
+    }
+
+    pub(super) fn set_text(new_contents: String) {
+        if let Err(error) = ohos_pasteboard::set_text(&new_contents) {
+            log::warn!(
+                "OHOS pasteboard set_text failed ({error}); using in-memory fallback_clipboard"
+            );
+            fallback_clipboard::set_text(new_contents);
+        }
+    }
+}
+
+#[cfg(any(
+    not(feature = "clipboard"),
+    all(feature = "clipboard", target_os = "android")
+))]
 mod clipboard {
     use super::StringRequest;
     use crate::clipboard_delegate::fallback_clipboard;

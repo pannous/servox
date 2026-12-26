@@ -5,6 +5,7 @@
  * The origin of this IDL file is
  * https://dom.spec.whatwg.org/#documentorshadowroot
  * https://w3c.github.io/webcomponents/spec/shadow/#extensions-to-the-documentorshadowroot-mixin
+ * https://fullscreen.spec.whatwg.org/#api
  */
 
 interface mixin DocumentOrShadowRoot {
@@ -14,10 +15,15 @@ interface mixin DocumentOrShadowRoot {
   // CaretPosition? caretPositionFromPoint (double x, double y);
   readonly attribute Element? activeElement;
   readonly attribute StyleSheetList styleSheets;
+  readonly attribute CustomElementRegistry? customElementRegistry;
 };
 
 partial interface mixin DocumentOrShadowRoot {
-  // TODO(37902): Use ObservableArray Array when available
   [Pref="dom_adoptedstylesheet_enabled", SetterThrows]
-  attribute /* ObservableArray<CSSStyleSheet> */ any adoptedStyleSheets;
+  attribute ObservableArray<CSSStyleSheet> adoptedStyleSheets;
+};
+
+// https://fullscreen.spec.whatwg.org/#api
+partial interface mixin DocumentOrShadowRoot {
+  [LegacyLenientSetter] readonly attribute Element? fullscreenElement;
 };

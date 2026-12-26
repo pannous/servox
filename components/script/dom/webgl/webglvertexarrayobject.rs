@@ -2,17 +2,20 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use canvas_traits::webgl::{ActiveAttribInfo, WebGLResult, WebGLVertexArrayId};
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::cell::Ref;
+use script_bindings::reflector::reflect_dom_object;
+use servo_canvas_traits::webgl::{ActiveAttribInfo, WebGLResult, WebGLVertexArrayId};
 
-use crate::dom::bindings::cell::Ref;
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
-use crate::dom::webgl::vertexarrayobject::{VertexArrayObject, VertexAttribData};
+use crate::dom::webgl::vertexarrayobject::{
+    VertexArrayObject, VertexAttribData, VertexAttribPointerKind,
+};
 use crate::dom::webgl::webglbuffer::WebGLBuffer;
 use crate::dom::webgl::webglobject::WebGLObject;
 use crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext};
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct WebGLVertexArrayObject {
@@ -29,14 +32,14 @@ impl WebGLVertexArrayObject {
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         context: &WebGLRenderingContext,
         id: Option<WebGLVertexArrayId>,
-        can_gc: CanGc,
     ) -> DomRoot<Self> {
         reflect_dom_object(
+            cx,
             Box::new(WebGLVertexArrayObject::new_inherited(context, id)),
             &*context.global(),
-            can_gc,
         )
     }
 
@@ -64,12 +67,16 @@ impl WebGLVertexArrayObject {
         self.array_object.element_array_buffer()
     }
 
-    pub(crate) fn get_vertex_attrib(&self, index: u32) -> Option<Ref<'_, VertexAttribData>> {
-        self.array_object.get_vertex_attrib(index)
+    pub(crate) fn bind_element_array_buffer(
+        &self,
+        context: &WebGLRenderingContext,
+        buffer: Option<&WebGLBuffer>,
+    ) {
+        self.array_object.bind_element_array_buffer(context, buffer);
     }
 
-    pub(crate) fn set_vertex_attrib_type(&self, index: u32, type_: u32) {
-        self.array_object.set_vertex_attrib_type(index, type_);
+    pub(crate) fn get_vertex_attrib(&self, index: u32) -> Option<Ref<'_, VertexAttribData>> {
+        self.array_object.get_vertex_attrib(index)
     }
 
     pub(crate) fn vertex_attrib_pointer(
@@ -77,12 +84,12 @@ impl WebGLVertexArrayObject {
         index: u32,
         size: i32,
         type_: u32,
-        normalized: bool,
         stride: i32,
         offset: i64,
+        kind: VertexAttribPointerKind,
     ) -> WebGLResult<()> {
         self.array_object
-            .vertex_attrib_pointer(index, size, type_, normalized, stride, offset)
+            .vertex_attrib_pointer(index, size, type_, stride, offset, kind)
     }
 
     pub(crate) fn vertex_attrib_divisor(&self, index: u32, value: u32) {

@@ -11,20 +11,18 @@ partial interface Navigator {
    [SameObject, Pref="dom_geolocation_enabled"] readonly attribute Geolocation geolocation;
 };
 
-// FIXME: The errorCallback parameters are currently commented out because they are not yet supported by the codegen,
-// further debugging is needed.
 // https://www.w3.org/TR/geolocation/#geolocation_interface
 [Pref="dom_geolocation_enabled", Exposed=Window]
 interface Geolocation {
   undefined getCurrentPosition (
     PositionCallback successCallback,
-//     optional PositionErrorCallback? errorCallback = null,
+    optional PositionErrorCallback? errorCallback = null,
     optional PositionOptions options = {}
   );
 
   long watchPosition (
     PositionCallback successCallback,
-//     optional PositionErrorCallback? errorCallback = null,
+    optional PositionErrorCallback? errorCallback = null,
     optional PositionOptions options = {}
   );
 

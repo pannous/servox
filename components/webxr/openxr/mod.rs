@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
-use std::{mem, thread};
 
 use euclid::{Point2D, Rect, RigidTransform3D, Rotation3D, Size2D, Transform3D, Vector3D};
 use glow::{self as gl, HasContext, PixelUnpackData};
@@ -17,21 +18,23 @@ use openxr::{
     self, ActionSet, ActiveActionSet, ApplicationInfo, CompositionLayerBase, CompositionLayerFlags,
     CompositionLayerProjection, Entry, EnvironmentBlendMode, ExtensionSet, Extent2Di, FormFactor,
     Fovf, FrameState, FrameStream, FrameWaiter, Graphics, Instance, Passthrough,
-    PassthroughFlagsFB, PassthroughLayer, PassthroughLayerPurposeFB, Posef, Quaternionf,
+    PassthroughFlagsFB, PassthroughLayerFB, PassthroughLayerPurposeFB, Posef, Quaternionf,
     ReferenceSpaceType, SecondaryEndInfo, Session, Space, Swapchain, SwapchainCreateFlags,
     SwapchainCreateInfo, SwapchainUsageFlags, SystemId, Vector3f, Version, ViewConfigurationType,
 };
+use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+use servo_base::generic_channel::GenericCallback;
+use servo_base::id::PainterId;
 use surfman::{
     Context as SurfmanContext, Device as SurfmanDevice, Error as SurfmanError, SurfaceTexture,
 };
-use webxr_api;
 use webxr_api::util::{self, ClipPlanes};
 use webxr_api::{
-    BaseSpace, Capture, ContextId, DeviceAPI, DiscoveryAPI, Display, Error, Event, EventBuffer,
-    Floor, Frame, GLContexts, InputId, InputSource, LayerGrandManager, LayerId, LayerInit,
-    LayerManager, LayerManagerAPI, LeftEye, Native, Quitter, RightEye, SelectKind,
+    self, BaseSpace, Capture, ContextId, DeviceAPI, DiscoveryAPI, Display, Error, Event,
+    EventBuffer, Floor, Frame, GLContexts, InputId, InputSource, LayerGrandManager, LayerId,
+    LayerInit, LayerManager, LayerManagerAPI, LeftEye, Native, Quitter, RightEye, SelectKind,
     Session as WebXrSession, SessionBuilder, SessionInit, SessionMode, SubImage, SubImages, View,
-    ViewerPose, Viewport, Viewports, Views, Visibility, WebXrSender,
+    ViewerPose, Viewport, Viewports, Views, Visibility,
 };
 
 use crate::SurfmanGL;
@@ -42,11 +45,15 @@ use input::OpenXRInput;
 mod graphics;
 mod interaction_profiles;
 use graphics::{GraphicsProvider, GraphicsProviderMethods};
+mod poller;
+use poller::OpenXRDevicePoller;
 
 #[cfg(target_os = "windows")]
 mod graphics_d3d11;
 #[cfg(target_os = "windows")]
 use graphics_d3d11::Backend;
+
+const OPENXR_VERSION: Version = Version::new(1, 0, 36);
 
 const HEIGHT: f32 = 1.4;
 
@@ -165,6 +172,8 @@ impl<Eye> ViewInfo<Eye> {
 pub struct OpenXrDiscovery {
     context_menu_provider: Option<Box<dyn ContextMenuProvider>>,
     app_info: AppInfo,
+    poller: OpenXRDevicePoller,
+    last_device: Option<Option<(u64, String)>>,
 }
 
 impl OpenXrDiscovery {
@@ -175,6 +184,8 @@ impl OpenXrDiscovery {
         Self {
             context_menu_provider,
             app_info,
+            poller: OpenXRDevicePoller::new(),
+            last_device: None,
         }
     }
 }
@@ -213,7 +224,7 @@ fn create_instance(
         application_version: app_info.application_version,
         engine_name: &app_info.engine_name,
         engine_version: app_info.engine_version,
-        api_version: Version::new(1, 0, 36),
+        api_version: OPENXR_VERSION,
     };
 
     let mut exts = ExtensionSet::default();
@@ -291,7 +302,7 @@ impl DiscoveryAPI<SurfmanGL> for OpenXrDiscovery {
                 needs_passthrough,
                 &self.app_info,
             )
-            .map_err(|e| Error::BackendSpecific(e))?;
+            .map_err(Error::BackendSpecific)?;
 
             let mut supported_features = vec!["local-floor".into(), "bounded-floor".into()];
             if instance.supports_hands {
@@ -302,14 +313,22 @@ impl DiscoveryAPI<SurfmanGL> for OpenXrDiscovery {
             }
             let granted_features = init.validate(mode, &supported_features)?;
             let context_menu_provider = self.context_menu_provider.take();
-            xr.spawn(move |grand_manager| {
+            let painter_id = init.painter_id;
+            let session_active = self.poller.session_active.clone();
+            let result = xr.spawn(move |grand_manager| {
                 OpenXrDevice::new(
                     instance,
                     granted_features,
                     context_menu_provider,
                     grand_manager,
+                    painter_id,
+                    session_active,
                 )
-            })
+            });
+            self.poller
+                .session_active
+                .store(result.is_ok(), Ordering::Relaxed);
+            result
         } else {
             Err(Error::NoMatchingDevice)
         }
@@ -322,27 +341,47 @@ impl DiscoveryAPI<SurfmanGL> for OpenXrDiscovery {
         // We'll make a "default" instance here to check the blend modes,
         // then a proper one in request_session with hands/secondary support if needed.
         let needs_passthrough = mode == SessionMode::ImmersiveAR;
-        if let Ok(instance) = create_instance(false, false, needs_passthrough, &self.app_info) {
-            if let Ok(blend_modes) = instance.instance.enumerate_environment_blend_modes(
+        if let Ok(instance) = create_instance(false, false, needs_passthrough, &self.app_info) &&
+            let Ok(blend_modes) = instance.instance.enumerate_environment_blend_modes(
                 instance.system,
                 ViewConfigurationType::PRIMARY_STEREO,
-            ) {
-                if mode == SessionMode::ImmersiveAR {
-                    supports = blend_modes.contains(&EnvironmentBlendMode::ADDITIVE) ||
-                        blend_modes.contains(&EnvironmentBlendMode::ALPHA_BLEND) ||
-                        instance.supports_passthrough;
-                } else if mode == SessionMode::ImmersiveVR {
-                    // Immersive VR sessions are not precluded by non-opaque blending
-                    supports = blend_modes.len() > 0;
-                }
+            )
+        {
+            if mode == SessionMode::ImmersiveAR {
+                supports = blend_modes.contains(&EnvironmentBlendMode::ADDITIVE) ||
+                    blend_modes.contains(&EnvironmentBlendMode::ALPHA_BLEND) ||
+                    instance.supports_passthrough;
+            } else if mode == SessionMode::ImmersiveVR {
+                // Immersive VR sessions are not precluded by non-opaque blending
+                supports = !blend_modes.is_empty();
             }
         }
         supports
+    }
+
+    fn poll_device_changed(&mut self) -> bool {
+        let latest = self.poller.try_recv();
+        let Some(device) = latest else {
+            return false;
+        };
+
+        let changed = match self.last_device {
+            // Don't fire if headset already initially connected, only on change
+            None => false,
+            Some(ref previous) => *previous != device,
+        };
+        self.last_device = Some(device);
+        changed
+    }
+
+    fn set_waker(&mut self, waker: GenericCallback<()>) {
+        self.poller.set_waker(waker);
     }
 }
 
 struct OpenXrDevice {
     session: Arc<Session<Backend>>,
+    session_active: Arc<AtomicBool>,
     instance: Instance,
     events: EventBuffer,
     frame_waiter: FrameWaiter,
@@ -385,7 +424,7 @@ struct OpenXrLayerManager {
     openxr_layers: HashMap<LayerId, OpenXrLayer>,
     clearer: GlClearer,
     _passthrough: Option<Passthrough>,
-    passthrough_layer: Option<PassthroughLayer>,
+    passthrough_layer: Option<PassthroughLayerFB>,
 }
 
 struct OpenXrLayer {
@@ -404,7 +443,7 @@ impl OpenXrLayerManager {
         frame_stream: FrameStream<Backend>,
         should_reverse_winding: bool,
         _passthrough: Option<Passthrough>,
-        passthrough_layer: Option<PassthroughLayer>,
+        passthrough_layer: Option<PassthroughLayerFB>,
     ) -> OpenXrLayerManager {
         let layers = Vec::new();
         let openxr_layers = HashMap::new();
@@ -555,13 +594,14 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
                 .device(context_id)
                 .expect("missing device for context");
             let context = contexts.context(context_id).expect("missing GL context");
-            for surface_texture in mem::replace(&mut layer.surface_textures, vec![]) {
-                if let Some(surface_texture) = surface_texture {
-                    let mut surface = device
-                        .destroy_surface_texture(context, surface_texture)
-                        .unwrap();
-                    device.destroy_surface(context, &mut surface).unwrap();
-                }
+            for surface_texture in std::mem::take(&mut layer.surface_textures)
+                .into_iter()
+                .flatten()
+            {
+                let mut surface = device
+                    .destroy_surface_texture(context, surface_texture)
+                    .unwrap();
+                device.destroy_surface(context, &mut surface).unwrap();
             }
         }
     }
@@ -580,7 +620,7 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
 
         // At this point the frame contents have been rendered, so we can release access to the texture
         // in preparation for displaying it.
-        for (_, openxr_layer) in &mut self.openxr_layers {
+        for openxr_layer in self.openxr_layers.values_mut() {
             if openxr_layer.waited {
                 openxr_layer.swapchain.release_image().map_err(|e| {
                     Error::BackendSpecific(format!("Session::release_image {:?}", e))
@@ -649,7 +689,7 @@ impl LayerManagerAPI<SurfmanGL> for OpenXrLayerManager {
                 ty: CompositionLayerPassthroughFB::TYPE,
                 next: std::ptr::null(),
                 flags: CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA,
-                space: openxr::sys::Space::from_raw(0),
+                space: openxr::sys::Space::default(),
                 layer_handle: *passthrough_layer.inner(),
             };
             let passthrough_base = &clp as *const _ as *const CompositionLayerBase<Backend>;
@@ -821,6 +861,8 @@ impl OpenXrDevice {
         granted_features: Vec<String>,
         context_menu_provider: Option<Box<dyn ContextMenuProvider>>,
         grand_manager: LayerGrandManager<SurfmanGL>,
+        painter_id: PainterId,
+        session_active: Arc<AtomicBool>,
     ) -> Result<OpenXrDevice, Error> {
         let CreatedInstance {
             instance,
@@ -840,9 +882,12 @@ impl OpenXrDevice {
         let shared_data_clone = shared_data.clone();
         let mut data = shared_data.lock().unwrap();
 
-        let layer_manager = grand_manager.create_layer_manager(move |_| {
+        let layer_manager = grand_manager.create_layer_manager(move |contexts| {
+            let device = contexts
+                .device_for_painter(painter_id)
+                .ok_or(Error::NoMatchingDevice)?;
             let (session, frame_waiter, frame_stream) =
-                GraphicsProvider::create_session(&instance_clone, system)?;
+                GraphicsProvider::create_session(&instance_clone, system, &device)?;
             let (passthrough, passthrough_layer) = if supports_passthrough {
                 let flags = PassthroughFlagsFB::IS_RUNNING_AT_CREATION;
                 let purpose = PassthroughLayerPurposeFB::RECONSTRUCTION;
@@ -955,7 +1000,7 @@ impl OpenXrDevice {
                         e
                     ))
                 })?
-                .get(0)
+                .first()
                 .expect(
                     "Session::enumerate_view_configuration_views() returned no secondary views",
                 );
@@ -1031,6 +1076,7 @@ impl OpenXrDevice {
             instance,
             events: Default::default(),
             session,
+            session_active,
             frame_waiter,
             viewer_space,
             clip_planes: Default::default(),
@@ -1417,7 +1463,7 @@ impl DeviceAPI for OpenXrDevice {
         ]
     }
 
-    fn set_event_dest(&mut self, dest: WebXrSender<Event>) {
+    fn set_event_dest(&mut self, dest: ProfileGenericCallback<Event>) {
         self.events.upgrade(dest)
     }
 
@@ -1432,21 +1478,16 @@ impl DeviceAPI for OpenXrDevice {
                     break;
                 },
             };
-            match event {
-                Some(openxr::Event::SessionStateChanged(session_change)) => {
-                    match session_change.state() {
-                        openxr::SessionState::EXITING => {
-                            break;
-                        },
-                        openxr::SessionState::STOPPING => {
-                            if let Err(e) = self.session.end() {
-                                error!("Session failed to end while STOPPING: {:?}", e);
-                            }
-                        },
-                        _ => (),
-                    }
-                },
-                _ => (),
+            if let Some(openxr::Event::SessionStateChanged(session_change)) = event {
+                match session_change.state() {
+                    openxr::SessionState::EXITING => break,
+                    openxr::SessionState::STOPPING => {
+                        if let Err(e) = self.session.end() {
+                            error!("Session failed to end while STOPPING: {:?}", e);
+                        }
+                    },
+                    _ => (),
+                }
             }
             thread::sleep(Duration::from_millis(30));
         }
@@ -1454,6 +1495,7 @@ impl DeviceAPI for OpenXrDevice {
         // We clear this data to remove the outstanding reference to XrSpace,
         // which keeps other OpenXR objects alive.
         *self.shared_data.lock().unwrap() = None;
+        self.session_active.store(false, Ordering::Relaxed);
     }
 
     fn set_quitter(&mut self, _: Quitter) {

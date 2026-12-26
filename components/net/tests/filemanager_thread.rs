@@ -5,34 +5,35 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use base::Epoch;
-use base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
-use base::threadpool::ThreadPool;
+use bytes::BytesMut;
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FilePickerRequest, FilterPattern,
+    EmbedderControlId, EmbedderControlResponse, FilePickerRequest, FilterPattern,
 };
-use ipc_channel::ipc;
+use net::async_runtime::init_async_runtime;
+use net::embedder::NetToEmbedderMsg;
 use net::filemanager_thread::FileManager;
-use net_traits::blob_url_store::BlobURLStoreError;
+use net_traits::blob_url_store::{BlobTokenCommunicator, BlobURLStoreError};
 use net_traits::filemanager_thread::{
     FileManagerThreadError, FileManagerThreadMsg, ReadFileProgress,
 };
+use profile_traits::generic_callback::GenericCallback;
+use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+use servo_base::{Epoch, generic_channel};
 use servo_config::prefs::Preferences;
+use servo_url::ServoUrl;
 
-use crate::create_embedder_proxy_and_receiver;
+use crate::create_generic_embedder_proxy_and_receiver;
 
 #[test]
 fn test_filemanager() {
+    let _runtime = init_async_runtime();
     let mut preferences = Preferences::default();
     preferences.dom_testing_html_input_element_select_files_enabled = true;
     servo_config::prefs::set(preferences);
 
-    let pool = ThreadPool::new(1, "CoreResourceTestPool".to_string());
-    let pool_handle = Arc::new(pool);
-    let (embedder_proxy, embedder_receiver) = create_embedder_proxy_and_receiver();
-    let filemanager = FileManager::new(embedder_proxy, Arc::downgrade(&pool_handle));
+    let (embedder_proxy, embedder_receiver) = create_generic_embedder_proxy_and_receiver();
+    let filemanager = FileManager::new(embedder_proxy, BlobTokenCommunicator::stub_for_testing());
 
     // Try to open a dummy file "components/net/tests/test.jpeg" in tree
     let mut handler = File::open("tests/test.jpeg").expect("test.jpeg is stolen");
@@ -42,11 +43,15 @@ fn test_filemanager() {
         .read_to_end(&mut test_file_content)
         .expect("Read components/net/tests/test.jpeg error");
 
-    let origin = "test.com".to_string();
+    let origin = ServoUrl::parse("http://test.com").unwrap().origin();
 
     {
         // Try to select a dummy file "components/net/tests/test.jpeg"
-        let (result_sender, result_receiver) = ipc::channel().unwrap();
+        let (result_sender, result_receiver) = crossbeam_channel::unbounded();
+        let callback = profile_traits::generic_callback::GenericCallback::new(move |msg| {
+            result_sender.send(msg.unwrap()).unwrap();
+        })
+        .unwrap();
         let control_id = EmbedderControlId {
             webview_id: TEST_WEBVIEW_ID,
             pipeline_id: TEST_PIPELINE_ID,
@@ -58,11 +63,12 @@ fn test_filemanager() {
             filter_patterns: vec![FilterPattern(".txt".to_string())],
             allow_select_multiple: false,
             accept_current_paths_for_testing: true,
+            select_directory: false,
         };
         filemanager.handle(FileManagerThreadMsg::SelectFiles(
             control_id,
             file_picker_request,
-            result_sender,
+            callback,
         ));
 
         loop {
@@ -70,7 +76,7 @@ fn test_filemanager() {
                 .recv()
                 .expect("Should always read message properly");
             match message {
-                EmbedderMsg::SelectFiles(_, file_picker_request, response_sender) => {
+                NetToEmbedderMsg::SelectFiles(_, file_picker_request, response_sender) => {
                     let _ = response_sender.send(Some(file_picker_request.current_paths));
                     break;
                 },
@@ -94,7 +100,8 @@ fn test_filemanager() {
 
         // Test by reading, expecting same content
         {
-            let (tx2, rx2) = ipc::channel().unwrap();
+            let (tx2, rx2) =
+                GenericCallback::new_blocking(profile_traits::time::ProfilerChan(None)).unwrap();
             filemanager.handle(FileManagerThreadMsg::ReadFile(
                 tx2,
                 selected.id.clone(),
@@ -106,7 +113,9 @@ fn test_filemanager() {
             if let ReadFileProgress::Meta(blob_buf) =
                 msg.expect("File manager reading failure is unexpected")
             {
-                let mut bytes = blob_buf.bytes;
+                let in_bytes = blob_buf.bytes;
+                let mut bytes = BytesMut::new();
+                bytes.extend_from_slice(&in_bytes);
 
                 loop {
                     match rx2
@@ -117,8 +126,8 @@ fn test_filemanager() {
                         ReadFileProgress::Meta(_) => {
                             panic!("Invalid FileManager reply");
                         },
-                        ReadFileProgress::Partial(mut bytes_in) => {
-                            bytes.append(&mut bytes_in);
+                        ReadFileProgress::Partial(bytes_in) => {
+                            bytes.extend_from_slice(&bytes_in);
                         },
                         ReadFileProgress::EOF => {
                             break;
@@ -134,20 +143,20 @@ fn test_filemanager() {
 
         // Delete the id
         {
-            let (tx2, rx2) = ipc::channel().unwrap();
+            let (tx2, rx2) = generic_channel::channel().unwrap();
             filemanager.handle(FileManagerThreadMsg::DecRef(
                 selected.id.clone(),
                 origin.clone(),
                 tx2,
             ));
 
-            let ret = rx2.recv().expect("Broken channel");
-            assert!(ret.is_ok(), "DecRef is not okay");
+            assert!(rx2.recv().is_ok(), "DecRef is not okay");
         }
 
         // Test by reading again, expecting read error because we invalidated the id
         {
-            let (tx2, rx2) = ipc::channel().unwrap();
+            let (tx2, rx2) =
+                GenericCallback::new_blocking(profile_traits::time::ProfilerChan(None)).unwrap();
             filemanager.handle(FileManagerThreadMsg::ReadFile(
                 tx2,
                 selected.id.clone(),

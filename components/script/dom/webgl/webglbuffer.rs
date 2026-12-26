@@ -4,20 +4,24 @@
 
 // https://www.khronos.org/registry/webgl/specs/latest/1.0/webgl.idl
 use std::cell::Cell;
+use std::rc::Rc;
 
-use canvas_traits::webgl::{WebGLBufferId, WebGLCommand, WebGLError, WebGLResult, webgl_channel};
 use dom_struct::dom_struct;
-use ipc_channel::ipc;
+use js::context::JSContext;
+use script_bindings::reflector::{DomObject, reflect_weak_referenceable_dom_object};
 use script_bindings::weakref::WeakRef;
+use servo_base::generic_channel;
+use servo_canvas_traits::webgl::{
+    WebGLBufferId, WebGLCommand, WebGLError, WebGLResult, webgl_channel,
+};
 
 use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants;
 use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGLRenderingContextConstants;
-use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::webgl::webglobject::WebGLObject;
 use crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext};
-use crate::script_runtime::CanGc;
+use crate::script_bindings::inheritance::Castable;
 
 fn target_is_copy_buffer(target: u32) -> bool {
     target == WebGL2RenderingContextConstants::COPY_READ_BUFFER ||
@@ -134,26 +138,26 @@ impl WebGLBuffer {
     }
 
     pub(crate) fn maybe_new(
+        cx: &mut JSContext,
         context: &WebGLRenderingContext,
-        can_gc: CanGc,
     ) -> Option<DomRoot<Self>> {
         let (sender, receiver) = webgl_channel().unwrap();
         context.send_command(WebGLCommand::CreateBuffer(sender));
         receiver
             .recv()
             .unwrap()
-            .map(|id| WebGLBuffer::new(context, id, can_gc))
+            .map(|id| WebGLBuffer::new(cx, context, id))
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         context: &WebGLRenderingContext,
         id: WebGLBufferId,
-        can_gc: CanGc,
     ) -> DomRoot<Self> {
-        reflect_dom_object(
-            Box::new(WebGLBuffer::new_inherited(context, id)),
+        reflect_weak_referenceable_dom_object(
+            cx,
+            Rc::new(WebGLBuffer::new_inherited(context, id)),
             &*context.global(),
-            can_gc,
         )
     }
 }
@@ -164,6 +168,32 @@ impl WebGLBuffer {
     }
 
     pub(crate) fn buffer_data(&self, target: u32, data: &[u8], usage: u32) -> WebGLResult<()> {
+        self.buffer_data_with(
+            target,
+            generic_channel::GenericSharedMemory::from_bytes(data),
+            usage,
+        )
+    }
+
+    pub(crate) fn buffer_data_zeroed(
+        &self,
+        target: u32,
+        size: usize,
+        usage: u32,
+    ) -> WebGLResult<()> {
+        self.buffer_data_with(
+            target,
+            generic_channel::GenericSharedMemory::from_byte(0, size),
+            usage,
+        )
+    }
+
+    fn buffer_data_with(
+        &self,
+        target: u32,
+        buffer: generic_channel::GenericSharedMemory,
+        usage: u32,
+    ) -> WebGLResult<()> {
         match usage {
             WebGLRenderingContextConstants::STREAM_DRAW |
             WebGLRenderingContextConstants::STATIC_DRAW |
@@ -177,12 +207,14 @@ impl WebGLBuffer {
             _ => return Err(WebGLError::InvalidEnum),
         }
 
-        self.capacity.set(data.len());
+        self.capacity.set(buffer.len());
+        self.reflector()
+            .update_memory_size(self, self.capacity.get());
         self.usage.set(usage);
-        let (sender, receiver) = ipc::bytes_channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         self.upcast()
             .send_command(WebGLCommand::BufferData(target, receiver, usage));
-        sender.send(data).unwrap();
+        sender.send(buffer).unwrap();
         Ok(())
     }
 
@@ -220,12 +252,11 @@ impl WebGLBuffer {
 
     /// <https://registry.khronos.org/webgl/specs/latest/2.0/#5.1>
     fn can_bind_to(&self, new_target: u32) -> bool {
-        if let Some(current_target) = self.target.get() {
-            if [current_target, new_target]
+        if let Some(current_target) = self.target.get() &&
+            [current_target, new_target]
                 .contains(&WebGLRenderingContextConstants::ELEMENT_ARRAY_BUFFER)
-            {
-                return target_is_copy_buffer(new_target) || new_target == current_target;
-            }
+        {
+            return target_is_copy_buffer(new_target) || new_target == current_target;
         }
         true
     }

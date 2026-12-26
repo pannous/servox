@@ -4,10 +4,12 @@
 
 use rustc_hir::{self as hir, intravisit as visit, AmbigArg, ExprKind};
 use rustc_lint::{LateContext, LateLintPass, Lint, LintContext, LintPass, LintStore};
-use rustc_middle::ty;
+use rustc_macros::Diagnostic;
+use rustc_middle::ty::{self, Ty};
 use rustc_session::declare_tool_lint;
 use rustc_span::def_id::{DefId, LocalDefId};
 use rustc_span::symbol::{sym, Symbol};
+use rustc_type_ir::AliasTy;
 
 use crate::common::{in_derive_expn, match_def_path};
 use crate::symbols;
@@ -21,7 +23,9 @@ declare_tool_lint! {
 pub fn register(lint_store: &mut LintStore) {
     let symbols = Symbols::new();
     lint_store.register_lints(&[UNROOTED_MUST_ROOT]);
-    lint_store.register_late_pass(move |_| Box::new(UnrootedPass::new(symbols.clone())));
+    lint_store.register_late_lint_pass(Box::new(move |_| {
+        Box::new(UnrootedPass::new(symbols.clone()))
+    }));
 }
 
 /// Lint for ensuring safe usage of unrooted pointers
@@ -32,7 +36,7 @@ pub fn register(lint_store: &mut LintStore) {
 /// "Incorrect" usage includes:
 ///
 ///  - Not being used in a struct/enum field which is not `#[crown::unrooted_must_root_lint::must_root]` itself
-///  - Not being used as an argument to a function (Except onces named `new` and `new_inherited`)
+///  - Being used as a function argument.
 ///  - Not being bound locally in a `let` statement, assignment, `for` loop, or `match` statement.
 ///
 /// This helps catch most situations where pointers like `JS<T>` are used in a way that they can be invalidated by a
@@ -70,19 +74,27 @@ fn associated_type_has_attr<'tcx>(
         };
         match t.kind() {
             ty::Adt(did, _substs) => {
-                return cx.tcx.has_attrs_with_path(
-                    did.did(),
-                    &[sym.crown, sym.unrooted_must_root_lint, attr],
-                );
+                return cx
+                    .tcx
+                    .get_attrs_by_path(did.did(), &[sym.crown, sym.unrooted_must_root_lint, attr])
+                    .next()
+                    .is_some();
             },
             ty::Alias(
-                ty::AliasTyKind::Projection | ty::AliasTyKind::Inherent | ty::AliasTyKind::Free,
-                ty,
+                _,
+                AliasTy {
+                    kind:
+                        ty::AliasTyKind::Projection { def_id } |
+                        ty::AliasTyKind::Inherent { def_id } |
+                        ty::AliasTyKind::Free { def_id },
+                    ..
+                },
             ) => {
-                return cx.tcx.has_attrs_with_path(
-                    ty.def_id,
-                    &[sym.crown, sym.unrooted_must_root_lint, attr],
-                )
+                return cx
+                    .tcx
+                    .get_attrs_by_path(*def_id, &[sym.crown, sym.unrooted_must_root_lint, attr])
+                    .next()
+                    .is_some();
             },
             _ => {},
         }
@@ -97,6 +109,41 @@ fn is_unrooted_ty<'tcx>(
     ty: ty::Ty<'tcx>,
     in_new_function: bool,
 ) -> bool {
+    let ptr_like_paths: &[&[Symbol]] = &[
+        &[sym.alloc, sym.rc, sym.Weak],
+        &[sym::core, sym.cell, sym.Ref],
+        &[sym::core, sym.cell, sym.RefMut],
+        &[sym.atomic_refcell, sym.AtomicRef],
+        &[sym.atomic_refcell, sym.AtomicRefMut],
+        &[sym::core, sym::slice, sym::iter, sym.Iter],
+        &[sym::core, sym::slice, sym::iter, sym.IterMut],
+        &[sym::std, sym.collections, sym.hash, sym.map, sym.Entry],
+        &[
+            sym::std,
+            sym.collections,
+            sym.hash,
+            sym.map,
+            sym.OccupiedEntry,
+        ],
+        &[
+            sym::std,
+            sym.collections,
+            sym.hash,
+            sym.map,
+            sym.VacantEntry,
+        ],
+        &[sym::std, sym.collections, sym.hash, sym.map, sym.Iter],
+        &[sym::std, sym.collections, sym.hash, sym.map, sym.Values],
+        &[sym::std, sym.collections, sym.hash, sym.set, sym.Iter],
+        &[
+            sym::alloc,
+            sym.collections,
+            sym.vec_deque,
+            sym.iter,
+            sym.Iter,
+        ],
+    ];
+
     let mut ret = false;
     let mut walker = ty.walk();
     while let Some(generic_arg) = walker.next() {
@@ -109,7 +156,9 @@ fn is_unrooted_ty<'tcx>(
         };
         let has_attr = |did, name| {
             cx.tcx
-                .has_attrs_with_path(did, &[sym.crown, sym.unrooted_must_root_lint, name])
+                .get_attrs_by_path(did, &[sym.crown, sym.unrooted_must_root_lint, name])
+                .next()
+                .is_some()
         };
         let recur_into_subtree = match t.kind() {
             ty::Adt(did, substs) => {
@@ -124,60 +173,20 @@ fn is_unrooted_ty<'tcx>(
                     match inner.kind() {
                         ty::Adt(did, _) => !has_attr(did.did(), sym.allow_unrooted_in_rc),
                         ty::Alias(
-                            ty::AliasTyKind::Projection |
-                            ty::AliasTyKind::Inherent |
-                            ty::AliasTyKind::Free,
-                            ty,
-                        ) => !has_attr(ty.def_id, sym.allow_unrooted_in_rc),
+                            _,
+                            AliasTy {
+                                kind:
+                                    ty::AliasTyKind::Projection { def_id } |
+                                    ty::AliasTyKind::Inherent { def_id } |
+                                    ty::AliasTyKind::Free { def_id },
+                                ..
+                            },
+                        ) => !has_attr(*def_id, sym.allow_unrooted_in_rc),
                         _ => true,
                     }
-                } else if match_def_path(cx, did.did(), &[sym::core, sym.cell, sym.Ref]) ||
-                    match_def_path(cx, did.did(), &[sym::core, sym.cell, sym.RefMut]) ||
-                    match_def_path(cx, did.did(), &[sym::core, sym::slice, sym::iter, sym.Iter]) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[sym::core, sym::slice, sym::iter, sym.IterMut],
-                    ) ||
-                    match_def_path(cx, did.did(), &[sym.accountable_refcell, sym.Ref]) ||
-                    match_def_path(cx, did.did(), &[sym.accountable_refcell, sym.RefMut]) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[sym::std, sym.collections, sym.hash, sym.map, sym.Entry],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[
-                            sym::std,
-                            sym.collections,
-                            sym.hash,
-                            sym.map,
-                            sym.OccupiedEntry,
-                        ],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[
-                            sym::std,
-                            sym.collections,
-                            sym.hash,
-                            sym.map,
-                            sym.VacantEntry,
-                        ],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[sym::std, sym.collections, sym.hash, sym.map, sym.Iter],
-                    ) ||
-                    match_def_path(
-                        cx,
-                        did.did(),
-                        &[sym::std, sym.collections, sym.hash, sym.set, sym.Iter],
-                    )
+                } else if ptr_like_paths
+                    .iter()
+                    .any(|path| match_def_path(cx, did.did(), path))
                 {
                     // Structures which are semantically similar to an &ptr.
                     false
@@ -192,21 +201,25 @@ fn is_unrooted_ty<'tcx>(
             ty::RawPtr(..) => false, // don't recurse down *ptrs
             ty::FnDef(..) | ty::FnPtr(..) => false,
             ty::Alias(
-                kind @ ty::AliasTyKind::Projection |
-                kind @ ty::AliasTyKind::Inherent |
-                kind @ ty::AliasTyKind::Free,
-                ty,
+                _,
+                alias_ty @ AliasTy {
+                    kind:
+                        ty::AliasTyKind::Projection { def_id } |
+                        ty::AliasTyKind::Inherent { def_id } |
+                        ty::AliasTyKind::Free { def_id },
+                    ..
+                },
             ) => {
-                if has_attr(ty.def_id, sym.must_root) {
+                if has_attr(*def_id, sym.must_root) {
                     ret = true;
                     false
-                } else if has_attr(ty.def_id, sym.allow_unrooted_interior) {
+                } else if has_attr(*def_id, sym.allow_unrooted_interior) {
                     false
                 } else {
                     // If this is a projection (i.e. Self::FOO), recursing will
                     // make us consider Self, which is overly conservative for
                     // this analysys.
-                    *kind != ty::AliasTyKind::Projection
+                    !matches!(alias_ty.kind, ty::AliasTyKind::Projection { .. })
                 }
             },
             _ => true,
@@ -228,16 +241,60 @@ impl LintPass for UnrootedPass {
     }
 }
 
+// TODO: Produce better error messages with spanned suggestions.
+#[derive(Diagnostic)]
+#[diag(
+    "type must be rooted, use #[crown::unrooted_must_root_lint::must_root] on the struct/enum definition to propagate"
+)]
+struct TypeMustBeRootedOnStructDiagnostic;
+
+#[derive(Diagnostic)]
+#[diag(
+    "type trait declaration must be marked with #[crown::unrooted_must_root_lint::must_root] to allow binding must_root types in associated types"
+)]
+struct TypeTraitMustBeMarkedDiagnostic;
+
+#[derive(Diagnostic)]
+#[diag(
+    "mismatched use of #[crown::unrooted_must_root_lint::must_root] between associated type declaration and impl definition"
+)]
+struct MismatchedMustRootDiagnostic;
+
+#[derive(Diagnostic)]
+#[diag(
+    "mismatched use of #[crown::unrooted_must_root_lint::allow_unrooted_interior] between associated type declaration and impl definition"
+)]
+struct MismatchedAllowUnrootedInteriorDiagnostic;
+
+#[derive(Diagnostic)]
+#[diag(
+    "mismatched use of #[crown::unrooted_must_root_lint::allow_unrooted_interior_in_rc] between associated type declaration and impl definition"
+)]
+struct MismatchedAllowUnrootedInRcDiagnostic;
+
+#[derive(Diagnostic)]
+#[diag("type must be rooted")]
+struct TypeMustBeRootedDiagnostic;
+
+#[derive(Diagnostic)]
+#[diag("expression of type {$ty} must be rooted")]
+struct ExprMustBeRootedDiagnostic<'a> {
+    ty: Ty<'a>,
+}
+
 impl<'tcx> LateLintPass<'tcx> for UnrootedPass {
     /// All structs containing #[crown::unrooted_must_root_lint::must_root] types
     /// must be #[crown::unrooted_must_root_lint::must_root] themselves
     fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx hir::Item) {
         let sym = &self.symbols;
         let has_attr = |symbol| {
-            cx.tcx.has_attrs_with_path(
-                item.hir_id().expect_owner(),
-                &[sym.crown, sym.unrooted_must_root_lint, symbol],
-            )
+            cx.tcx
+                .get_attrs_by_path(
+                    item.hir_id().expect_owner().to_def_id(),
+                    &[sym.crown, sym.unrooted_must_root_lint, symbol],
+                )
+                .next()
+                .is_some()
         };
         if has_attr(sym.must_root) || has_attr(sym.allow_unrooted_interior) {
             return;
@@ -246,13 +303,11 @@ impl<'tcx> LateLintPass<'tcx> for UnrootedPass {
             for field in variant_data.fields() {
                 let field_type = cx.tcx.type_of(field.def_id);
                 if is_unrooted_ty(&self.symbols, cx, field_type.skip_binder(), false) {
-                    cx.lint(UNROOTED_MUST_ROOT, |lint| {
-                          lint.primary_message(
-                              "Type must be rooted, use #[crown::unrooted_must_root_lint::must_root] \
-                               on the struct definition to propagate."
-                              );
-                          lint.span(field.span);
-                      })
+                    cx.emit_span_lint(
+                        UNROOTED_MUST_ROOT,
+                        field.span,
+                        TypeMustBeRootedOnStructDiagnostic,
+                    );
                 }
             }
         }
@@ -264,24 +319,26 @@ impl<'tcx> LateLintPass<'tcx> for UnrootedPass {
         let parent = cx.tcx.hir_get_parent_item(var.hir_id).def_id;
         let parent_item = cx.tcx.hir_expect_item(parent);
         let sym = &self.symbols;
-        if !cx.tcx.has_attrs_with_path(
-            parent_item.hir_id().expect_owner(),
-            &[sym.crown, sym.unrooted_must_root_lint, sym.must_root],
-        ) {
-            #[allow(clippy::single_match)]
+        if !cx
+            .tcx
+            .get_attrs_by_path(
+                parent_item.hir_id().expect_owner().to_def_id(),
+                &[sym.crown, sym.unrooted_must_root_lint, sym.must_root],
+            )
+            .next()
+            .is_some()
+        {
+            #[expect(clippy::single_match)]
             match var.data {
                 hir::VariantData::Tuple(fields, ..) => {
                     for field in fields {
                         let field_type = cx.tcx.type_of(field.def_id);
                         if is_unrooted_ty(&self.symbols, cx, field_type.skip_binder(), false) {
-                            cx.lint(UNROOTED_MUST_ROOT, |lint| {
-                                lint.primary_message(
-                                    "Type must be rooted, \
-                                      use #[crown::unrooted_must_root_lint::must_root] \
-                                      on the enum definition to propagate.",
-                                );
-                                lint.span(field.ty.span);
-                            })
+                            cx.emit_span_lint(
+                                UNROOTED_MUST_ROOT,
+                                field.ty.span,
+                                TypeMustBeRootedOnStructDiagnostic,
+                            );
                         }
                     }
                 },
@@ -303,7 +360,9 @@ impl<'tcx> LateLintPass<'tcx> for UnrootedPass {
         let sym = &self.symbols;
         let has_attr = |did, name| {
             cx.tcx
-                .has_attrs_with_path(did, &[sym.crown, sym.unrooted_must_root_lint, name])
+                .get_attrs_by_path(did, &[sym.crown, sym.unrooted_must_root_lint, name])
+                .next()
+                .is_some()
         };
 
         let def_id: DefId = trait_item.hir_id().expect_owner().into();
@@ -323,7 +382,7 @@ impl<'tcx> LateLintPass<'tcx> for UnrootedPass {
             for impl_def_id in impl_def_ids {
                 let type_impl = cx
                     .tcx
-                    .associated_items(impl_def_id)
+                    .associated_items(*impl_def_id)
                     .find_by_ident_and_kind(cx.tcx, trait_item.ident, ty::AssocTag::Type, trait_id)
                     .unwrap();
 
@@ -337,46 +396,34 @@ impl<'tcx> LateLintPass<'tcx> for UnrootedPass {
 
                 if impl_ty_must_root != must_root_present {
                     if !must_root_present && impl_ty_must_root {
-                        cx.lint(UNROOTED_MUST_ROOT, |lint| {
-                            lint.primary_message(
-                                "Type trait declaration must be marked with \
-                                 #[crown::unrooted_must_root_lint::must_root] \
-                                 to allow binding must_root types in associated types.",
-                            );
-                            lint.span(trait_item.span);
-                        });
+                        cx.emit_span_lint(
+                            UNROOTED_MUST_ROOT,
+                            trait_item.span,
+                            TypeTraitMustBeMarkedDiagnostic,
+                        );
                     } else {
-                        cx.lint(UNROOTED_MUST_ROOT, |lint| {
-                            lint.primary_message(
-                                "Mismatched use of \
-                                 #[crown::unrooted_must_root_lint::must_root] \
-                                 between associated type declaration and impl definition.",
-                            );
-                            lint.span(trait_item.span);
-                        });
+                        cx.emit_span_lint(
+                            UNROOTED_MUST_ROOT,
+                            trait_item.span,
+                            MismatchedMustRootDiagnostic,
+                        );
                     }
                 }
 
                 if impl_ty_allow_unrooted != allow_unrooted_interior_present {
-                    cx.lint(UNROOTED_MUST_ROOT, |lint| {
-                        lint.primary_message(
-                            "Mismatched use of \
-                             #[crown::unrooted_must_root_lint::allow_unrooted_interior] \
-                             between associated type declaration and impl definition.",
-                        );
-                        lint.span(trait_item.span);
-                    });
+                    cx.emit_span_lint(
+                        UNROOTED_MUST_ROOT,
+                        trait_item.span,
+                        MismatchedAllowUnrootedInteriorDiagnostic,
+                    );
                 }
 
                 if impl_ty_allow_rc != allow_unrooted_in_rc_present {
-                    cx.lint(UNROOTED_MUST_ROOT, |lint| {
-                        lint.primary_message(
-                            "Mismatched use of \
-                             #[crown::unrooted_must_root_lint::allow_unrooted_interior_in_rc] \
-                             between associated type declaration and impl definition.",
-                        );
-                        lint.span(trait_item.span);
-                    });
+                    cx.emit_span_lint(
+                        UNROOTED_MUST_ROOT,
+                        trait_item.span,
+                        MismatchedAllowUnrootedInRcDiagnostic,
+                    );
                 }
             }
         }
@@ -407,20 +454,8 @@ impl<'tcx> LateLintPass<'tcx> for UnrootedPass {
 
             for (arg, ty) in decl.inputs.iter().zip(sig.inputs().skip_binder().iter()) {
                 if is_unrooted_ty(&self.symbols, cx, *ty, in_new_function) {
-                    cx.lint(UNROOTED_MUST_ROOT, |lint| {
-                        lint.primary_message("Type must be rooted.");
-                        lint.span(arg.span);
-                    })
+                    cx.emit_span_lint(UNROOTED_MUST_ROOT, arg.span, TypeMustBeRootedDiagnostic)
                 }
-            }
-
-            if !in_new_function &&
-                is_unrooted_ty(&self.symbols, cx, sig.output().skip_binder(), false)
-            {
-                cx.lint(UNROOTED_MUST_ROOT, |lint| {
-                    lint.primary_message("Type must be rooted.");
-                    lint.span(decl.output.span());
-                })
             }
         }
 
@@ -455,10 +490,11 @@ impl<'a, 'tcx> visit::Visitor<'tcx> for FnDefVisitor<'a, 'tcx> {
         let require_rooted = |cx: &LateContext, in_new_function: bool, subexpr: &hir::Expr| {
             let ty = cx.typeck_results().expr_ty(subexpr);
             if is_unrooted_ty(self.symbols, cx, ty, in_new_function) {
-                cx.lint(UNROOTED_MUST_ROOT, |lint| {
-                    lint.primary_message(format!("Expression of type {:?} must be rooted.", ty));
-                    lint.span(subexpr.span);
-                })
+                cx.emit_span_lint(
+                    UNROOTED_MUST_ROOT,
+                    subexpr.span,
+                    ExprMustBeRootedDiagnostic { ty },
+                );
             }
         };
 
@@ -496,13 +532,11 @@ impl<'a, 'tcx> visit::Visitor<'tcx> for FnDefVisitor<'a, 'tcx> {
             hir::PatKind::Binding(hir::BindingMode::MUT, ..) => {
                 let ty = cx.typeck_results().pat_ty(pat);
                 if is_unrooted_ty(self.symbols, cx, ty, self.in_new_function) {
-                    cx.lint(UNROOTED_MUST_ROOT, |lint| {
-                        lint.primary_message(format!(
-                            "Expression of type {:?} must be rooted.",
-                            ty
-                        ));
-                        lint.span(pat.span);
-                    })
+                    cx.emit_span_lint(
+                        UNROOTED_MUST_ROOT,
+                        pat.span,
+                        ExprMustBeRootedDiagnostic { ty },
+                    );
                 }
             },
             _ => {},
@@ -523,16 +557,22 @@ symbols! {
     alloc
     rc
     Rc
+    Weak
     cell
-    accountable_refcell
     Ref
     RefMut
+    atomic_refcell
+    AtomicRef
+    AtomicRefMut
     Iter
     IterMut
+    Values
     collections
     hash
+    iter
     map
     set
+    vec_deque
     Entry
     OccupiedEntry
     VacantEntry

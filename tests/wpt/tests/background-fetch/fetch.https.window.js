@@ -71,12 +71,13 @@ backgroundFetchTest(async (test, backgroundFetch) => {
 
 backgroundFetchTest(async (test, backgroundFetch) => {
   const registrationId = uniqueId();
+  const messagePromise = getMessageFromServiceWorker(test);
   const registration =
     await backgroundFetch.fetch(registrationId, '');
 
   assert_equals(registration.id, registrationId);
 
-  const {type, eventRegistration, results} = await getMessageFromServiceWorker();
+  const {type, eventRegistration, results} = await messagePromise;
 
   assert_equals('backgroundfetchsuccess', type);
   assert_equals(eventRegistration.result, 'success');
@@ -85,16 +86,20 @@ backgroundFetchTest(async (test, backgroundFetch) => {
 }, 'Empty URL is OK.');
 
 backgroundFetchTest(async (test, backgroundFetch) => {
+  const filePath = '/background-fetch/resources/feature-name.txt';
+  const crossOriginUrl = `${get_host_info().HTTPS_REMOTE_ORIGIN}${
+      filePath}?pipe=header(Access-Control-Allow-Origin, *)|header(Access-Control-Allow-Methods, PUT)`;
+
   const registrationId = uniqueId();
+  const messagePromise = getMessageFromServiceWorker(test);
   const registration =
-    await backgroundFetch.fetch(registrationId,
-        new Request('https://example/com', {
-        method: 'PUT',
-      }));
+      await backgroundFetch.fetch(registrationId, new Request(crossOriginUrl, {
+                                    method: 'PUT',
+                                  }));
 
   assert_equals(registration.id, registrationId);
 
-  const {type, eventRegistration, results} = await getMessageFromServiceWorker();
+  const {type, eventRegistration, results} = await messagePromise;
 
   assert_equals(type, 'backgroundfetchsuccess');
   assert_equals(eventRegistration.result, 'success');
@@ -102,17 +107,20 @@ backgroundFetchTest(async (test, backgroundFetch) => {
 }, 'Requests with PUT method require CORS Preflight and succeed.');
 
 backgroundFetchTest(async (test, backgroundFetch) => {
+  const filePath = '/background-fetch/resources/feature-name.txt';
+  const crossOriginUrl = `${get_host_info().HTTPS_REMOTE_ORIGIN}${
+      filePath}?pipe=header(Access-Control-Allow-Origin, *)|header(Access-Control-Allow-Headers, content-type)`;
+
   const registrationId = uniqueId();
-  const registration =
-    await backgroundFetch.fetch(registrationId,
-        new Request('https://example/com', {
-        method: 'POST',
-        headers: {'Content-Type': 'text/json'}
-      }));
+  const messagePromise = getMessageFromServiceWorker(test);
+  const registration = await backgroundFetch.fetch(
+      registrationId,
+      new Request(crossOriginUrl,
+                  {method: 'POST', headers: {'Content-Type': 'text/json'}}));
 
   assert_equals(registration.id, registrationId);
 
-  const {type, eventRegistration, results} = await getMessageFromServiceWorker();
+  const {type, eventRegistration, results} = await messagePromise;
 
   assert_equals(type, 'backgroundfetchsuccess');
   assert_equals(eventRegistration.result, 'success');
@@ -121,6 +129,7 @@ backgroundFetchTest(async (test, backgroundFetch) => {
 
 backgroundFetchTest(async (test, backgroundFetch) => {
   const registrationId = uniqueId();
+  const messagePromise = getMessageFromServiceWorker(test);
   const registration =
     await backgroundFetch.fetch(registrationId, 'resources/feature-name.txt');
 
@@ -133,7 +142,7 @@ backgroundFetchTest(async (test, backgroundFetch) => {
   assert_true(registration.recordsAvailable);
   // Skip `downloaded`, as the transfer may have started already.
 
-  const {type, eventRegistration, results} = await getMessageFromServiceWorker();
+  const {type, eventRegistration, results} = await messagePromise;
   assert_equals('backgroundfetchsuccess', type);
   assert_equals(results.length, 1);
 
@@ -149,14 +158,14 @@ backgroundFetchTest(async (test, backgroundFetch) => {
 
 backgroundFetchTest(async (test, backgroundFetch) => {
   const registrationId = uniqueId();
+  const messagePromise = getMessageFromServiceWorker(test);
   const registration =
     await backgroundFetch.fetch(registrationId, 'resources/feature-name.txt');
 
   assert_equals(registration.result, '');
   assert_equals(registration.failureReason, '');
 
-  const {type, eventRegistration, results} =
-    await getMessageFromServiceWorker();
+  const {type, eventRegistration, results} = await messagePromise;
   assert_equals('backgroundfetchsuccess', type);
 
   assert_equals(eventRegistration.id, registration.id);
@@ -178,10 +187,11 @@ backgroundFetchTest(async (test, backgroundFetch) => {
 }, 'Background Fetch that exceeds the quota throws a QuotaExceededError');
 
 backgroundFetchTest(async (test, backgroundFetch) => {
+  const messagePromise = getMessageFromServiceWorker(test);
   const registration = await backgroundFetch.fetch(
     'my-id', ['resources/feature-name.txt', 'resources/feature-name.txt']);
 
-  const {type, eventRegistration, results} = await getMessageFromServiceWorker();
+  const {type, eventRegistration, results} = await messagePromise;
   assert_equals('backgroundfetchsuccess', type);
   assert_equals(results.length, 2);
 
@@ -194,16 +204,16 @@ backgroundFetchTest(async (test, backgroundFetch) => {
     assert_equals(result.status, 200);
     assert_equals(result.text, 'Background Fetch');
   }
-
 }, 'Fetches can have requests with duplicate URLs');
 
 backgroundFetchTest(async (test, backgroundFetch) => {
   const registrationId = uniqueId();
+  const messagePromise = getMessageFromServiceWorker(test);
   const registration =
     await backgroundFetch.fetch(registrationId, 'resources/feature-name.txt');
   assert_true(registration.recordsAvailable);
 
-  const {type, eventRegistration, results} = await getMessageFromServiceWorker();
+  const {type, eventRegistration, results} = await messagePromise;
   assert_equals('backgroundfetchsuccess', type);
   assert_equals(results.length, 1);
 
@@ -221,6 +231,7 @@ backgroundFetchTest(async (test, backgroundFetch) => {
 
 backgroundFetchTest(async (test, backgroundFetch) => {
   const registrationId = uniqueId();
+  const messagePromise = getMessageFromServiceWorker(test);
   const registration =
     await backgroundFetch.fetch(registrationId, 'resources/missing-cat.txt');
 
@@ -228,7 +239,7 @@ backgroundFetchTest(async (test, backgroundFetch) => {
   assert_equals(registration.result, '');
   assert_equals(registration.failureReason, '');
 
-  const {type, eventRegistration, results} = await getMessageFromServiceWorker();
+  const {type, eventRegistration, results} = await messagePromise;
   assert_equals(type, 'backgroundfetchfail');
   assert_equals(results.length, 1);
   assert_true(results[0].url.includes('resources/missing-cat.txt'));
@@ -245,11 +256,12 @@ backgroundFetchTest(async (test, backgroundFetch) => {
 }, 'Using Background Fetch to fetch a non-existent resource should fail.');
 
 backgroundFetchTest(async (test, backgroundFetch) => {
+  const messagePromise = getMessageFromServiceWorker(test);
   const registration = await backgroundFetch.fetch(
       'my-id',
       [location.origin, location.origin.replace('https', 'http')]);
 
-  const {type, eventRegistration, results} = await getMessageFromServiceWorker();
+  const {type, eventRegistration, results} = await messagePromise;
 
   assert_equals('backgroundfetchfail', type);
   assert_equals(eventRegistration.failureReason, 'fetch-error');
@@ -261,16 +273,16 @@ backgroundFetchTest(async (test, backgroundFetch) => {
 
   assert_true(validResponse.url.includes(location.origin));
   assert_equals(nullResponse, null);
-
 }, 'Fetches with mixed content should fail.');
 
 backgroundFetchTest(async (test, backgroundFetch) => {
   const filePath = '/background-fetch/resources/feature-name.txt';
+  const messagePromise = getMessageFromServiceWorker(test);
   const registration = await backgroundFetch.fetch(
     uniqueId(),
     `https://${get_host_info().REMOTE_HOST}${filePath}`);
 
-  const {type, eventRegistration, results} = await getMessageFromServiceWorker();
+  const {type, eventRegistration, results} = await messagePromise;
   assert_equals(type, 'backgroundfetchfail');
   assert_equals(results.length, 1);
 

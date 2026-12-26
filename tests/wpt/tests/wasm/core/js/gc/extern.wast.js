@@ -13,16 +13,16 @@ run(() => call($1, "init", [hostref(0)]), "extern.wast:37");
 assert_return(() => call($1, "internalize", [hostref(1)]), "extern.wast:39", hostref(1));
 
 // extern.wast:40
-assert_return(() => call($1, "internalize", [null]), "extern.wast:40", null);
+assert_return(() => call($1, "internalize", [null]), "extern.wast:40", "ref.null");
 
 // extern.wast:42
 assert_return(() => call($1, "externalize", [hostref(2)]), "extern.wast:42", hostref(2));
 
 // extern.wast:43
-assert_return(() => call($1, "externalize", [null]), "extern.wast:43", null);
+assert_return(() => call($1, "externalize", [null]), "extern.wast:43", "ref.null");
 
 // extern.wast:45
-assert_return(() => call($1, "externalize-i", [0]), "extern.wast:45", null);
+assert_return(() => call($1, "externalize-i", [0]), "extern.wast:45", "ref.null");
 
 // extern.wast:46
 assert_return(() => call($1, "externalize-i", [1]), "extern.wast:46", "ref.extern");
@@ -37,10 +37,10 @@ assert_return(() => call($1, "externalize-i", [3]), "extern.wast:48", "ref.exter
 assert_return(() => call($1, "externalize-i", [4]), "extern.wast:49", "ref.extern");
 
 // extern.wast:50
-assert_return(() => call($1, "externalize-i", [5]), "extern.wast:50", null);
+assert_return(() => call($1, "externalize-i", [5]), "extern.wast:50", "ref.null");
 
 // extern.wast:52
-assert_return(() => call($1, "externalize-ii", [0]), "extern.wast:52", null);
+assert_return(() => call($1, "externalize-ii", [0]), "extern.wast:52", "ref.null");
 
 // extern.wast:53
 assert_return(() => call($1, "externalize-ii", [1]), "extern.wast:53", "ref.i31");
@@ -55,6 +55,24 @@ assert_return(() => call($1, "externalize-ii", [3]), "extern.wast:55", "ref.arra
 assert_return(() => call($1, "externalize-ii", [4]), "extern.wast:56", hostref(0));
 
 // extern.wast:57
-assert_return(() => call($1, "externalize-ii", [5]), "extern.wast:57", null);
+assert_return(() => call($1, "externalize-ii", [5]), "extern.wast:57", "ref.null");
+
+// extern.wast:62
+let $$2 = module("\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x8b\x80\x80\x80\x00\x02\x60\x00\x01\x64\x6f\x60\x00\x01\x64\x6e\x03\x84\x80\x80\x80\x00\x03\x00\x01\x01\x0a\xa1\x80\x80\x80\x00\x03\x85\x80\x80\x80\x00\x00\x00\xfb\x1b\x0b\x85\x80\x80\x80\x00\x00\x00\xfb\x1a\x0b\x87\x80\x80\x80\x00\x00\x00\xfb\x1b\xfb\x1a\x0b", "extern.wast:62");
+
+// extern.wast:62
+let $2 = instance($$2);
+
+// extern.wast:70
+assert_invalid("\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x85\x80\x80\x80\x00\x01\x60\x00\x01\x7f\x03\x82\x80\x80\x80\x00\x01\x00\x0a\x8c\x80\x80\x80\x00\x01\x86\x80\x80\x80\x00\x00\x00\xfb\x1b\x45\x0b", "extern.wast:70");
+
+// extern.wast:74
+assert_invalid("\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x85\x80\x80\x80\x00\x01\x60\x00\x01\x7f\x03\x82\x80\x80\x80\x00\x01\x00\x0a\x8c\x80\x80\x80\x00\x01\x86\x80\x80\x80\x00\x00\x00\xfb\x1a\x45\x0b", "extern.wast:74");
+
+// extern.wast:78
+assert_invalid("\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x86\x80\x80\x80\x00\x01\x60\x00\x01\x64\x6e\x03\x82\x80\x80\x80\x00\x01\x00\x0a\x8b\x80\x80\x80\x00\x01\x85\x80\x80\x80\x00\x00\x00\xfb\x1b\x0b", "extern.wast:78");
+
+// extern.wast:82
+assert_invalid("\x00\x61\x73\x6d\x01\x00\x00\x00\x01\x86\x80\x80\x80\x00\x01\x60\x00\x01\x64\x6d\x03\x82\x80\x80\x80\x00\x01\x00\x0a\x8b\x80\x80\x80\x00\x01\x85\x80\x80\x80\x00\x00\x00\xfb\x1a\x0b", "extern.wast:82");
 reinitializeRegistry();
 })();

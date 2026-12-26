@@ -2,27 +2,41 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::Arc;
+
+use malloc_size_of_derive::MallocSizeOf;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use servo_config::pref;
 
 use crate::StreamId;
-use crate::actor::{Actor, ActorError, ActorRegistry};
+use crate::actor::{Actor, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name};
 use crate::protocol::ClientRequest;
 
-pub struct PreferenceActor {
+#[derive(MallocSizeOf)]
+pub(crate) struct PreferenceActor {
     name: String,
 }
 
 impl PreferenceActor {
-    pub fn new(name: String) -> Self {
-        Self { name }
+    pub fn register(registry: &ActorRegistry) -> Arc<Self> {
+        let name = new_actor_name::<Self>();
+        let actor = Self { name };
+        registry.register::<Self>(actor)
     }
 }
 
 impl Actor for PreferenceActor {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn scope(&self) -> ActorScope {
+        ActorScope::Server
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Server
     }
 
     fn handle_message(
@@ -57,7 +71,7 @@ impl PreferenceActor {
     ) -> Result<(), ActorError> {
         match msg_type {
             "getBoolPref" => self.write_bool(request, false),
-            "getCharPref" => self.write_char(request, "".into()),
+            "getCharPref" => self.write_char(request, String::new()),
             "getIntPref" => self.write_int(request, 0),
             "getFloatPref" => self.write_float(request, 0.),
             _ => Err(ActorError::UnrecognizedPacketType),

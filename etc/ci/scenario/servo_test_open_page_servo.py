@@ -9,14 +9,13 @@
 # option. This file may not be copied, modified, or distributed
 # except according to those terms.
 
-from selenium.common import NoSuchElementException
-
 import common_function_for_servo_test
+from selenium.common import NoSuchElementException
 from selenium.webdriver.common.by import By
 
 
 def operator():
-    IMPLICIT_WAIT_TIME = 10
+    IMPLICIT_WAIT_TIME = 6
     PAGE_URL = "https://servo.org"
     driver = common_function_for_servo_test.create_driver()
     driver.get(PAGE_URL)

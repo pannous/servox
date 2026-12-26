@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
+<script src="resources/largest-contentful-paint-helpers.js"></script>
 <script src=/resources/testdriver.js></script>
 <script src=/resources/testdriver-actions.js></script>
 <script src=/resources/testdriver-vendor.js></script>
@@ -26,29 +27,13 @@
     styleSheet.insertRule(fontAtRule);
   }
 
-  function LCPEntryList(t) {
-    return new Promise(resolve => {
-      let = lcpEntries = [];
-      new PerformanceObserver((entryList, observer) => {
-        lcpEntries = lcpEntries.concat(entryList.getEntries());
-        if (lcpEntries) {
-          // Adding timeout to wait a bit more so that if there are more than
-          // expected LCP entries emitted, they can be observed.
-          t.step_timeout(() => {
-            resolve(lcpEntries);
-            observer.disconnect();
-          }, 200);
-        }
-      }).observe({ type: 'largest-contentful-paint', buffered: true });
-    });
-  }
-
   promise_test(async t => {
     await document.fonts.ready;
     let system_font_size = document.getElementsByClassName('test')[0].offsetHeight;
 
     // Verify an LCP entry is emitted.
-    let entryList = await LCPEntryList(t);
+    let entryList = await withTimeout(t, observeLCP(undefined, {settleMs: 200}),
+        'No LCP entry observed');
     assert_equals(entryList.length, 1, 'Text with system font should make a LCP emission.');
 
     let lcpEntryBeforeInteraction = entryList[0];
@@ -68,7 +53,7 @@
     assert_own_property(window, 'PerformanceResourceTiming', "ResourceTiming not supported");
     let url = '/fonts/AD.woff';
     var absoluteURL = new URL(url, location.href).href;
-    assert_equals(performance.getEntriesByName(absoluteURL).length, 1, 'Web font should be downloaded.');
+    assert_equals(performance.getEntriesByName(absoluteURL).filter((e) => e.initiatorType == 'css').length, 1, 'Web font should be downloaded.');
 
     // Verify web font is available.
     assert_true(document.fonts.check('16px ADTestFaceInteraction'), 'Font should be the web font added');
@@ -79,7 +64,8 @@
 
     // Assert there is only 1 LCP entry, which verifies the added web font does
     // not make a new LCP entry after an input.
-    entryList = await LCPEntryList(t);
+    entryList = await withTimeout(t, observeLCP(undefined, {settleMs: 200}),
+        'No LCP entry observed');
     assert_equals(entryList.length, 1, 'Text with system font should not make a LCP emission.');
 
     // Verify the LCP entry is the same one emitted before interaction by

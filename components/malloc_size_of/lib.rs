@@ -48,16 +48,18 @@
 
 use std::cell::OnceCell;
 use std::collections::BinaryHeap;
+use std::ffi::CString;
 use std::hash::{BuildHasher, Hash};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Once, OnceLock};
 
+use cookie::Cookie;
 use resvg::usvg::fontdb::Source;
+use resvg::usvg::{self, tiny_skia_path};
 use style::properties::ComputedValues;
 use style::values::generics::length::GenericLengthPercentageOrAuto;
 pub use stylo_malloc_size_of::MallocSizeOfOps;
-use uuid::Uuid;
 
 /// Trait for measuring the "deep" heap usage of a data structure. This is the
 /// most commonly-used of the traits.
@@ -125,6 +127,12 @@ impl<T: MallocConditionalSizeOf> MallocConditionalSizeOf for [T] {
     }
 }
 
+impl<T: MallocSizeOf, const N: usize> MallocSizeOf for Box<[T; N]> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.iter().map(|value| value.size_of(ops)).sum()
+    }
+}
+
 /// For use on types where size_of() returns 0.
 #[macro_export]
 macro_rules! malloc_size_of_is_0(
@@ -161,6 +169,12 @@ impl MallocSizeOf for keyboard_types::Key {
     }
 }
 
+impl MallocSizeOf for keyboard_types::CompositionEvent {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.data.size_of(ops)
+    }
+}
+
 impl MallocSizeOf for markup5ever::QualName {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         self.prefix.size_of(ops) + self.ns.size_of(ops) + self.local.size_of(ops)
@@ -168,6 +182,12 @@ impl MallocSizeOf for markup5ever::QualName {
 }
 
 impl MallocSizeOf for String {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        unsafe { ops.malloc_size_of(self.as_ptr()) }
+    }
+}
+
+impl MallocSizeOf for CString {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         unsafe { ops.malloc_size_of(self.as_ptr()) }
     }
@@ -384,6 +404,13 @@ impl<T: MallocSizeOf> MallocSizeOf for std::collections::VecDeque<T> {
     }
 }
 
+impl MallocSizeOf for std::path::PathBuf {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        // This should be an approximation of the actual size
+        self.as_os_str().as_encoded_bytes().len()
+    }
+}
+
 impl<A: smallvec::Array> MallocShallowSizeOf for smallvec::SmallVec<A> {
     fn shallow_size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         if self.spilled() {
@@ -428,6 +455,24 @@ where
 impl<T: MallocSizeOf> MallocSizeOf for BinaryHeap<T> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         self.iter().map(|element| element.size_of(ops)).sum()
+    }
+}
+
+impl<T: MallocSizeOf> MallocSizeOf for std::collections::BTreeSet<T> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.iter().map(|element| element.size_of(ops)).sum()
+    }
+}
+
+impl<T: MallocSizeOf> MallocSizeOf for Range<T> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.start.size_of(ops) + self.end.size_of(ops)
+    }
+}
+
+impl<T: MallocSizeOf> MallocSizeOf for RangeInclusive<T> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.start().size_of(ops) + self.end().size_of(ops)
     }
 }
 
@@ -557,6 +602,47 @@ where
     }
 }
 
+impl<K, V> MallocSizeOf for hashlink::LruCache<K, V>
+where
+    K: Eq + Hash + MallocSizeOf,
+    V: MallocSizeOf,
+{
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        // LruCache is a wrapper around LinkedHashMap, which unfortunately does not expose capacity.
+        let pointer_size = size_of::<*const ()>();
+        self.iter()
+            .map(|(key, value)| {
+                // We estimate the size here by assuming that each LinkedHashMap entry costs the
+                // slot itself plus one pointers for each of the two links, and then the size of the
+                // key and value.
+                (3 * pointer_size) + size_of::<(K, V)>() + key.size_of(ops) + value.size_of(ops)
+            })
+            .sum()
+    }
+}
+
+impl<K, V> MallocConditionalSizeOf for hashlink::LruCache<K, V>
+where
+    K: Eq + Hash + MallocConditionalSizeOf,
+    V: MallocConditionalSizeOf,
+{
+    fn conditional_size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        // LruCache is a wrapper around LinkedHashMap, which unfortunately does not expose capacity.
+        let pointer_size = size_of::<*const ()>();
+        self.iter()
+            .map(|(key, value)| {
+                // We estimate the size here by assuming that each LinkedHashMap entry costs the
+                // slot itself plus one pointers for each of the two links, and then the size of the
+                // key and value.
+                (3 * pointer_size) +
+                    size_of::<(K, V)>() +
+                    key.conditional_size_of(ops) +
+                    value.conditional_size_of(ops)
+            })
+            .sum()
+    }
+}
+
 // PhantomData is always 0.
 impl<T> MallocSizeOf for std::marker::PhantomData<T> {
     fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
@@ -577,6 +663,29 @@ impl<T: MallocConditionalSizeOf> MallocConditionalSizeOf for OnceCell<T> {
         self.get()
             .map(|interior| interior.conditional_size_of(ops))
             .unwrap_or_default()
+    }
+}
+
+impl<T: MallocSizeOf> MallocSizeOf for OnceLock<T> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.get()
+            .map(|interior| interior.size_of(ops))
+            .unwrap_or_default()
+    }
+}
+
+impl<T: MallocConditionalSizeOf> MallocConditionalSizeOf for OnceLock<T> {
+    fn conditional_size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.get()
+            .map(|interior| interior.conditional_size_of(ops))
+            .unwrap_or_default()
+    }
+}
+
+impl MallocSizeOf for Once {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        // Currently hard to measure
+        0
     }
 }
 
@@ -619,9 +728,16 @@ impl<T: MallocSizeOf> MallocConditionalSizeOf for servo_arc::Arc<T> {
     }
 }
 
+/// Recover the allocation base: `Arc::as_ptr`/`Rc::as_ptr` point at the data
+/// after the two reference counts in the `#[repr(C)]` heap allocation.
+pub fn refcounted_allocation_base<T>(data: *const T) -> *const T {
+    let data_offset = std::mem::align_of::<T>().max(std::mem::size_of::<usize>() * 2);
+    data.wrapping_byte_sub(data_offset)
+}
+
 impl<T> MallocUnconditionalShallowSizeOf for Arc<T> {
     fn unconditional_shallow_size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        unsafe { ops.malloc_size_of(Arc::as_ptr(self)) }
+        unsafe { ops.malloc_size_of(refcounted_allocation_base(Arc::as_ptr(self))) }
     }
 }
 
@@ -653,7 +769,7 @@ impl<T: MallocSizeOf> MallocConditionalSizeOf for Arc<T> {
 
 impl<T> MallocUnconditionalShallowSizeOf for Rc<T> {
     fn unconditional_shallow_size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        unsafe { ops.malloc_size_of(Rc::as_ptr(self)) }
+        unsafe { ops.malloc_size_of(refcounted_allocation_base(Rc::as_ptr(self))) }
     }
 }
 
@@ -673,6 +789,28 @@ impl<T: MallocSizeOf> MallocConditionalSizeOf for Rc<T> {
     }
 }
 
+impl<T: MallocSizeOf> MallocSizeOf for std::sync::Weak<T> {
+    fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
+        // A weak reference to the data necessarily has another strong reference
+        // somewhere else where it can be measured or...it's been released and is zero.
+        0
+    }
+}
+
+impl MallocSizeOf for bytes::Bytes {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        // This is an underapproximation but because it is efficiently stored, we might not have the correct data.
+        if self.is_unique() { self.len() } else { 0 }
+    }
+}
+
+impl MallocSizeOf for bytes::BytesMut {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        // This is an underapproximation but because it is efficiently stored, we might not have the correct data.
+        self.len()
+    }
+}
+
 /// If a mutex is stored directly as a member of a data type that is being measured,
 /// it is the unique owner of its contents and deserves to be measured.
 ///
@@ -685,15 +823,39 @@ impl<T: MallocSizeOf> MallocSizeOf for std::sync::Mutex<T> {
     }
 }
 
+impl<T: MallocSizeOf> MallocSizeOf for std::sync::RwLock<T> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        (*self.read().unwrap()).size_of(ops)
+    }
+}
+
 impl<T: MallocSizeOf> MallocSizeOf for parking_lot::Mutex<T> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         (*self.lock()).size_of(ops)
     }
 }
 
+impl<T: MallocSizeOf> MallocSizeOf for tokio::sync::Mutex<T> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.blocking_lock().size_of(ops)
+    }
+}
+
+impl<T: MallocSizeOf> MallocSizeOf for tokio::sync::RwLock<T> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.blocking_read().size_of(ops)
+    }
+}
+
 impl<T: MallocSizeOf> MallocSizeOf for parking_lot::RwLock<T> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         (*self.read()).size_of(ops)
+    }
+}
+
+impl<T: MallocConditionalSizeOf> MallocConditionalSizeOf for parking_lot::RwLock<T> {
+    fn conditional_size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        (*self.read()).conditional_size_of(ops)
     }
 }
 
@@ -718,6 +880,12 @@ impl<T: MallocSizeOf, U> MallocSizeOf for euclid::Point2D<T, U> {
 impl<T: MallocSizeOf, U> MallocSizeOf for euclid::Box2D<T, U> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         self.min.size_of(ops) + self.max.size_of(ops)
+    }
+}
+
+impl<T: MallocSizeOf, U> MallocSizeOf for euclid::Vector3D<T, U> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.x.size_of(ops) + self.y.size_of(ops) + self.z.size_of(ops)
     }
 }
 
@@ -774,6 +942,18 @@ impl<T: MallocSizeOf, Src, Dst> MallocSizeOf for euclid::Transform3D<T, Src, Dst
     }
 }
 
+impl<T: MallocSizeOf, Src, Dst> MallocSizeOf for euclid::RigidTransform3D<T, Src, Dst> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.rotation.i.size_of(ops) +
+            self.rotation.j.size_of(ops) +
+            self.rotation.k.size_of(ops) +
+            self.rotation.r.size_of(ops) +
+            self.translation.x.size_of(ops) +
+            self.translation.y.size_of(ops) +
+            self.translation.z.size_of(ops)
+    }
+}
+
 impl MallocSizeOf for url::Host {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         match *self {
@@ -803,6 +983,200 @@ impl<Static: string_cache::StaticAtomSet> MallocSizeOf for string_cache::Atom<St
     }
 }
 
+impl MallocSizeOf for usvg::Tree {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        let root = self.root();
+        let linear_gradients = self.linear_gradients();
+        let radial_gradients = self.radial_gradients();
+        let patterns = self.patterns();
+        let clip_paths = self.clip_paths();
+        let masks = self.masks();
+        let filters = self.filters();
+
+        let mut sum = root.size_of(ops) +
+            linear_gradients.size_of(ops) +
+            radial_gradients.size_of(ops) +
+            patterns.size_of(ops) +
+            clip_paths.size_of(ops) +
+            masks.size_of(ops) +
+            filters.size_of(ops);
+
+        if ops.has_malloc_enclosing_size_of() {
+            unsafe {
+                sum += ops.malloc_enclosing_size_of(root);
+                if !linear_gradients.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(linear_gradients.as_ptr());
+                }
+                if !radial_gradients.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(radial_gradients.as_ptr());
+                }
+                if !patterns.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(patterns.as_ptr());
+                }
+                if !clip_paths.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(clip_paths.as_ptr());
+                }
+                if !masks.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(masks.as_ptr());
+                }
+                if !filters.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(filters.as_ptr());
+                }
+            }
+        }
+        sum
+    }
+}
+
+impl MallocSizeOf for usvg::Group {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        let id = self.id();
+        let children = self.children();
+        let filters = self.filters();
+        let clip_path = self.clip_path();
+
+        let mut sum =
+            id.size_of(ops) + children.size_of(ops) + filters.size_of(ops) + clip_path.size_of(ops);
+
+        if ops.has_malloc_enclosing_size_of() {
+            unsafe {
+                if !id.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(id.as_ptr());
+                }
+                if let Some(c) = clip_path {
+                    sum += ops.malloc_enclosing_size_of(c)
+                }
+                if !children.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(children.as_ptr());
+                }
+                if !filters.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(filters.as_ptr());
+                }
+            }
+        }
+        sum
+    }
+}
+
+impl MallocSizeOf for usvg::Node {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        let id = self.id();
+
+        let mut sum = id.size_of(ops);
+        if ops.has_malloc_enclosing_size_of() {
+            unsafe {
+                if !id.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(id.as_ptr())
+                }
+            }
+        }
+        match self {
+            usvg::Node::Group(group) => {
+                sum += group.size_of(ops);
+                if ops.has_malloc_enclosing_size_of() {
+                    unsafe { sum += ops.malloc_enclosing_size_of(group) }
+                }
+            },
+            usvg::Node::Path(path) => {
+                sum += path.size_of(ops);
+                if ops.has_malloc_enclosing_size_of() {
+                    unsafe { sum += ops.malloc_enclosing_size_of(path) }
+                }
+            },
+            usvg::Node::Image(image) => {
+                sum += image.size_of(ops);
+            },
+            usvg::Node::Text(text) => {
+                sum += text.size_of(ops);
+            },
+        };
+        sum
+    }
+}
+
+impl MallocSizeOf for usvg::Path {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        let id = self.id();
+        let data = self.data();
+        let fill = self.fill();
+        let stroke = self.stroke();
+
+        let mut sum = id.size_of(ops) + data.size_of(ops) + fill.size_of(ops) + stroke.size_of(ops);
+        if ops.has_malloc_enclosing_size_of() {
+            unsafe {
+                if !id.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(id.as_ptr());
+                }
+                sum += ops.malloc_enclosing_size_of(data);
+                if let Some(f) = fill {
+                    sum += ops.malloc_enclosing_size_of(f)
+                }
+                if let Some(s) = stroke {
+                    sum += ops.malloc_enclosing_size_of(s)
+                }
+            }
+        }
+        sum
+    }
+}
+impl MallocSizeOf for tiny_skia_path::Path {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        let verbs = self.verbs();
+        let points = self.points();
+
+        let mut sum = verbs.size_of(ops) + points.size_of(ops);
+        if ops.has_malloc_enclosing_size_of() {
+            unsafe {
+                if !points.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(points.as_ptr());
+                }
+                if !verbs.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(verbs.as_ptr());
+                }
+            }
+        }
+
+        sum
+    }
+}
+
+impl MallocSizeOf for usvg::ClipPath {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        let id = self.id();
+        let clip_path = self.clip_path();
+        let root = self.root();
+
+        let mut sum = id.size_of(ops) + clip_path.size_of(ops) + root.size_of(ops);
+        if ops.has_malloc_enclosing_size_of() {
+            unsafe {
+                sum += ops.malloc_enclosing_size_of(root);
+                if !id.is_empty() {
+                    sum += ops.malloc_enclosing_size_of(id.as_ptr());
+                }
+                if let Some(c) = clip_path {
+                    sum += c.size_of(ops)
+                }
+            }
+        }
+        sum
+    }
+}
+
+impl MallocSizeOf for usvg::Options {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.font_family.size_of(ops) +
+            self.languages.size_of(ops) +
+            self.style_sheet.size_of(ops) +
+            self.resources_dir.size_of(ops)
+    }
+}
+
+impl MallocSizeOf for usvg::Font {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.families().size_of(ops) + self.variations().size_of(ops)
+    }
+}
+
 // Placeholder for unique case where internals of Sender cannot be measured.
 // malloc size of is 0 macro complains about type supplied!
 impl<T> MallocSizeOf for crossbeam_channel::Sender<T> {
@@ -811,7 +1185,19 @@ impl<T> MallocSizeOf for crossbeam_channel::Sender<T> {
     }
 }
 
+impl<T> MallocSizeOf for crossbeam_channel::Receiver<T> {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        0
+    }
+}
+
 impl<T> MallocSizeOf for tokio::sync::mpsc::UnboundedSender<T> {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        0
+    }
+}
+
+impl<T> MallocSizeOf for tokio::sync::oneshot::Sender<T> {
     fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
         0
     }
@@ -835,15 +1221,112 @@ impl MallocSizeOf for ipc_channel::ipc::IpcSharedMemory {
     }
 }
 
-impl<T: MallocSizeOf> MallocSizeOf for accountable_refcell::RefCell<T> {
+impl MallocSizeOf for vello_cpu::Pixmap {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        self.borrow().size_of(ops)
+        let data = self.data();
+        if data.is_empty() {
+            0
+        } else {
+            unsafe { ops.malloc_size_of(data.as_ptr()) }
+        }
+    }
+}
+
+impl<T> MallocSizeOf for std::sync::mpsc::Sender<T> {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        0
     }
 }
 
 impl MallocSizeOf for servo_arc::Arc<ComputedValues> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         self.conditional_size_of(ops)
+    }
+}
+
+impl MallocSizeOf for http::HeaderMap {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        // The headermap in http is more complicated than a simple hashmap
+        // However, this should give us a reasonable approximation.
+        self.iter()
+            .map(|entry| entry.0.size_of(ops) + entry.1.size_of(ops))
+            .sum()
+    }
+}
+
+impl<'a> MallocSizeOf for Cookie<'a> {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        // While the cookie storage can be more efficient by using the same striing it is unlikely that the values have this property.
+        // We take the string that is probably allocated in cookie an allocate it here to get the correct heap size.
+        self.value().to_owned().size_of(ops)
+    }
+}
+
+impl MallocSizeOf for data_url::mime::Mime {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.type_.size_of(ops) + self.parameters.size_of(ops) + self.subtype.size_of(ops)
+    }
+}
+
+impl<T> MallocSizeOf for hyper_serde::Serde<T>
+where
+    T: MallocSizeOf,
+    for<'a> hyper_serde::Ser<'a, T>: serde_core::Serialize,
+    for<'de> hyper_serde::De<T>: serde_core::Deserialize<'de>,
+{
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.0.size_of(ops)
+    }
+}
+
+impl MallocSizeOf for keyboard_types::KeyboardEvent {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        // All other fields are not necessary
+        match &self.key {
+            keyboard_types::Key::Character(string) => string.size_of(ops),
+            keyboard_types::Key::Named(_) => 0,
+        }
+    }
+}
+
+impl MallocSizeOf for content_security_policy::Violation {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.directive.size_of(ops) + self.policy.size_of(ops) + self.resource.size_of(ops)
+    }
+}
+
+impl MallocSizeOf for content_security_policy::Directive {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.name.size_of(ops) + self.value.size_of(ops)
+    }
+}
+
+impl MallocSizeOf for content_security_policy::ViolationResource {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        match self {
+            content_security_policy::ViolationResource::Url(url) => url.size_of(ops),
+            content_security_policy::ViolationResource::Inline { sample } => sample.size_of(ops),
+            content_security_policy::ViolationResource::TrustedTypePolicy { sample } => {
+                sample.size_of(ops)
+            },
+            content_security_policy::ViolationResource::TrustedTypeSink { sample } => {
+                sample.size_of(ops)
+            },
+            content_security_policy::ViolationResource::Eval { sample } => sample.size_of(ops),
+            content_security_policy::ViolationResource::WasmEval => 0,
+        }
+    }
+}
+
+impl MallocSizeOf for content_security_policy::Policy {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.directive_set.size_of(ops) + self.disposition.size_of(ops) + self.source.size_of(ops)
+    }
+}
+
+impl MallocSizeOf for content_security_policy::CspList {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.0.size_of(ops)
     }
 }
 
@@ -855,44 +1338,111 @@ malloc_size_of_is_0!(f32, f64);
 malloc_size_of_is_0!(i8, i16, i32, i64, i128, isize);
 malloc_size_of_is_0!(u8, u16, u32, u64, u128, usize);
 
-malloc_size_of_is_0!(Range<f32>, Range<f64>);
-malloc_size_of_is_0!(Range<i8>, Range<i16>, Range<i32>, Range<i64>, Range<isize>);
-malloc_size_of_is_0!(Range<u8>, Range<u16>, Range<u32>, Range<u64>, Range<usize>);
-malloc_size_of_is_0!(Uuid);
+malloc_size_of_is_0!(uuid::Uuid);
 malloc_size_of_is_0!(app_units::Au);
 malloc_size_of_is_0!(content_security_policy::Destination);
+malloc_size_of_is_0!(content_security_policy::PolicyDisposition);
+malloc_size_of_is_0!(content_security_policy::PolicySource);
 malloc_size_of_is_0!(content_security_policy::sandboxing_directive::SandboxingFlagSet);
+malloc_size_of_is_0!(encoding_rs::Decoder);
+malloc_size_of_is_0!(font_types::Tag);
+malloc_size_of_is_0!(harfrust::ShapePlan);
 malloc_size_of_is_0!(http::StatusCode);
+malloc_size_of_is_0!(http::Method);
+malloc_size_of_is_0!(icu_locale_core::subtags::Language);
+malloc_size_of_is_0!(keyboard_types::Code);
 malloc_size_of_is_0!(keyboard_types::Modifiers);
+malloc_size_of_is_0!(headers::ContentType); // ContentType stores a mime type which is most likely an interned string
 malloc_size_of_is_0!(mime::Mime);
-malloc_size_of_is_0!(resvg::usvg::Tree);
 malloc_size_of_is_0!(resvg::usvg::fontdb::ID);
 malloc_size_of_is_0!(resvg::usvg::fontdb::Style);
 malloc_size_of_is_0!(resvg::usvg::fontdb::Weight);
 malloc_size_of_is_0!(resvg::usvg::fontdb::Stretch);
 malloc_size_of_is_0!(resvg::usvg::fontdb::Language);
+malloc_size_of_is_0!(resvg::usvg::FontKey);
+// The Skrifa `Font` type isn't zero-sized, but it's opaque to us, so
+// we cannot effectively measure it.
+malloc_size_of_is_0!(skrifa::Font);
 malloc_size_of_is_0!(std::num::NonZeroU16);
+malloc_size_of_is_0!(std::num::NonZeroU32);
 malloc_size_of_is_0!(std::num::NonZeroU64);
 malloc_size_of_is_0!(std::num::NonZeroUsize);
 malloc_size_of_is_0!(std::sync::atomic::AtomicBool);
+malloc_size_of_is_0!(std::sync::atomic::AtomicI32);
 malloc_size_of_is_0!(std::sync::atomic::AtomicIsize);
+malloc_size_of_is_0!(std::sync::atomic::AtomicU32);
+malloc_size_of_is_0!(std::sync::atomic::AtomicU8);
 malloc_size_of_is_0!(std::sync::atomic::AtomicUsize);
 malloc_size_of_is_0!(std::time::Duration);
 malloc_size_of_is_0!(std::time::Instant);
 malloc_size_of_is_0!(std::time::SystemTime);
-malloc_size_of_is_0!(style::data::ElementData);
+malloc_size_of_is_0!(style::data::ElementDataWrapper);
 malloc_size_of_is_0!(style::font_face::SourceList);
 malloc_size_of_is_0!(style::properties::ComputedValues);
 malloc_size_of_is_0!(style::properties::declaration_block::PropertyDeclarationBlock);
 malloc_size_of_is_0!(style::queries::values::PrefersColorScheme);
+malloc_size_of_is_0!(style::queries::values::PrefersContrast);
+malloc_size_of_is_0!(style::queries::values::PrefersReducedMotion);
+malloc_size_of_is_0!(style::queries::values::PrefersReducedTransparency);
 malloc_size_of_is_0!(style::stylesheets::Stylesheet);
 malloc_size_of_is_0!(style::stylesheets::FontFaceRule);
 malloc_size_of_is_0!(style::values::specified::source_size_list::SourceSizeList);
-malloc_size_of_is_0!(taffy::Layout);
+malloc_size_of_is_0!(time::Duration);
 malloc_size_of_is_0!(unicode_bidi::Level);
 malloc_size_of_is_0!(unicode_script::Script);
-malloc_size_of_is_0!(urlpattern::UrlPattern);
-malloc_size_of_is_0!(utf8::Incomplete);
+malloc_size_of_is_0!(std::net::TcpStream);
+malloc_size_of_is_0!(memmap2::Mmap);
+malloc_size_of_is_0!(webrender_api::FontInstanceOptions);
+
+malloc_size_of_is_0!(taffy::Layout);
+malloc_size_of_is_0!(taffy::Baselines);
+malloc_size_of_is_0!(taffy::DetailedGridItemsInfo);
+impl<T> MallocSizeOf for taffy::Line<T>
+where
+    T: MallocSizeOf,
+{
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.start.size_of(ops) + self.end.size_of(ops)
+    }
+}
+impl<T> MallocSizeOf for taffy::DetailedGridInfo<T>
+where
+    T: MallocSizeOf + taffy::CheapCloneStr,
+{
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.items.size_of(ops) +
+            self.rows.positions.size_of(ops) +
+            self.columns.positions.size_of(ops)
+    }
+}
+
+impl MallocSizeOf for urlpattern::UrlPattern {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        // This is an approximation
+        self.protocol().len() +
+            self.username().len() +
+            self.password().len() +
+            self.hostname().len() +
+            self.port().len() +
+            self.pathname().len() +
+            self.search().len() +
+            self.hash().len()
+    }
+}
+
+impl<S: tendril::TendrilSink<tendril::fmt::UTF8, A>, A: tendril::Atomicity> MallocSizeOf
+    for tendril::stream::LossyDecoder<S, A>
+{
+    fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
+        0
+    }
+}
+
+impl<F: tendril::Format> MallocSizeOf for tendril::SendTendril<F> {
+    fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
+        0
+    }
+}
 
 macro_rules! malloc_size_of_is_webrender_malloc_size_of(
     ($($ty:ty),+) => (
@@ -907,6 +1457,7 @@ macro_rules! malloc_size_of_is_webrender_malloc_size_of(
     );
 );
 
+malloc_size_of_is_webrender_malloc_size_of!(webrender::FastTransform<webrender_api::units::LayoutPixel, webrender_api::units::LayoutPixel>);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::BorderRadius);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::BorderStyle);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::BoxShadowClipMode);
@@ -914,9 +1465,11 @@ malloc_size_of_is_webrender_malloc_size_of!(webrender_api::ColorF);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::Epoch);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::ExtendMode);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::ExternalScrollId);
-malloc_size_of_is_webrender_malloc_size_of!(webrender_api::FontKey);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::FontInstanceFlags);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::FontInstanceKey);
+malloc_size_of_is_webrender_malloc_size_of!(webrender_api::FontInstancePlatformOptions);
+malloc_size_of_is_webrender_malloc_size_of!(webrender_api::FontKey);
+malloc_size_of_is_webrender_malloc_size_of!(webrender_api::FontVariation);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::GlyphInstance);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::GradientStop);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::ImageKey);
@@ -925,13 +1478,14 @@ malloc_size_of_is_webrender_malloc_size_of!(webrender_api::LineStyle);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::MixBlendMode);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::NormalBorder);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::PipelineId);
+malloc_size_of_is_webrender_malloc_size_of!(
+    webrender_api::PropertyBindingKey<webrender_api::ColorF>
+);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::ReferenceFrameKind);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::RepeatMode);
-malloc_size_of_is_webrender_malloc_size_of!(webrender_api::FontVariation);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::SpatialId);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::StickyOffsetBounds);
 malloc_size_of_is_webrender_malloc_size_of!(webrender_api::TransformStyle);
-malloc_size_of_is_webrender_malloc_size_of!(webrender::FastTransform<webrender_api::units::LayoutPixel,webrender_api::units::LayoutPixel>);
 
 macro_rules! malloc_size_of_is_stylo_malloc_size_of(
     ($($ty:ty),+) => (
@@ -981,16 +1535,45 @@ impl<T: MallocSizeOf> MallocSizeOf for atomic_refcell::AtomicRefCell<T> {
     }
 }
 
+impl<T: stylo_malloc_size_of::MallocSizeOf, const FRACTION_BITS: u16> MallocSizeOf
+    for style::values::computed::font::FixedPoint<T, FRACTION_BITS>
+{
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        <Self as stylo_malloc_size_of::MallocSizeOf>::size_of(self, ops)
+    }
+}
+
+impl<Integer, Number, LinearStops> MallocSizeOf
+    for style::values::generics::easing::TimingFunction<Integer, Number, LinearStops>
+where
+    Integer: stylo_malloc_size_of::MallocSizeOf,
+    Number: stylo_malloc_size_of::MallocSizeOf,
+    LinearStops: stylo_malloc_size_of::MallocSizeOf,
+{
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        <Self as stylo_malloc_size_of::MallocSizeOf>::size_of(self, ops)
+    }
+}
+
+malloc_size_of_is_stylo_malloc_size_of!(style::properties::PropertyId);
 malloc_size_of_is_stylo_malloc_size_of!(style::animation::DocumentAnimationSet);
 malloc_size_of_is_stylo_malloc_size_of!(style::attr::AttrIdentifier);
 malloc_size_of_is_stylo_malloc_size_of!(style::attr::AttrValue);
 malloc_size_of_is_stylo_malloc_size_of!(style::color::AbsoluteColor);
 malloc_size_of_is_stylo_malloc_size_of!(style::computed_values::font_variant_caps::T);
+malloc_size_of_is_stylo_malloc_size_of!(style::computed_values::font_variant_position::T);
 malloc_size_of_is_stylo_malloc_size_of!(style::computed_values::text_decoration_style::T);
+malloc_size_of_is_stylo_malloc_size_of!(style::computed_values::text_decoration_thickness::T);
+malloc_size_of_is_stylo_malloc_size_of!(style::computed_values::text_rendering::T);
 malloc_size_of_is_stylo_malloc_size_of!(style::dom::OpaqueNode);
+malloc_size_of_is_stylo_malloc_size_of!(style::font_face::ComputedFontStyleRange);
+malloc_size_of_is_stylo_malloc_size_of!(style::font_face::ComputedFontWeightRange);
+malloc_size_of_is_stylo_malloc_size_of!(style::font_face::ComputedFontWidthRange);
+malloc_size_of_is_stylo_malloc_size_of!(style::font_face::Source);
 malloc_size_of_is_stylo_malloc_size_of!(style::invalidation::element::restyle_hints::RestyleHint);
 malloc_size_of_is_stylo_malloc_size_of!(style::logical_geometry::WritingMode);
 malloc_size_of_is_stylo_malloc_size_of!(style::media_queries::MediaList);
+malloc_size_of_is_stylo_malloc_size_of!(style::properties::generated::font_face::Descriptors);
 malloc_size_of_is_stylo_malloc_size_of!(
     style::properties::longhands::align_items::computed_value::T
 );
@@ -1004,19 +1587,34 @@ malloc_size_of_is_stylo_malloc_size_of!(style::selector_parser::RestyleDamage);
 malloc_size_of_is_stylo_malloc_size_of!(style::selector_parser::Snapshot);
 malloc_size_of_is_stylo_malloc_size_of!(style::shared_lock::SharedRwLock);
 malloc_size_of_is_stylo_malloc_size_of!(style::stylesheets::DocumentStyleSheet);
+malloc_size_of_is_stylo_malloc_size_of!(style::stylesheets::Origin);
 malloc_size_of_is_stylo_malloc_size_of!(style::stylist::Stylist);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::BorderStyle);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::ContentDistribution);
-malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontStretch);
+malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontFeatureSettings);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontStyle);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontWeight);
+malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontWidth);
+malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantAlternates);
+malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantLigatures);
+malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantNumeric);
+malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::FontVariantEastAsian);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::computed::font::SingleFontFamily);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::align::AlignFlags);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::box_::Overflow);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::font::FontSynthesis);
+malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::font::FontSynthesisStyle);
+malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::font::XLang);
 malloc_size_of_is_stylo_malloc_size_of!(style::values::specified::TextDecorationLine);
 malloc_size_of_is_stylo_malloc_size_of!(stylo_dom::ElementState);
 malloc_size_of_is_stylo_malloc_size_of!(style::computed_values::font_optical_sizing::T);
+malloc_size_of_is_stylo_malloc_size_of!(style::computed_values::font_kerning::T);
+malloc_size_of_is_stylo_malloc_size_of!(style::stylesheets::font_feature_values_rule::SingleValue);
+malloc_size_of_is_stylo_malloc_size_of!(style::stylesheets::font_feature_values_rule::PairValues);
+malloc_size_of_is_stylo_malloc_size_of!(style::stylesheets::font_feature_values_rule::VectorValues);
+malloc_size_of_is_stylo_malloc_size_of!(
+    style::stylesheets::font_feature_values_rule::FontFeatureValuesRule
+);
 
 impl<T> MallocSizeOf for GenericLengthPercentageOrAuto<T>
 where
@@ -1052,5 +1650,18 @@ impl MallocSizeOf for resvg::usvg::fontdb::FaceInfo {
 impl MallocSizeOf for resvg::usvg::fontdb::Database {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         self.faces().map(|face| face.size_of(ops)).sum()
+    }
+}
+
+impl<T> MallocSizeOf for once_cell::race::OnceBox<T>
+where
+    T: MallocSizeOf,
+{
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        if let Some(value) = self.get() {
+            (unsafe { ops.malloc_size_of::<T>(value) }) + value.size_of(ops)
+        } else {
+            0
+        }
     }
 }

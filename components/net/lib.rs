@@ -9,6 +9,9 @@ pub mod connector;
 pub mod cookie;
 pub mod cookie_storage;
 mod decoder;
+mod devtools;
+mod disk_cache;
+pub mod embedder;
 pub mod filemanager_thread;
 mod hosts;
 pub mod hsts;
@@ -34,7 +37,7 @@ pub mod fetch {
 
 /// A module for re-exports of items used in unit tests.
 pub mod test {
-    pub use crate::decoder::DECODER_BUFFER_SIZE;
-    pub use crate::hosts::{parse_hostsfile, replace_host_table};
+    pub use crate::decoder::{BodyStreamError, DECODER_BUFFER_SIZE, map_decode_error};
+    pub use crate::hosts::parse_hostsfile;
     pub use crate::http_loader::HttpState;
 }

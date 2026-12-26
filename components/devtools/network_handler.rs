@@ -2,45 +2,46 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use devtools_traits::NetworkEvent;
 use serde::Serialize;
 
-use crate::actor::ActorRegistry;
+use crate::actor::{ActorEncode, ActorRegistry};
+use crate::actors::browsing_context::BrowsingContextActor;
 use crate::actors::network_event::NetworkEventActor;
 use crate::actors::watcher::WatcherActor;
+use crate::protocol::DevtoolsConnection;
 use crate::resource::{ResourceArrayType, ResourceAvailable};
 
 #[derive(Clone, Serialize)]
-pub struct Cause {
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Cause {
     #[serde(rename = "type")]
     pub type_: String,
-    #[serde(rename = "loadingDocumentUri")]
     pub loading_document_uri: Option<String>,
 }
 
 pub(crate) fn handle_network_event(
-    actors: Arc<Mutex<ActorRegistry>>,
-    netevent_actor_name: String,
-    mut connections: Vec<TcpStream>,
+    registry: Arc<ActorRegistry>,
+    network_event_name: String,
+    mut connections: Vec<DevtoolsConnection>,
     network_event: NetworkEvent,
 ) {
-    let mut actors = actors.lock().unwrap();
-    let actor = actors.find_mut::<NetworkEventActor>(&netevent_actor_name);
-    let watcher_name = actor.watcher_name.clone();
+    let network_event_actor = registry.find::<NetworkEventActor>(&network_event_name);
+    let browsing_context_actor =
+        registry.find::<BrowsingContextActor>(&network_event_actor.browsing_context_name);
+    let watcher_actor = registry.find::<WatcherActor>(&browsing_context_actor.watcher_name);
+
     match network_event {
         NetworkEvent::HttpRequest(httprequest) => {
-            actor.add_request(httprequest);
-
-            let event_actor = actor.event_actor();
-            let resource_updates = actor.resource_updates();
-            let watcher_actor = actors.find::<WatcherActor>(&watcher_name);
+            network_event_actor.add_request(httprequest);
+            let msg = network_event_actor.encode(&registry);
+            let resource = network_event_actor.resource_updates(&registry);
 
             for stream in &mut connections {
                 watcher_actor.resource_array(
-                    event_actor.clone(),
+                    msg.clone(),
                     "network-event".to_string(),
                     ResourceArrayType::Available,
                     stream,
@@ -48,7 +49,7 @@ pub(crate) fn handle_network_event(
 
                 // Also push initial resource update (request headers, cookies)
                 watcher_actor.resource_array(
-                    resource_updates.clone(),
+                    resource.clone(),
                     "network-event".to_string(),
                     ResourceArrayType::Updated,
                     stream,
@@ -57,9 +58,8 @@ pub(crate) fn handle_network_event(
         },
 
         NetworkEvent::HttpRequestUpdate(httprequest) => {
-            actor.add_request(httprequest);
-            let resource = actor.resource_updates();
-            let watcher_actor = actors.find::<WatcherActor>(&watcher_name);
+            network_event_actor.add_request(httprequest);
+            let resource = network_event_actor.resource_updates(&registry);
 
             for stream in &mut connections {
                 watcher_actor.resource_array(
@@ -71,10 +71,8 @@ pub(crate) fn handle_network_event(
             }
         },
         NetworkEvent::HttpResponse(httpresponse) => {
-            // Store the response information in the actor
-            actor.add_response(httpresponse);
-            let resource = actor.resource_updates();
-            let watcher_actor = actors.find::<WatcherActor>(&watcher_name);
+            network_event_actor.add_response(httpresponse);
+            let resource = network_event_actor.resource_updates(&registry);
 
             for stream in &mut connections {
                 watcher_actor.resource_array(
@@ -86,9 +84,8 @@ pub(crate) fn handle_network_event(
             }
         },
         NetworkEvent::SecurityInfo(update) => {
-            actor.update_security_info(update.security_info);
-            let resource = actor.resource_updates();
-            let watcher_actor = actors.find::<WatcherActor>(&watcher_name);
+            network_event_actor.add_security_info(update.security_info);
+            let resource = network_event_actor.resource_updates(&registry);
 
             for stream in &mut connections {
                 watcher_actor.resource_array(

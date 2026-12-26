@@ -6,26 +6,29 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::ptr;
-use std::ptr::NonNull;
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
-use js::jsapi::{Heap, JSObject};
+use js::jsapi::Heap;
 use js::jsval::UndefinedValue;
+use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue, MutableHandleObject};
 
 use crate::codegen::GenericBindings::IterableIteratorBinding::{
     IterableKeyAndValueResult, IterableKeyOrValueResult,
 };
+use crate::codegen::PrototypeList;
 use crate::conversions::IDLInterface;
 use crate::error::Fallible;
-use crate::interfaces::DomHelpers;
-use crate::realms::InRealm;
-use crate::reflector::{DomGlobalGeneric, DomObjectIteratorWrap, DomObjectWrap, Reflector};
+use crate::interfaces::{DomHelpers, GlobalScopeHelpers};
+use crate::js::JS_NewObject;
+use crate::reflector::{
+    DomGlobalGeneric, DomObjectIteratorWrap, DomObjectWrap, HasPrototype, PrototypeInitializer,
+    Reflector,
+};
 use crate::root::{Dom, DomRoot, Root};
-use crate::script_runtime::{CanGc, JSContext};
-use crate::trace::{NoTrace, RootedTraceableBox};
+use crate::trace::NoTrace;
 use crate::utils::DOMClass;
 use crate::{DomTypes, JSTraceable};
 
@@ -46,12 +49,13 @@ pub trait Iterable {
     type Key: ToJSValConvertible;
     /// The type of the value of the iterator pair.
     type Value: ToJSValConvertible;
+
     /// Return the number of entries that can be iterated over.
-    fn get_iterable_length(&self) -> u32;
+    fn get_iterable_length(&self, cx: &mut JSContext) -> u32;
     /// Return the value at the provided index.
-    fn get_value_at_index(&self, index: u32) -> Self::Value;
+    fn get_value_at_index(&self, cx: &mut JSContext, index: u32) -> Self::Value;
     /// Return the key at the provided index.
-    fn get_key_at_index(&self, index: u32) -> Self::Key;
+    fn get_key_at_index(&self, cx: &mut JSContext, index: u32) -> Self::Key;
 }
 
 /// A version of the [IDLInterface] trait that is specific to types that have
@@ -63,7 +67,7 @@ pub trait IteratorDerives {
 }
 
 /// An iterator over the iterable entries of a given DOM interface.
-#[dom_struct]
+#[dom_struct(no_has_parent)]
 pub struct IterableIterator<
     D: DomTypes,
     T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlobalGeneric<D>,
@@ -75,9 +79,25 @@ pub struct IterableIterator<
     _marker: NoTrace<PhantomData<D>>,
 }
 
-impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable> IterableIterator<D, T> {
-    pub fn global_(&self, realm: InRealm) -> DomRoot<D::GlobalScope> {
-        <Self as DomGlobalGeneric<D>>::global_(self, realm)
+impl<D, T> HasPrototype for IterableIterator<D, T>
+where
+    D: DomTypes,
+    T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlobalGeneric<D> + HasPrototype,
+{
+    const PROTOTYPE_ID: PrototypeList::ID = T::PROTOTYPE_ID;
+}
+
+impl<D, T> PrototypeInitializer for IterableIterator<D, T>
+where
+    D: DomTypes,
+    T: DomObjectIteratorWrap<D>
+        + JSTraceable
+        + Iterable
+        + DomGlobalGeneric<D>
+        + PrototypeInitializer,
+{
+    fn set_proto_id(&mut self, id: PrototypeList::ID) {
+        self.reflector.set_proto_id(id);
     }
 }
 
@@ -94,13 +114,19 @@ impl<
     fn derives(class: &'static DOMClass) -> bool {
         <T as IteratorDerives>::derives(class)
     }
+
+    const PROTO_ID: crate::codegen::PrototypeList::ID = crate::codegen::PrototypeList::ID::Last;
 }
 
 impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlobalGeneric<D>>
     IterableIterator<D, T>
 {
     /// Create a new iterator instance for the provided iterable DOM interface.
-    pub(crate) fn new(iterable: &T, type_: IteratorType, realm: InRealm) -> DomRoot<Self> {
+    pub(crate) fn new(
+        realm: &mut CurrentRealm,
+        iterable: &T,
+        type_: IteratorType,
+    ) -> DomRoot<Self> {
         let iterator = Box::new(IterableIterator {
             reflector: Reflector::new(),
             type_,
@@ -108,51 +134,45 @@ impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlob
             index: Cell::new(0),
             _marker: NoTrace(PhantomData),
         });
-        <D as DomHelpers<D>>::reflect_dom_object(iterator, &*iterable.global_(realm), CanGc::note())
+        let global = D::GlobalScope::from_current_realm(realm);
+        <D as DomHelpers<D>>::reflect_dom_object(realm, iterator, &*global)
     }
 
     /// Return the next value from the iterable object.
     #[expect(non_snake_case)]
-    pub fn Next(&self, cx: JSContext) -> Fallible<NonNull<JSObject>> {
+    pub fn Next(&self, cx: &mut JSContext, return_value: MutableHandleObject) -> Fallible<()> {
         let index = self.index.get();
-        rooted!(in(*cx) let mut value = UndefinedValue());
-        rooted!(in(*cx) let mut rval = ptr::null_mut::<JSObject>());
-        let result = if index >= self.iterable.get_iterable_length() {
-            dict_return(cx, rval.handle_mut(), true, value.handle())
+        rooted!(&in(cx) let mut value = UndefinedValue());
+        let result = if index >= self.iterable.get_iterable_length(cx) {
+            dict_return(cx, return_value, true, value.handle())
         } else {
             match self.type_ {
                 IteratorType::Keys => {
-                    unsafe {
-                        self.iterable
-                            .get_key_at_index(index)
-                            .to_jsval(*cx, value.handle_mut());
-                    }
-                    dict_return(cx, rval.handle_mut(), false, value.handle())
+                    self.iterable
+                        .get_key_at_index(cx, index)
+                        .to_jsval(cx, value.handle_mut());
+                    dict_return(cx, return_value, false, value.handle())
                 },
                 IteratorType::Values => {
-                    unsafe {
-                        self.iterable
-                            .get_value_at_index(index)
-                            .to_jsval(*cx, value.handle_mut());
-                    }
-                    dict_return(cx, rval.handle_mut(), false, value.handle())
+                    self.iterable
+                        .get_value_at_index(cx, index)
+                        .to_jsval(cx, value.handle_mut());
+                    dict_return(cx, return_value, false, value.handle())
                 },
                 IteratorType::Entries => {
-                    rooted!(in(*cx) let mut key = UndefinedValue());
-                    unsafe {
-                        self.iterable
-                            .get_key_at_index(index)
-                            .to_jsval(*cx, key.handle_mut());
-                        self.iterable
-                            .get_value_at_index(index)
-                            .to_jsval(*cx, value.handle_mut());
-                    }
-                    key_and_value_return(cx, rval.handle_mut(), key.handle(), value.handle())
+                    rooted!(&in(cx) let mut key = UndefinedValue());
+                    self.iterable
+                        .get_key_at_index(cx, index)
+                        .to_jsval(cx, key.handle_mut());
+                    self.iterable
+                        .get_value_at_index(cx, index)
+                        .to_jsval(cx, value.handle_mut());
+                    key_and_value_return(cx, return_value, key.handle(), value.handle())
                 },
             }
         };
         self.index.set(index + 1);
-        result.map(|_| NonNull::new(rval.get()).expect("got a null pointer"))
+        result
     }
 }
 
@@ -160,16 +180,15 @@ impl<D: DomTypes, T: DomObjectIteratorWrap<D> + JSTraceable + Iterable + DomGlob
     DomObjectWrap<D> for IterableIterator<D, T>
 {
     const WRAP: unsafe fn(
-        JSContext,
+        &mut JSContext,
         &D::GlobalScope,
         Option<HandleObject>,
         Box<Self>,
-        CanGc,
     ) -> Root<Dom<Self>> = T::ITER_WRAP;
 }
 
 fn dict_return(
-    cx: JSContext,
+    cx: &mut JSContext,
     mut result: MutableHandleObject,
     done: bool,
     value: HandleValue,
@@ -177,16 +196,14 @@ fn dict_return(
     let mut dict = IterableKeyOrValueResult::empty();
     dict.done = done;
     dict.value.set(value.get());
-    rooted!(in(*cx) let mut dict_value = UndefinedValue());
-    unsafe {
-        dict.to_jsval(*cx, dict_value.handle_mut());
-    }
-    result.set(dict_value.to_object());
+
+    result.set(JS_NewObject(cx, None));
+    dict.to_jsobject(cx, result);
     Ok(())
 }
 
 fn key_and_value_return(
-    cx: JSContext,
+    cx: &mut JSContext,
     mut result: MutableHandleObject,
     key: HandleValue,
     value: HandleValue,
@@ -196,13 +213,11 @@ fn key_and_value_return(
     dict.value = Some(
         vec![key, value]
             .into_iter()
-            .map(|handle| RootedTraceableBox::from_box(Heap::boxed(handle.get())))
+            .map(|handle| Heap::boxed(handle.get()))
             .collect(),
     );
-    rooted!(in(*cx) let mut dict_value = UndefinedValue());
-    unsafe {
-        dict.to_jsval(*cx, dict_value.handle_mut());
-    }
-    result.set(dict_value.to_object());
+
+    result.set(JS_NewObject(cx, None));
+    dict.to_jsobject(cx, result);
     Ok(())
 }

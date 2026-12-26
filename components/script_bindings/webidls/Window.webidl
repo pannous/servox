@@ -16,12 +16,12 @@
     readonly attribute Location location;
   readonly attribute History history;
   readonly attribute CustomElementRegistry customElements;
-  //[Replaceable] readonly attribute BarProp locationbar;
-  //[Replaceable] readonly attribute BarProp menubar;
-  //[Replaceable] readonly attribute BarProp personalbar;
-  //[Replaceable] readonly attribute BarProp scrollbars;
-  //[Replaceable] readonly attribute BarProp statusbar;
-  //[Replaceable] readonly attribute BarProp toolbar;
+  [Replaceable] readonly attribute BarProp locationbar;
+  [Replaceable] readonly attribute BarProp menubar;
+  [Replaceable] readonly attribute BarProp personalbar;
+  [Replaceable] readonly attribute BarProp scrollbars;
+  [Replaceable] readonly attribute BarProp statusbar;
+  [Replaceable] readonly attribute BarProp toolbar;
   attribute DOMString status;
   [CrossOriginCallable] undefined close();
   [CrossOriginReadable] readonly attribute boolean closed;
@@ -60,9 +60,6 @@
   //void print();
   //any showModalDialog(DOMString url, optional any argument);
 
-  unsigned long requestAnimationFrame(FrameRequestCallback callback);
-  undefined cancelAnimationFrame(unsigned long handle);
-
   [Throws, CrossOriginCallable]
   undefined postMessage(any message, USVString targetOrigin, optional sequence<object> transfer = []);
   [Throws, CrossOriginCallable]
@@ -82,7 +79,7 @@ partial interface Window {
 // https://drafts.csswg.org/cssom/#extensions-to-the-window-interface
 partial interface Window {
    [NewObject]
-   CSSStyleDeclaration getComputedStyle(Element elt, optional DOMString pseudoElt);
+   CSSStyleProperties getComputedStyle(Element elt, optional DOMString pseudoElt);
 };
 
 // http://dev.w3.org/csswg/cssom-view/#extensions-to-the-window-interface
@@ -103,6 +100,7 @@ dictionary ScrollToOptions : ScrollOptions {
 partial interface Window {
   [Exposed=(Window), NewObject] MediaQueryList matchMedia(DOMString query);
   [SameObject, Replaceable] readonly attribute Screen screen;
+  [Pref="dom_visual_viewport_enabled", SameObject, Replaceable] readonly attribute VisualViewport? visualViewport;
 
   // browsing context
   undefined moveTo(long x, long y);
@@ -128,27 +126,17 @@ partial interface Window {
 
   // client
   [Replaceable] readonly attribute long screenX;
+  [Replaceable] readonly attribute long screenLeft;
   [Replaceable] readonly attribute long screenY;
+  [Replaceable] readonly attribute long screenTop;
   [Replaceable] readonly attribute long outerWidth;
   [Replaceable] readonly attribute long outerHeight;
   [Replaceable] readonly attribute double devicePixelRatio;
 };
 
-// Proprietary extensions.
-partial interface Window {
-  [Pref="dom_servo_helpers_enabled"]
-  undefined debug(DOMString arg);
-  [Pref="dom_servo_helpers_enabled"]
-  undefined gc();
-  [Pref="dom_servo_helpers_enabled"]
-  undefined js_backtrace();
-};
-
 // WebDriver extensions
 partial interface Window {
   // Shouldn't be public, but just to make things work for now
-  undefined webdriverCallback(optional any result);
-  undefined webdriverException(optional any result);
   Element? webdriverElement(DOMString id);
   WindowProxy? webdriverFrame(DOMString id);
   WindowProxy webdriverWindow(DOMString id);
@@ -157,18 +145,15 @@ partial interface Window {
 
 // https://html.spec.whatwg.org/multipage/#dom-sessionstorage
 interface mixin WindowSessionStorage {
-  readonly attribute Storage sessionStorage;
+  [Throws] readonly attribute Storage sessionStorage;
 };
 Window includes WindowSessionStorage;
 
 // https://html.spec.whatwg.org/multipage/#dom-localstorage
 interface mixin WindowLocalStorage {
-  readonly attribute Storage localStorage;
+  [Throws] readonly attribute Storage localStorage;
 };
 Window includes WindowLocalStorage;
-
-// http://w3c.github.io/animation-timing/#framerequestcallback
-callback FrameRequestCallback = undefined (DOMHighResTimeStamp time);
 
 partial interface Window {
    [Pref="css_animations_testing_enabled"]

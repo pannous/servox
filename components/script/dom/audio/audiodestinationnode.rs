@@ -3,6 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::reflector::reflect_dom_object;
 
 use crate::dom::audio::audionode::{AudioNode, AudioNodeOptionsHelper, MAX_CHANNEL_COUNT};
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
@@ -10,10 +12,8 @@ use crate::dom::bindings::codegen::Bindings::AudioDestinationNodeBinding::AudioD
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
     AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
 };
-use crate::dom::bindings::reflector::reflect_dom_object;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct AudioDestinationNode {
@@ -28,7 +28,7 @@ impl AudioDestinationNode {
         let node_options =
             options.unwrap_or(2, ChannelCountMode::Max, ChannelInterpretation::Speakers);
         AudioDestinationNode {
-            node: AudioNode::new_inherited_for_id(
+            node: AudioNode::new_inherited(
                 Some(context.destination_node()),
                 context,
                 node_options,
@@ -38,15 +38,15 @@ impl AudioDestinationNode {
         }
     }
 
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         context: &BaseAudioContext,
         options: &AudioNodeOptions,
-        can_gc: CanGc,
     ) -> DomRoot<AudioDestinationNode> {
         let node = AudioDestinationNode::new_inherited(context, options);
-        reflect_dom_object(Box::new(node), global, can_gc)
+        reflect_dom_object(cx, Box::new(node), global)
     }
 }
 

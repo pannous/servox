@@ -20,7 +20,7 @@ from .base import (CallbackHandler,
                    RefTestImplementation,
                    TestharnessExecutor,
                    TimedRunner,
-                   WdspecExecutor,
+                   PytestExecutor,
                    get_pages,
                    strip_server)
 from .protocol import (AccessibilityProtocolPart,
@@ -122,6 +122,9 @@ class MarionetteBaseProtocolPart(BaseProtocolPart):
 
     def load(self, url):
         self.marionette.navigate(url)
+
+    def refresh(self):
+        self.marionette.refresh()
 
     def wait(self):
         try:
@@ -403,6 +406,26 @@ class MarionetteSelectorProtocolPart(SelectorProtocolPart):
     def setup(self):
         self.marionette = self.parent.marionette
 
+    def elements_by_selector_array(self, selectors):
+        shadow_roots = []
+        selectors = selectors.copy()
+        selectors.reverse()
+
+        while selectors:
+            selector = selectors.pop()
+            intermediate = []
+            if not shadow_roots:
+                intermediate = self.marionette.find_elements("css selector", selector)
+            else:
+                for root in shadow_roots:
+                    intermediate.extend(root.find_elements("css selector", selector))
+
+            if (selectors):
+                shadow_roots = [element.shadow_root for element in intermediate]
+                shadow_roots = [root for root in shadow_roots if root is not None]
+            else:
+                return intermediate
+
     def elements_by_selector(self, selector):
         return self.marionette.find_elements("css selector", selector)
 
@@ -447,6 +470,16 @@ class MarionetteSendKeysProtocolPart(SendKeysProtocolPart):
 class MarionetteWindowProtocolPart(WindowProtocolPart):
     def setup(self):
         self.marionette = self.parent.marionette
+
+    def create(self, type_hint=None):
+        # The client's open() always sends "type", which WebDriver:NewWindow
+        # rejects when null, so send the command directly and omit the key
+        # to let Marionette choose the default. focus is Marionette-specific;
+        # False retains focus on the test window.
+        body = {"focus": False}
+        if type_hint is not None:
+            body["type"] = type_hint
+        return self.marionette._send_message("WebDriver:NewWindow", body)["handle"]
 
     def minimize(self):
         return self.marionette.minimize_window()
@@ -577,8 +610,8 @@ class MarionetteGenerateTestReportProtocolPart(GenerateTestReportProtocolPart):
     def setup(self):
         self.marionette = self.parent.marionette
 
-    def generate_test_report(self, config):
-        raise NotImplementedError("generate_test_report not yet implemented")
+    def generate_test_report(self, message):
+        self.marionette.generate_test_report(message)
 
 class MarionetteVirtualAuthenticatorProtocolPart(VirtualAuthenticatorProtocolPart):
     def setup(self):
@@ -731,6 +764,12 @@ class MarionetteAccessibilityProtocolPart(AccessibilityProtocolPart):
     def get_computed_role(self, element):
         return element.computed_role
 
+    def get_accessibility_properties_for_element(self, element):
+        return element.accessibility_properties
+
+    def get_accessibility_properties_for_accessibility_node(self, id):
+        return self.marionette.get_accessibility_properties_for_accessibility_node(id)
+
 
 class MarionetteVirtualSensorProtocolPart(VirtualSensorProtocolPart):
     def setup(self):
@@ -796,7 +835,7 @@ class MarionetteWebExtensionsProtocolPart(WebExtensionsProtocolPart):
             extension_path = self.parent.test_dir + path
             extension_id = self.addons.install(extension_path, temp=True)
 
-        return {'extension': extension_id}
+        return extension_id
 
     def uninstall_web_extension(self, extension_id):
         return self.addons.uninstall(extension_id)
@@ -892,8 +931,9 @@ class MarionetteProtocol(Protocol):
         return True
 
     def on_environment_change(self, old_environment, new_environment):
-        # Unset all the old prefs
-        for name in old_environment.get("prefs", {}).keys():
+        # Unset all the old prefs, in the reverse of the order they were set, so
+        # that prefs which depend on earlier ones are restored first.
+        for name in reversed(old_environment.get("prefs", {}).keys()):
             value = self.executor.original_pref_values[name]
             if value is None:
                 self.prefs.clear(name)
@@ -1172,7 +1212,8 @@ class MarionetteRefTestExecutor(RefTestExecutor):
                 self.has_window = False
 
             if not self.has_window:
-                self.protocol.base.create_window(type="window")
+                test_window = self.protocol.base.create_window(type="window")
+                self.protocol.base.set_window(test_window)
                 # Resize the browser window so that its inner dimensions have
                 # exactly a size of 800x600 pixels, which means ignoring all
                 # visible toolbars and sidebars.
@@ -1226,7 +1267,10 @@ class MarionetteRefTestExecutor(RefTestExecutor):
     def _screenshot(self, protocol, url, timeout):
         protocol.testdriver.run(url, self.wait_script)
 
-        screenshot = protocol.marionette.screenshot(full=False)
+        # Capture via drawWindow (compositor readback) rather than drawSnapshot
+        # so the screenshot reflects what is actually composited on screen,
+        # e.g. an in-progress view transition (bug 2008054).
+        screenshot = protocol.marionette.screenshot(full=False, readback=True)
         # strip off the data:img/png, part of the url
         if screenshot.startswith("data:image/png;base64,"):
             screenshot = screenshot.split(",", 1)[1]
@@ -1257,7 +1301,7 @@ class InternalRefTestImplementation(RefTestImplementation):
                 "cacheScreenshots": self.executor.cache_screenshots}
         if self.executor.group_metadata is not None:
             data["urlCount"] = {urljoin(self.executor.server_url(key[0]), key[1]):value
-                                for key, value in self.executor.group_metadata.get("url_count", {}).items()
+                                for key, value in self.executor.group_metadata.extra.get("url_count", {}).items()
                                 if value > 1}
         self.chrome_scope = chrome_scope
         if chrome_scope:
@@ -1329,11 +1373,20 @@ class MarionetteCrashtestExecutor(CrashtestExecutor):
         self.original_pref_values = {}
         self.debug = debug
 
+        self.install_extensions = browser.extensions
+
         with open(os.path.join(here, "test-wait.js")) as f:
             self.wait_script = f.read() % {"classname": "test-wait"}
 
         if marionette is None:
             do_delayed_imports()
+
+    def setup(self, runner, protocol=None):
+        super().setup(runner, protocol)
+        for extension_path in self.install_extensions:
+            self.logger.info("Installing extension from %s" % extension_path)
+            addons = Addons(self.protocol.marionette)
+            addons.install(extension_path)
 
     def is_alive(self):
         return self.protocol.is_alive()
@@ -1443,7 +1496,7 @@ class MarionettePrintRefTestExecutor(MarionetteRefTestExecutor):
         return screenshots
 
 
-class MarionetteWdspecExecutor(WdspecExecutor):
+class MarionettePytestExecutor(PytestExecutor):
     def __init__(self, logger, browser, *args, **kwargs):
         super().__init__(logger, browser, *args, **kwargs)
 
@@ -1453,3 +1506,13 @@ class MarionetteWdspecExecutor(WdspecExecutor):
         for option in ["androidPackage", "androidDeviceSerial", "env"]:
             if hasattr(browser, option):
                 self.capabilities["moz:firefoxOptions"][option] = getattr(browser, option)
+
+    @property
+    def session_config(self):
+        config = super().session_config
+        if hasattr(self.browser, "adb_binary"):
+            config["android"] = {
+                "adb_binary": self.browser.adb_binary,
+                "device_serial": self.browser.androidDeviceSerial,
+            }
+        return config

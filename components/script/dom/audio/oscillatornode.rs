@@ -3,22 +3,27 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
-use std::f32;
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
 use js::rust::HandleObject;
-use servo_media::audio::node::{AudioNodeInit, AudioNodeMessage, AudioNodeType};
+use script_bindings::codegen::GenericBindings::BaseAudioContextBinding::BaseAudioContextMethods;
+use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_media::audio::audio_node::{AudioNodeInit, AudioNodeMessage, AudioNodeType};
+use servo_media::audio::graph::NodeId;
 use servo_media::audio::oscillator_node::{
     OscillatorNodeMessage, OscillatorNodeOptions as ServoMediaOscillatorOptions,
     OscillatorType as ServoMediaOscillatorType,
 };
 use servo_media::audio::param::ParamType;
+use servo_media::audio::periodic_wave::PeriodicWave as ServoMediaPeriodicWave;
 
 use crate::conversions::Convert;
-use crate::dom::audio::audionode::AudioNodeOptionsHelper;
+use crate::dom::audio::audionode::{AudioNode, AudioNodeOptionsHelper};
 use crate::dom::audio::audioparam::AudioParam;
 use crate::dom::audio::audioscheduledsourcenode::AudioScheduledSourceNode;
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
+use crate::dom::audionode::UnwrappedAudioNodeOptions;
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
     ChannelCountMode, ChannelInterpretation,
 };
@@ -27,10 +32,9 @@ use crate::dom::bindings::codegen::Bindings::OscillatorNodeBinding::{
     OscillatorNodeMethods, OscillatorOptions, OscillatorType,
 };
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
-use crate::dom::bindings::reflector::reflect_dom_object_with_proto;
 use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::types::PeriodicWave;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct OscillatorNode {
@@ -41,26 +45,75 @@ pub(crate) struct OscillatorNode {
 }
 
 impl OscillatorNode {
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    pub(crate) fn new_inherited(
+    fn new_inherited(
+        node_id: Option<NodeId>,
+        context: &BaseAudioContext,
+        node_options: UnwrappedAudioNodeOptions,
+        oscillator_type: OscillatorType,
+        frequency: &AudioParam,
+        detune: &AudioParam,
+    ) -> Self {
+        OscillatorNode {
+            source_node: AudioScheduledSourceNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                0, /* inputs */
+                1, /* outputs */
+            ),
+            oscillator_type: Cell::new(oscillator_type),
+            frequency: Dom::from_ref(frequency),
+            detune: Dom::from_ref(detune),
+        }
+    }
+}
+
+impl OscillatorNodeMethods<crate::DomTypeHolder> for OscillatorNode {
+    /// <https://webaudio.github.io/web-audio-api/#dom-oscillatornode-oscillatornode>
+    fn Constructor(
+        cx: &mut JSContext,
         window: &Window,
+        proto: Option<HandleObject>,
         context: &BaseAudioContext,
         options: &OscillatorOptions,
-        can_gc: CanGc,
-    ) -> Fallible<OscillatorNode> {
+    ) -> Fallible<DomRoot<OscillatorNode>> {
+        if matches!(options.type_, OscillatorType::Custom) && options.periodicWave.is_none() {
+            return Err(Error::InvalidState(Some(String::from(
+                "Can not set oscillator type to custom without providing a periodic wave",
+            ))));
+        }
+
+        let oscillator_type = if options.periodicWave.is_some() {
+            OscillatorType::Custom
+        } else {
+            options.type_
+        };
+
         let node_options =
             options
                 .parent
                 .unwrap_or(2, ChannelCountMode::Max, ChannelInterpretation::Speakers);
-        let source_node = AudioScheduledSourceNode::new_inherited(
-            AudioNodeInit::OscillatorNode(options.convert()),
-            context,
-            node_options,
-            0, /* inputs */
-            1, /* outputs */
-        )?;
-        let node_id = source_node.node().node_id();
+        if AudioNode::channel_count_check(node_options.count) {
+            return Err(Error::NotSupported(Some(String::from(
+                "Channel count not supported",
+            ))));
+        }
+
+        let maybe_periodic_wave = options.periodicWave.as_deref().map(|x| x.convert());
+
+        let options = ServoMediaOscillatorOptions {
+            oscillator_type: convert_oscillator_options(oscillator_type, maybe_periodic_wave)?,
+            freq: *options.frequency,
+            detune: *options.detune,
+        };
+        let audio_node_init = AudioNodeInit::OscillatorNode(options);
+        let node_id =
+            AudioNode::generate_audio_node_id(cx, &node_options, audio_node_init, context);
+
+        let nyquist = (*context.SampleRate()) / 2.;
+        // <https://webaudio.github.io/web-audio-api/#dom-oscillatornode-frequency>
         let frequency = AudioParam::new(
+            cx,
             window,
             context,
             node_id,
@@ -68,11 +121,13 @@ impl OscillatorNode {
             ParamType::Frequency,
             AutomationRate::A_rate,
             440.,
-            f32::MIN,
-            f32::MAX,
-            can_gc,
+            -nyquist,
+            nyquist,
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-oscillatornode-detune>
+        let detune_max = 1200. * f32::MAX.log2();
         let detune = AudioParam::new(
+            cx,
             window,
             context,
             node_id,
@@ -80,55 +135,33 @@ impl OscillatorNode {
             ParamType::Detune,
             AutomationRate::A_rate,
             0.,
-            -440. / 2.,
-            440. / 2.,
-            can_gc,
+            -detune_max,
+            detune_max,
         );
-        Ok(OscillatorNode {
-            source_node,
-            oscillator_type: Cell::new(options.type_),
-            frequency: Dom::from_ref(&frequency),
-            detune: Dom::from_ref(&detune),
-        })
-    }
-
-    pub(crate) fn new(
-        window: &Window,
-        context: &BaseAudioContext,
-        options: &OscillatorOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<OscillatorNode>> {
-        Self::new_with_proto(window, None, context, options, can_gc)
-    }
-
-    #[cfg_attr(crown, allow(crown::unrooted_must_root))]
-    fn new_with_proto(
-        window: &Window,
-        proto: Option<HandleObject>,
-        context: &BaseAudioContext,
-        options: &OscillatorOptions,
-        can_gc: CanGc,
-    ) -> Fallible<DomRoot<OscillatorNode>> {
-        let node = OscillatorNode::new_inherited(window, context, options, can_gc)?;
         Ok(reflect_dom_object_with_proto(
-            Box::new(node),
+            cx,
+            Box::new(OscillatorNode::new_inherited(
+                node_id,
+                context,
+                node_options,
+                oscillator_type,
+                &frequency,
+                &detune,
+            )),
             window,
             proto,
-            can_gc,
         ))
     }
-}
 
-impl OscillatorNodeMethods<crate::DomTypeHolder> for OscillatorNode {
-    /// <https://webaudio.github.io/web-audio-api/#dom-oscillatornode-oscillatornode>
-    fn Constructor(
-        window: &Window,
-        proto: Option<HandleObject>,
-        can_gc: CanGc,
-        context: &BaseAudioContext,
-        options: &OscillatorOptions,
-    ) -> Fallible<DomRoot<OscillatorNode>> {
-        OscillatorNode::new_with_proto(window, proto, context, options, can_gc)
+    /// <https://webaudio.github.io/web-audio-api/#dom-oscillatornode-setperiodicwave>
+    fn SetPeriodicWave(&self, periodic_wave: &PeriodicWave) -> ErrorResult {
+        self.oscillator_type.set(OscillatorType::Custom);
+        self.source_node
+            .node()
+            .message(AudioNodeMessage::OscillatorNode(
+                OscillatorNodeMessage::SetPeriodicWave(periodic_wave.convert()),
+            ));
+        Ok(())
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-oscillatornode-frequency>
@@ -149,37 +182,37 @@ impl OscillatorNodeMethods<crate::DomTypeHolder> for OscillatorNode {
     /// <https://webaudio.github.io/web-audio-api/#dom-oscillatornode-type>
     fn SetType(&self, type_: OscillatorType) -> ErrorResult {
         if type_ == OscillatorType::Custom {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some(
+                "Use setPeriodicWave() to set a custom type".into(),
+            )));
         }
         self.oscillator_type.set(type_);
         self.source_node
             .node()
             .message(AudioNodeMessage::OscillatorNode(
-                OscillatorNodeMessage::SetOscillatorType(type_.convert()),
+                OscillatorNodeMessage::SetOscillatorType(convert_oscillator_options(type_, None)?),
             ));
         Ok(())
     }
 }
 
-impl Convert<ServoMediaOscillatorOptions> for &OscillatorOptions {
-    fn convert(self) -> ServoMediaOscillatorOptions {
-        ServoMediaOscillatorOptions {
-            oscillator_type: self.type_.convert(),
-            freq: *self.frequency,
-            detune: *self.detune,
-            periodic_wave_options: None, // XXX
-        }
-    }
-}
-
-impl Convert<ServoMediaOscillatorType> for OscillatorType {
-    fn convert(self) -> ServoMediaOscillatorType {
-        match self {
-            OscillatorType::Sine => ServoMediaOscillatorType::Sine,
-            OscillatorType::Square => ServoMediaOscillatorType::Square,
-            OscillatorType::Sawtooth => ServoMediaOscillatorType::Sawtooth,
-            OscillatorType::Triangle => ServoMediaOscillatorType::Triangle,
-            OscillatorType::Custom => ServoMediaOscillatorType::Custom,
-        }
+// Helper function because Convert trait is not sufficient to handle Custom variant
+fn convert_oscillator_options(
+    oscillator_type: OscillatorType,
+    maybe_periodic_wave: Option<ServoMediaPeriodicWave>,
+) -> Fallible<ServoMediaOscillatorType> {
+    match oscillator_type {
+        OscillatorType::Sine => Ok(ServoMediaOscillatorType::Sine),
+        OscillatorType::Square => Ok(ServoMediaOscillatorType::Square),
+        OscillatorType::Sawtooth => Ok(ServoMediaOscillatorType::Sawtooth),
+        OscillatorType::Triangle => Ok(ServoMediaOscillatorType::Triangle),
+        OscillatorType::Custom => {
+            let Some(periodic_wave) = maybe_periodic_wave else {
+                return Err(Error::InvalidState(Some(String::from(
+                    "Can not have oscillator type custom without a periodic wave",
+                ))));
+            };
+            Ok(ServoMediaOscillatorType::Custom(periodic_wave))
+        },
     }
 }

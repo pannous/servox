@@ -1,11 +1,8 @@
-features:
-- name: image-orientation
-  files:
-  - image-orientation-*
-- name: gradient-interpolation
-  files:
-  - "gradient-interpolation-*"
-- name: smooth
-  files:
-  - image-rendering-computed.html
-  - image-rendering-valid.html
+rules:
+- gradient-color-mix-variadic-*: [color-mix-variadic]
+- gradient-position-*: [gradients]
+- gradient-interpolation-*: [gradient-interpolation]
+- image-orientation-*: [image-orientation]
+- image-rendering-*: [image-rendering]
+- object-fit-*: [object-fit]
+- object-position-*: [object-position]

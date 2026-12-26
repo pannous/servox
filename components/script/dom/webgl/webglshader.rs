@@ -5,27 +5,35 @@
 // https://www.khronos.org/registry/webgl/specs/latest/1.0/webgl.idl
 use std::cell::Cell;
 use std::os::raw::c_int;
+use std::rc::Rc;
 use std::sync::Once;
 
-use canvas_traits::webgl::{
+use dom_struct::dom_struct;
+use js::context::JSContext;
+use mozangle::shaders::{BuiltInResources, CompileOptions, Output, ShaderValidator};
+use script_bindings::cell::DomRefCell;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::reflect_weak_referenceable_dom_object;
+use script_bindings::weakref::WeakRef;
+use servo_canvas_traits::webgl::{
     GLLimits, GlType, WebGLCommand, WebGLError, WebGLResult, WebGLSLVersion, WebGLShaderId,
     WebGLVersion, webgl_channel,
 };
-use dom_struct::dom_struct;
-use mozangle::shaders::{BuiltInResources, CompileOptions, Output, ShaderValidator};
+#[cfg(feature = "webgl")]
+use {
+    crate::dom::webgl::extensions::WebGLExtensions,
+    crate::dom::webgl::extensions::extfragdepth::EXTFragDepth,
+    crate::dom::webgl::extensions::extshadertexturelod::EXTShaderTextureLod,
+    crate::dom::webgl::extensions::oesstandardderivatives::OESStandardDerivatives,
+    crate::dom::webgl::webglobject::WebGLObject,
+    crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext},
+    crate::dom::webglrenderingcontext::capture_webgl_backtrace,
+};
 
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
-use crate::dom::webgl::extensions::WebGLExtensions;
-use crate::dom::webgl::extensions::extfragdepth::EXTFragDepth;
-use crate::dom::webgl::extensions::extshadertexturelod::EXTShaderTextureLod;
-use crate::dom::webgl::extensions::oesstandardderivatives::OESStandardDerivatives;
-use crate::dom::webgl::webglobject::WebGLObject;
-use crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext};
-use crate::script_runtime::CanGc;
 
 #[derive(Clone, Copy, Debug, JSTraceable, MallocSizeOf, PartialEq)]
 pub(crate) enum ShaderCompilationStatus {
@@ -34,17 +42,47 @@ pub(crate) enum ShaderCompilationStatus {
     Failed,
 }
 
+#[derive(JSTraceable, MallocSizeOf)]
+struct DroppableWebGLShader {
+    context: WeakRef<WebGLRenderingContext>,
+    #[no_trace]
+    id: WebGLShaderId,
+    marked_for_deletion: Cell<bool>,
+}
+
+impl DroppableWebGLShader {
+    fn send_with_fallibility(&self, command: WebGLCommand, fallibility: Operation) {
+        if let Some(root) = self.context.root() {
+            let result = root.sender().send(command, capture_webgl_backtrace());
+            if matches!(fallibility, Operation::Infallible) {
+                result.expect("Operation failed");
+            }
+        }
+    }
+
+    fn mark_for_deletion(&self, operation_fallibility: Operation) {
+        if !self.marked_for_deletion.get() {
+            self.marked_for_deletion.set(true);
+            self.send_with_fallibility(WebGLCommand::DeleteShader(self.id), operation_fallibility);
+        }
+    }
+}
+
+impl Drop for DroppableWebGLShader {
+    fn drop(&mut self) {
+        self.mark_for_deletion(Operation::Fallible);
+    }
+}
+
 #[dom_struct]
 pub(crate) struct WebGLShader {
     webgl_object: WebGLObject,
-    #[no_trace]
-    id: WebGLShaderId,
     gl_type: u32,
-    source: DomRefCell<DOMString>,
-    info_log: DomRefCell<DOMString>,
-    marked_for_deletion: Cell<bool>,
+    source: DomRefCell<TracedDOMString>,
+    info_log: DomRefCell<TracedDOMString>,
     attached_counter: Cell<u32>,
     compilation_status: Cell<ShaderCompilationStatus>,
+    droppable: DroppableWebGLShader,
 }
 
 static GLSLANG_INITIALIZATION: Once = Once::new();
@@ -54,17 +92,21 @@ impl WebGLShader {
         GLSLANG_INITIALIZATION.call_once(|| ::mozangle::shaders::initialize().unwrap());
         Self {
             webgl_object: WebGLObject::new_inherited(context),
-            id,
             gl_type: shader_type,
             source: Default::default(),
             info_log: Default::default(),
-            marked_for_deletion: Cell::new(false),
             attached_counter: Cell::new(0),
             compilation_status: Cell::new(ShaderCompilationStatus::NotCompiled),
+            droppable: DroppableWebGLShader {
+                context: WeakRef::new(context),
+                id,
+                marked_for_deletion: Cell::new(false),
+            },
         }
     }
 
     pub(crate) fn maybe_new(
+        cx: &mut JSContext,
         context: &WebGLRenderingContext,
         shader_type: u32,
     ) -> Option<DomRoot<Self>> {
@@ -73,26 +115,26 @@ impl WebGLShader {
         receiver
             .recv()
             .unwrap()
-            .map(|id| WebGLShader::new(context, id, shader_type, CanGc::note()))
+            .map(|id| WebGLShader::new(cx, context, id, shader_type))
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         context: &WebGLRenderingContext,
         id: WebGLShaderId,
         shader_type: u32,
-        can_gc: CanGc,
     ) -> DomRoot<Self> {
-        reflect_dom_object(
-            Box::new(WebGLShader::new_inherited(context, id, shader_type)),
+        reflect_weak_referenceable_dom_object(
+            cx,
+            Rc::new(WebGLShader::new_inherited(context, id, shader_type)),
             &*context.global(),
-            can_gc,
         )
     }
 }
 
 impl WebGLShader {
     pub(crate) fn id(&self) -> WebGLShaderId {
-        self.id
+        self.droppable.id
     }
 
     pub(crate) fn gl_type(&self) -> u32 {
@@ -108,11 +150,11 @@ impl WebGLShader {
         limits: &GLLimits,
         ext: &WebGLExtensions,
     ) -> WebGLResult<()> {
-        if self.marked_for_deletion.get() && !self.is_attached() {
+        if self.droppable.marked_for_deletion.get() && !self.is_attached() {
             return Err(WebGLError::InvalidValue);
         }
         if self.compilation_status.get() != ShaderCompilationStatus::NotCompiled {
-            debug!("Compiling already compiled shader {}", self.id);
+            debug!("Compiling already compiled shader {}", self.id());
         }
 
         let source = self.source.borrow();
@@ -214,13 +256,13 @@ impl WebGLShader {
                 // will succeed.
                 // It could be interesting to retrieve the info log from the paint thread though
                 self.upcast()
-                    .send_command(WebGLCommand::CompileShader(self.id, translated_source));
+                    .send_command(WebGLCommand::CompileShader(self.id(), translated_source));
                 self.compilation_status
                     .set(ShaderCompilationStatus::Succeeded);
             },
             Err(error) => {
                 self.compilation_status.set(ShaderCompilationStatus::Failed);
-                debug!("Shader {} compilation failed: {}", self.id, error);
+                debug!("Shader {} compilation failed: {}", self.id(), error);
             },
         }
 
@@ -233,19 +275,15 @@ impl WebGLShader {
     /// and delete it as if calling glDeleteShader.
     /// Currently does not check if shader is attached
     pub(crate) fn mark_for_deletion(&self, operation_fallibility: Operation) {
-        if !self.marked_for_deletion.get() {
-            self.marked_for_deletion.set(true);
-            self.upcast()
-                .send_with_fallibility(WebGLCommand::DeleteShader(self.id), operation_fallibility);
-        }
+        self.droppable.mark_for_deletion(operation_fallibility);
     }
 
     pub(crate) fn is_marked_for_deletion(&self) -> bool {
-        self.marked_for_deletion.get()
+        self.droppable.marked_for_deletion.get()
     }
 
     pub(crate) fn is_deleted(&self) -> bool {
-        self.marked_for_deletion.get() && !self.is_attached()
+        self.droppable.marked_for_deletion.get() && !self.is_attached()
     }
 
     pub(crate) fn is_attached(&self) -> bool {
@@ -263,26 +301,20 @@ impl WebGLShader {
 
     /// glGetShaderInfoLog
     pub(crate) fn info_log(&self) -> DOMString {
-        self.info_log.borrow().clone()
+        self.info_log.borrow().clone().root()
     }
 
     /// Get the shader source
     pub(crate) fn source(&self) -> DOMString {
-        self.source.borrow().clone()
+        self.source.borrow().clone().root()
     }
 
     /// glShaderSource
     pub(crate) fn set_source(&self, source: DOMString) {
-        *self.source.borrow_mut() = source;
+        *self.source.borrow_mut() = source.traced();
     }
 
     pub(crate) fn successfully_compiled(&self) -> bool {
         self.compilation_status.get() == ShaderCompilationStatus::Succeeded
-    }
-}
-
-impl Drop for WebGLShader {
-    fn drop(&mut self) {
-        self.mark_for_deletion(Operation::Fallible);
     }
 }

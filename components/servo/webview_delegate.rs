@@ -3,27 +3,30 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
-use base::generic_channel::{GenericSender, SendResult};
-use base::id::PipelineId;
-use constellation_traits::EmbedderToConstellationMessage;
 use embedder_traits::{
-    AlertResponse, AllowOrDeny, AuthenticationResponse, ConfirmResponse, ContextMenuAction,
-    ContextMenuElementInformation, ContextMenuItem, Cursor, EmbedderControlId,
-    EmbedderControlResponse, FilePickerRequest, FilterPattern, GamepadHapticEffectType,
-    InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent, Notification,
-    PermissionFeature, PromptResponse, RgbColor, ScreenGeometry, SelectElementOptionOrOptgroup,
-    SimpleDialogRequest, TraversalId, WebResourceRequest, WebResourceResponse,
-    WebResourceResponseMsg,
+    AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
+    ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
+    ContextMenuItem, EmbedderControlId, EmbedderControlResponse, FilePickerRequest, FilterPattern,
+    InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
+    NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
+    SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
+    WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
 };
-use ipc_channel::ipc::IpcSender;
-use serde::Serialize;
+use paint_api::rendering_context::RenderingContext;
+use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
+use servo_base::id::{CursorId, PipelineId};
+use servo_constellation_traits::EmbedderToConstellationMessage;
+use tokio::sync::mpsc::UnboundedSender as TokioSender;
+use tokio::sync::oneshot::Sender;
 use url::Url;
 use webrender_api::units::{DeviceIntPoint, DeviceIntRect, DeviceIntSize};
 
 use crate::proxies::ConstellationProxy;
-use crate::responders::ServoErrorSender;
-use crate::{RegisterOrUnregister, WebView};
+use crate::responders::{AutomaticResponder, OneshotSender, ServoErrorSender};
+use crate::webview::Cursor;
+use crate::{RegisterOrUnregister, Servo, WebView, WebViewBuilder};
 
 /// A request to navigate a [`WebView`] or one of its inner frames. This can be handled
 /// asynchronously. If not handled, the request will automatically be allowed.
@@ -35,6 +38,7 @@ pub struct NavigationRequest {
 }
 
 impl NavigationRequest {
+    /// Allow this navigation request to proceed.
     pub fn allow(mut self) {
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::AllowNavigationResponse(
@@ -44,6 +48,7 @@ impl NavigationRequest {
         self.response_sent = true;
     }
 
+    /// Deny this navigation request, preventing the navigation from proceeding.
     pub fn deny(mut self) {
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::AllowNavigationResponse(
@@ -66,49 +71,7 @@ impl Drop for NavigationRequest {
     }
 }
 
-/// Sends a response over an IPC channel, or a default response on [`Drop`] if no response was sent.
-pub(crate) struct IpcResponder<T: Serialize> {
-    response_sender: GenericSender<T>,
-    response_sent: bool,
-    /// Always present, except when taken by [`Drop`].
-    default_response: Option<T>,
-}
-
-impl<T: Serialize> IpcResponder<T> {
-    pub(crate) fn new(response_sender: GenericSender<T>, default_response: T) -> Self {
-        Self {
-            response_sender,
-            response_sent: false,
-            default_response: Some(default_response),
-        }
-    }
-
-    pub(crate) fn send(&mut self, response: T) -> SendResult {
-        let result = self.response_sender.send(response);
-        self.response_sent = true;
-        result
-    }
-
-    pub(crate) fn into_inner(self) -> GenericSender<T> {
-        self.response_sender.clone()
-    }
-}
-
-impl<T: Serialize> Drop for IpcResponder<T> {
-    fn drop(&mut self) {
-        if !self.response_sent {
-            let response = self
-                .default_response
-                .take()
-                .expect("Guaranteed by inherent impl");
-            // Don’t notify embedder about send errors for the default response,
-            // since they didn’t send anything and probably don’t care.
-            let _ = self.response_sender.send(response);
-        }
-    }
-}
-
-/// A permissions request for a [`WebView`] The embedder should allow or deny the request,
+/// A permissions request for a [`WebView`]. The embedder should allow or deny the request,
 /// either by reading a cached value or querying the user for permission via the user
 /// interface.
 pub struct PermissionRequest {
@@ -117,20 +80,27 @@ pub struct PermissionRequest {
 }
 
 impl PermissionRequest {
+    /// Get the [`PermissionFeature`] for which permission is being requested by page content.
     pub fn feature(&self) -> PermissionFeature {
         self.requested_feature
     }
 
+    /// Grant permission to the web content to access the requested feature.
     pub fn allow(self) {
         self.allow_deny_request.allow();
     }
 
+    /// Deny permission to the web content to access the requested feature.
     pub fn deny(self) {
         self.allow_deny_request.deny();
     }
 }
 
-pub struct AllowOrDenyRequest(IpcResponder<AllowOrDeny>, ServoErrorSender);
+/// A type used for communicating an allow-or-deny decision from the embedder
+/// to Servo. This is used as a part of requests from Servo to the embedder
+/// to perform certain actions and the request can either be allowed or denied
+/// by the embedder.
+pub struct AllowOrDenyRequest(AutomaticResponder<AllowOrDeny>, ServoErrorSender);
 
 impl AllowOrDenyRequest {
     pub(crate) fn new(
@@ -139,17 +109,30 @@ impl AllowOrDenyRequest {
         error_sender: ServoErrorSender,
     ) -> Self {
         Self(
-            IpcResponder::new(response_sender, default_response),
+            AutomaticResponder::new(response_sender, default_response),
             error_sender,
         )
     }
 
+    pub(crate) fn new_from_callback(
+        callback: GenericCallback<AllowOrDeny>,
+        default_response: AllowOrDeny,
+        error_sender: ServoErrorSender,
+    ) -> Self {
+        Self(
+            AutomaticResponder::new_same_process(Box::new(callback), default_response),
+            error_sender,
+        )
+    }
+
+    /// Allow the action requested by Servo.
     pub fn allow(mut self) {
         if let Err(error) = self.0.send(AllowOrDeny::Allow) {
             self.1.raise_response_send_error(error);
         }
     }
 
+    /// Deny the action requested by Servo.
     pub fn deny(mut self) {
         if let Err(error) = self.0.send(AllowOrDeny::Deny) {
             self.1.raise_response_send_error(error);
@@ -157,11 +140,52 @@ impl AllowOrDenyRequest {
     }
 }
 
+/// A request to register or unregister a custom handler for a scheme.
+/// See <https://html.spec.whatwg.org/multipage/#custom-handlers>
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProtocolHandlerRegistration {
+    /// The scheme for which the hander is being registered or unregistered.
     pub scheme: String,
+    /// The URL to navigate to when loading resources for the given 'scheme'.
+    /// The string "%s" in this URL is used as a placeholder. It will be replaced
+    /// by the URL of the resource to be handled.
     pub url: Url,
+    /// Whether this request is for a new registration or unregistering
+    /// a previously registered handler.
     pub register_or_unregister: RegisterOrUnregister,
+}
+
+/// A request to let the user chose a Bluetooth device.
+pub struct BluetoothDeviceSelectionRequest {
+    devices: Vec<BluetoothDeviceDescription>,
+    responder: AutomaticResponder<Option<String>>,
+}
+
+impl BluetoothDeviceSelectionRequest {
+    pub(crate) fn new(
+        devices: Vec<BluetoothDeviceDescription>,
+        responder: GenericSender<Option<String>>,
+    ) -> Self {
+        Self {
+            devices,
+            responder: AutomaticResponder::new(responder, None),
+        }
+    }
+
+    /// Set the device chosen by the user.
+    pub fn pick_device(mut self, device: &BluetoothDeviceDescription) -> Result<(), SendError> {
+        self.responder.send(Some(device.address.clone()))
+    }
+
+    /// Cancel this request.
+    pub fn cancel(mut self) -> Result<(), SendError> {
+        self.responder.send(None)
+    }
+
+    /// The set of devices that the user can chose from.
+    pub fn devices(&self) -> &Vec<BluetoothDeviceDescription> {
+        &self.devices
+    }
 }
 
 /// A request to authenticate a [`WebView`] navigation. Embedders may choose to prompt
@@ -170,7 +194,7 @@ pub struct ProtocolHandlerRegistration {
 pub struct AuthenticationRequest {
     pub(crate) url: Url,
     pub(crate) for_proxy: bool,
-    pub(crate) responder: IpcResponder<Option<AuthenticationResponse>>,
+    pub(crate) responder: AutomaticResponder<Option<AuthenticationResponse>>,
     pub(crate) error_sender: ServoErrorSender,
 }
 
@@ -178,13 +202,16 @@ impl AuthenticationRequest {
     pub(crate) fn new(
         url: Url,
         for_proxy: bool,
-        response_sender: GenericSender<Option<AuthenticationResponse>>,
+        response_sender: Sender<Option<AuthenticationResponse>>,
         error_sender: ServoErrorSender,
     ) -> Self {
         Self {
             url,
             for_proxy,
-            responder: IpcResponder::new(response_sender, None),
+            responder: AutomaticResponder::new_same_process(
+                Box::new(OneshotSender::from(response_sender)),
+                None,
+            ),
             error_sender,
         }
     }
@@ -213,19 +240,22 @@ impl AuthenticationRequest {
 /// by calling [`WebResourceLoad::intercept`].
 pub struct WebResourceLoad {
     pub request: WebResourceRequest,
-    pub(crate) responder: IpcResponder<WebResourceResponseMsg>,
+    pub(crate) responder: AutomaticResponder<WebResourceResponseMsg>,
     pub(crate) error_sender: ServoErrorSender,
 }
 
 impl WebResourceLoad {
     pub(crate) fn new(
         web_resource_request: WebResourceRequest,
-        response_sender: GenericSender<WebResourceResponseMsg>,
+        response_sender: TokioSender<WebResourceResponseMsg>,
         error_sender: ServoErrorSender,
     ) -> Self {
         Self {
             request: web_resource_request,
-            responder: IpcResponder::new(response_sender, WebResourceResponseMsg::DoNotIntercept),
+            responder: AutomaticResponder::new_same_process(
+                Box::new(response_sender),
+                WebResourceResponseMsg::DoNotIntercept,
+            ),
             error_sender,
         }
     }
@@ -234,6 +264,7 @@ impl WebResourceLoad {
     pub fn request(&self) -> &WebResourceRequest {
         &self.request
     }
+
     /// Intercept this [`WebResourceLoad`] and control the response via the returned
     /// [`InterceptedWebResourceLoad`].
     pub fn intercept(mut self, response: WebResourceResponse) -> InterceptedWebResourceLoad {
@@ -242,7 +273,7 @@ impl WebResourceLoad {
         }
         InterceptedWebResourceLoad {
             request: self.request.clone(),
-            response_sender: self.responder.into_inner(),
+            response_sender: self.responder,
             finished: false,
             error_sender: self.error_sender,
         }
@@ -256,7 +287,7 @@ impl WebResourceLoad {
 /// this interception will automatically be finished when dropped.
 pub struct InterceptedWebResourceLoad {
     pub request: WebResourceRequest,
-    pub(crate) response_sender: GenericSender<WebResourceResponseMsg>,
+    pub(crate) response_sender: AutomaticResponder<WebResourceResponseMsg>,
     pub(crate) finished: bool,
     pub(crate) error_sender: ServoErrorSender,
 }
@@ -264,7 +295,7 @@ pub struct InterceptedWebResourceLoad {
 impl InterceptedWebResourceLoad {
     /// Send a chunk of response body data. It's possible to make subsequent calls to
     /// this method when streaming body data.
-    pub fn send_body_data(&self, data: Vec<u8>) {
+    pub fn send_body_data(&mut self, data: Vec<u8>) {
         if let Err(error) = self
             .response_sender
             .send(WebResourceResponseMsg::SendBodyData(data))
@@ -296,13 +327,12 @@ impl InterceptedWebResourceLoad {
 
 impl Drop for InterceptedWebResourceLoad {
     fn drop(&mut self) {
-        if !self.finished {
-            if let Err(error) = self
+        if !self.finished &&
+            let Err(error) = self
                 .response_sender
                 .send(WebResourceResponseMsg::FinishLoad)
-            {
-                self.error_sender.raise_response_send_error(error);
-            }
+        {
+            self.error_sender.raise_response_send_error(error);
         }
     }
 }
@@ -327,9 +357,12 @@ pub enum EmbedderControl {
     /// The menu that is actually shown the user may be customized, but custom menu entries
     /// must be handled by the embedder.
     ContextMenu(ContextMenu),
+    /// HTML elements' attributes that are represented as tooltips.
+    Tooltip(TooltipControl),
 }
 
 impl EmbedderControl {
+    /// Return the unique identifier for this embedder control.
     pub fn id(&self) -> EmbedderControlId {
         match self {
             EmbedderControl::SelectElement(select_element) => select_element.id,
@@ -338,8 +371,14 @@ impl EmbedderControl {
             EmbedderControl::InputMethod(input_method) => input_method.id,
             EmbedderControl::SimpleDialog(simple_dialog) => simple_dialog.id(),
             EmbedderControl::ContextMenu(context_menu) => context_menu.id,
+            EmbedderControl::Tooltip(tooltip) => tooltip.id,
         }
     }
+}
+
+pub struct TooltipControl {
+    pub id: EmbedderControlId,
+    pub text: String,
 }
 
 /// Represents a context menu opened on web content.
@@ -412,10 +451,9 @@ impl Drop for ContextMenu {
 /// Represents a dialog triggered by clicking a `<select>` element.
 pub struct SelectElement {
     pub(crate) id: EmbedderControlId,
-    pub(crate) options: Vec<SelectElementOptionOrOptgroup>,
-    pub(crate) selected_option: Option<usize>,
     pub(crate) position: DeviceIntRect,
     pub(crate) constellation_proxy: ConstellationProxy,
+    pub(crate) select_element_request: SelectElementRequest,
     pub(crate) response_sent: bool,
 }
 
@@ -433,30 +471,39 @@ impl SelectElement {
     }
 
     /// Consecutive `<option>` elements outside of an `<optgroup>` will be combined
-    /// into a single anonymous group, whose [`label`](SelectElementGroup::label) is `None`.
+    /// into a single anonymous group without a label.
     pub fn options(&self) -> &[SelectElementOptionOrOptgroup] {
-        &self.options
+        &self.select_element_request.options
     }
 
-    /// Mark a single option as selected.
+    /// Set the options that are selected.
     ///
-    /// If there is already a selected option and the `<select>` element does not
-    /// support selecting multiple options, then the previous option will be unselected.
-    pub fn select(&mut self, id: Option<usize>) {
-        self.selected_option = id;
+    /// `selected_options` is a vector of indices into the array returned by [`Self::options`].
+    ///
+    /// If other options have previously been selected, this set of options
+    /// will replace them.
+    pub fn select(&mut self, selected_options: Vec<usize>) {
+        self.select_element_request.selected_options = selected_options
     }
 
-    pub fn selected_option(&self) -> Option<usize> {
-        self.selected_option
+    /// Get the currently selected options, represented by indices into the array
+    /// returned by [`Self::options`].
+    pub fn selected_options(&self) -> Vec<usize> {
+        self.select_element_request.selected_options.clone()
     }
 
-    /// Resolve the prompt with the options that have been selected by calling [select] previously.
+    /// Whether this `<select>` supports selecting multiple options.
+    pub fn allow_select_multiple(&self) -> bool {
+        self.select_element_request.allow_select_multiple
+    }
+
+    /// Resolve the prompt with the options that have been selected by calling [`Self::select`] previously.
     pub fn submit(mut self) {
         self.response_sent = true;
         self.constellation_proxy
             .send(EmbedderToConstellationMessage::EmbedderControlResponse(
                 self.id,
-                EmbedderControlResponse::SelectElement(self.selected_option()),
+                EmbedderControlResponse::SelectElement(self.selected_options()),
             ));
     }
 }
@@ -467,7 +514,7 @@ impl Drop for SelectElement {
             self.constellation_proxy
                 .send(EmbedderToConstellationMessage::EmbedderControlResponse(
                     self.id,
-                    EmbedderControlResponse::SelectElement(self.selected_option()),
+                    EmbedderControlResponse::SelectElement(self.selected_options()),
                 ));
         }
     }
@@ -501,11 +548,13 @@ impl ColorPicker {
         self.current_color
     }
 
+    /// Set the selected color for this [`ColorPicker`]. Passing `None` behaves as if the default
+    /// color was selected.
     pub fn select(&mut self, color: Option<RgbColor>) {
         self.current_color = color;
     }
 
-    /// Resolve the prompt with the options that have been selected by calling [select] previously.
+    /// Resolve the prompt with the options that have been selected by calling [`Self::select`] previously.
     pub fn submit(mut self) {
         self.response_sent = true;
         self.constellation_proxy
@@ -528,12 +577,11 @@ impl Drop for ColorPicker {
     }
 }
 
-/// Represents a dialog triggered by clicking a `<input type=color>` element.
+/// Represents a dialog triggered by clicking a `<input type=file>` element.
 pub struct FilePicker {
     pub(crate) id: EmbedderControlId,
     pub(crate) file_picker_request: FilePickerRequest,
-    pub(crate) response_sender: GenericSender<Option<Vec<PathBuf>>>,
-    pub(crate) response_sent: bool,
+    pub(crate) response_sender: Option<Sender<Option<Vec<PathBuf>>>>,
 }
 
 impl FilePicker {
@@ -542,12 +590,20 @@ impl FilePicker {
         self.id
     }
 
+    /// Get the file filter patterns for this [`FilePicker`], which specify the types
+    /// of files that are displayed in the dialog.
     pub fn filter_patterns(&self) -> &[FilterPattern] {
         &self.file_picker_request.filter_patterns
     }
 
+    /// Whether or not this file picker allows selecting multiple files at once.
     pub fn allow_select_multiple(&self) -> bool {
         self.file_picker_request.allow_select_multiple
+    }
+
+    /// Whether or not this file picker selects directories instead of files.
+    pub fn select_directory(&self) -> bool {
+        self.file_picker_request.select_directory
     }
 
     /// Get the currently selected files in this [`FilePicker`]. This is initially the files that
@@ -556,29 +612,32 @@ impl FilePicker {
         &self.file_picker_request.current_paths
     }
 
+    /// Set the selected files for this [`FilePicker`].
     pub fn select(&mut self, paths: &[PathBuf]) {
         self.file_picker_request.current_paths = paths.to_owned();
     }
 
-    /// Resolve the prompt with the options that have been selected by calling [select] previously.
+    /// Resolve the prompt with the files that have been selected by calling [`Self::select`] previously.
     pub fn submit(mut self) {
-        let _ = self.response_sender.send(Some(std::mem::take(
-            &mut self.file_picker_request.current_paths,
-        )));
-        self.response_sent = true;
+        if let Some(sender) = self.response_sender.take() {
+            let _ = sender.send(Some(std::mem::take(
+                &mut self.file_picker_request.current_paths,
+            )));
+        }
     }
 
     /// Tell Servo that the file picker was dismissed with no selection.
     pub fn dismiss(mut self) {
-        let _ = self.response_sender.send(None);
-        self.response_sent = true;
+        if let Some(sender) = self.response_sender.take() {
+            let _ = sender.send(None);
+        }
     }
 }
 
 impl Drop for FilePicker {
     fn drop(&mut self) {
-        if !self.response_sent {
-            let _ = self.response_sender.send(None);
+        if let Some(sender) = self.response_sender.take() {
+            let _ = sender.send(None);
         }
     }
 }
@@ -591,9 +650,15 @@ pub struct InputMethodControl {
     pub(crate) insertion_point: Option<u32>,
     pub(crate) position: DeviceIntRect,
     pub(crate) multiline: bool,
+    pub(crate) allow_virtual_keyboard: bool,
 }
 
 impl InputMethodControl {
+    /// Return the [`EmbedderControlId`] associated with this element.
+    pub fn id(&self) -> EmbedderControlId {
+        self.id
+    }
+
     /// Return the type of input method that initated this request.
     pub fn input_method_type(&self) -> InputMethodType {
         self.input_method_type
@@ -622,6 +687,13 @@ impl InputMethodControl {
     pub fn multiline(&self) -> bool {
         self.multiline
     }
+
+    /// Whether the virtual keyboard should be shown for this input method event.
+    /// This is currently true for input method events that happen after the user has
+    /// interacted with page contents via an input event.
+    pub fn allow_virtual_keyboard(&self) -> bool {
+        self.allow_virtual_keyboard
+    }
 }
 
 /// [Simple dialogs](https://html.spec.whatwg.org/multipage/#simple-dialogs) are synchronous dialogs
@@ -634,6 +706,7 @@ pub enum SimpleDialog {
 }
 
 impl SimpleDialog {
+    #[doc(hidden)]
     pub fn message(&self) -> &str {
         match self {
             SimpleDialog::Alert(alert_dialog) => alert_dialog.message(),
@@ -642,6 +715,7 @@ impl SimpleDialog {
         }
     }
 
+    #[doc(hidden)]
     pub fn confirm(self) {
         match self {
             SimpleDialog::Alert(alert_dialog) => alert_dialog.confirm(),
@@ -650,6 +724,7 @@ impl SimpleDialog {
         }
     }
 
+    #[doc(hidden)]
     pub fn dismiss(self) {
         match self {
             SimpleDialog::Alert(alert_dialog) => alert_dialog.confirm(),
@@ -728,6 +803,7 @@ impl Drop for AlertDialog {
 }
 
 impl AlertDialog {
+    /// Get the message text of this [`AlertDialog`], which is set by web content.
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -751,6 +827,7 @@ pub struct ConfirmDialog {
 }
 
 impl ConfirmDialog {
+    /// Get the message text of this [`ConfirmDialog`], which is set by web content.
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -778,10 +855,10 @@ impl Drop for ConfirmDialog {
 
 /// A [`prompt()`](https://html.spec.whatwg.org/multipage/#dom-prompt).
 ///
-/// The prompt dialog is expected to be represented by a mesage, a text entry field, and
+/// The prompt dialog is expected to be represented by a message, a text entry field, and
 /// an "Ok" and "Cancel" buttons. When "Ok" is selected the current prompt value is sent
 /// as the response to the DOM API. A default value may be sent with the [`PromptDialog`],
-/// which be be retrieved by calling [`Self::current_value`]. Before calling [`Self::ok`]
+/// which be be retrieved by calling [`Self::current_value`]. Before calling [`Self::confirm`]
 /// or as the prompt field changes, the embedder is expected to call
 /// [`Self::set_current_value`].
 pub struct PromptDialog {
@@ -801,14 +878,17 @@ impl Drop for PromptDialog {
 }
 
 impl PromptDialog {
+    /// Get the message text of this [`PromptDialog`], which is set by web content.
     pub fn message(&self) -> &str {
         &self.message
     }
 
+    /// Get the current value of the prompt's text entry field.
     pub fn current_value(&self) -> &str {
         &self.current_value
     }
 
+    /// Set the current value of the prompt's text entry field.
     pub fn set_current_value(&mut self, new_value: &str) {
         self.current_value = new_value.to_owned()
     }
@@ -829,6 +909,26 @@ impl PromptDialog {
     }
 }
 
+/// A request from Servo to embedder to open a new auxiliary [`WebView`], typically
+/// triggered by page content calling DOM APIs like `window.open()`.
+///
+/// Refer to the documentation of [`WebViewDelegate::request_create_new`] for more information.
+pub struct CreateNewWebViewRequest {
+    pub(crate) servo: Servo,
+    pub(crate) responder: AutomaticResponder<Option<NewWebViewDetails>>,
+}
+
+impl CreateNewWebViewRequest {
+    /// Returns a [`WebViewBuilder`] that can be used to create a new auxiliary [`WebView`].
+    pub fn builder(self, rendering_context: Rc<dyn RenderingContext>) -> WebViewBuilder {
+        WebViewBuilder::new_for_create_request(&self.servo, rendering_context, self.responder)
+    }
+}
+
+/// A trait that the embedder can implement to customize the behaviour of a [`WebView`] or to
+/// listen to events from a [`WebView`]. Multiple [`WebView`]s can share the same delegate
+/// instance. A [`WebView`]'s delegate needs to be set at the time of creation using
+/// [`WebViewBuilder::delegate`].
 pub trait WebViewDelegate {
     /// Get the [`ScreenGeometry`] for this [`WebView`]. If this is unimplemented or returns `None`
     /// the screen will have the size of the [`WebView`]'s `RenderingContext` and `WebView` will be
@@ -845,9 +945,6 @@ pub trait WebViewDelegate {
     /// The status text of the currently loaded page in this [`WebView`] has changed. The new
     /// status text can accessed via [`WebView::status_text`].
     fn notify_status_text_changed(&self, _webview: WebView, _status: Option<String>) {}
-    /// This [`WebView`] has either become focused or lost focus. Whether or not the
-    /// [`WebView`] is focused can be accessed via [`WebView::focused`].
-    fn notify_focus_changed(&self, _webview: WebView, _focused: bool) {}
     /// This [`WebView`] has either started to animate or stopped animating. When a
     /// [`WebView`] is animating, it is up to the embedding application ensure that
     /// `Servo::spin_event_loop` is called at regular intervals in order to update the
@@ -857,10 +954,13 @@ pub trait WebViewDelegate {
     /// status can accessed via [`WebView::load_status`].
     fn notify_load_status_changed(&self, _webview: WebView, _status: LoadStatus) {}
     /// The [`Cursor`] of the currently loaded page in this [`WebView`] has changed. The new
-    /// cursor can accessed via [`WebView::cursor`].
-    fn notify_cursor_changed(&self, _webview: WebView, _: Cursor) {}
+    /// cursor can be accessed via [`WebView::cursor`].
+    fn notify_cursor_changed(&self, _webview: WebView, _cursor: Cursor) {}
+    /// The given cached custom cursors in this [`WebView`] have been removed from the stored registry.
+    /// The client should do any necessary cleanup to remove references to these cursors.
+    fn notify_custom_cursors_removed(&self, _webview: WebView, _cursors: &[CursorId]) {}
     /// The favicon of the currently loaded page in this [`WebView`] has changed. The new
-    /// favicon [`Image`] can accessed via [`WebView::favicon`].
+    /// favicon [`Image`](embedder_traits::Image) can accessed via [`WebView::favicon`].
     fn notify_favicon_changed(&self, _webview: WebView) {}
     /// Notify the embedder that it needs to present a new frame.
     fn notify_new_frame_ready(&self, _webview: WebView) {}
@@ -869,7 +969,7 @@ pub trait WebViewDelegate {
     /// back navigation, and forward navigation modify this index.
     fn notify_history_changed(&self, _webview: WebView, _entries: Vec<Url>, _current: usize) {}
     /// A history traversal operation is complete.
-    fn notify_traversal_complete(&self, _webview: WebView, _: TraversalId) {}
+    fn notify_traversal_complete(&self, _webview: WebView, _traversal_id: TraversalId) {}
     /// Page content has closed this [`WebView`] via `window.close()`. It's the embedder's
     /// responsibility to remove the [`WebView`] from the interface when this notification
     /// occurs.
@@ -878,7 +978,13 @@ pub trait WebViewDelegate {
     /// An input event passed to this [`WebView`] via [`WebView::notify_input_event`] has been handled
     /// by Servo. This allows post-procesing of input events, such as chaining up unhandled events
     /// to parent UI elements.
-    fn notify_input_event_handled(&self, _webview: WebView, _: InputEventId, _: InputEventResult) {}
+    fn notify_input_event_handled(
+        &self,
+        _webview: WebView,
+        _event_id: InputEventId,
+        _result: InputEventResult,
+    ) {
+    }
     /// A pipeline in the webview panicked. First string is the reason, second one is the backtrace.
     fn notify_crashed(&self, _webview: WebView, _reason: String, _backtrace: Option<String>) {}
     /// Notifies the embedder about media session events
@@ -889,7 +995,7 @@ pub trait WebViewDelegate {
     /// mode and to show or hide extra UI elements. Regardless of how the notification is handled,
     /// the page will enter or leave fullscreen state internally according to the [Fullscreen
     /// API](https://fullscreen.spec.whatwg.org/).
-    fn notify_fullscreen_state_changed(&self, _webview: WebView, _: bool) {}
+    fn notify_fullscreen_state_changed(&self, _webview: WebView, _is_fullscreen: bool) {}
 
     /// Whether or not to allow a [`WebView`] to load a URL in its main frame or one of its
     /// nested `<iframe>`s. [`NavigationRequest`]s are accepted by default.
@@ -898,7 +1004,7 @@ pub trait WebViewDelegate {
     /// of its nested `<iframe>`s. By default, unloads are allowed.
     fn request_unload(&self, _webview: WebView, _unload_request: AllowOrDenyRequest) {}
     /// Move the window to a point.
-    fn request_move_to(&self, _webview: WebView, _: DeviceIntPoint) {}
+    fn request_move_to(&self, _webview: WebView, _point: DeviceIntPoint) {}
     /// Whether or not to allow a [`WebView`] to (un)register a protocol handler (e.g. `mailto:`).
     /// Typically an embedder application will show a permissions prompt when this happens
     /// to confirm a protocol handler is allowed. By default, requests are denied.
@@ -917,17 +1023,32 @@ pub trait WebViewDelegate {
     /// size. For instance, a reasonable limitation might be that the final size is no
     /// larger than the screen size.
     fn request_resize_to(&self, _webview: WebView, _requested_outer_size: DeviceIntSize) {}
-    /// Whether or not to allow script to open a new `WebView`. If not handled by the
-    /// embedder, these requests are automatically denied.
-    fn request_open_auxiliary_webview(&self, _parent_webview: WebView) -> Option<WebView> {
-        None
-    }
-
+    /// This method is called when web content makes a request to open a new
+    /// `WebView`, such as via the [`window.open`] DOM API. If this request is
+    /// ignored, no new `WebView` will be opened. Embedders can handle this method by
+    /// using the provided [`CreateNewWebViewRequest`] to build a new `WebView`.
+    ///
+    /// ```ignore
+    /// fn request_create_new(&self, parent_webview: WebView, request: CreateNewWebViewRequest) {
+    ///     let webview = request
+    ///         .builder(self.rendering_context())
+    ///         .delegate(parent_webview.delegate())
+    ///         .build();
+    ///     self.register_webview(webview);
+    /// }
+    /// ```
+    ///
+    /// **Important:** It is important to keep a live handle to the new `WebView` in the application or
+    /// it will be immediately destroyed.
+    ///
+    /// [`window.open`]: https://developer.mozilla.org/en-US/docs/Web/API/Window/open
+    fn request_create_new(&self, _parent_webview: WebView, _request: CreateNewWebViewRequest) {}
     /// Content in a [`WebView`] is requesting permission to access a feature requiring
     /// permission from the user. The embedder should allow or deny the request, either by
     /// reading a cached value or querying the user for permission via the user interface.
-    fn request_permission(&self, _webview: WebView, _: PermissionRequest) {}
+    fn request_permission(&self, _webview: WebView, _request: PermissionRequest) {}
 
+    /// Request that the embedder supply credentials to use for HTTP authentication.
     fn request_authentication(
         &self,
         _webview: WebView,
@@ -936,14 +1057,11 @@ pub trait WebViewDelegate {
     }
 
     /// Open dialog to select bluetooth device.
-    /// TODO: This API needs to be reworked to match the new model of how responses are sent.
     fn show_bluetooth_device_dialog(
         &self,
         _webview: WebView,
-        _: Vec<String>,
-        response_sender: GenericSender<Option<String>>,
+        _request: BluetoothDeviceSelectionRequest,
     ) {
-        let _ = response_sender.send(None);
     }
 
     /// Request that the embedder show UI elements for form controls that are not integrated
@@ -956,18 +1074,6 @@ pub trait WebViewDelegate {
     /// After this point, any further responses to that request will be ignored.
     fn hide_embedder_control(&self, _webview: WebView, _control_id: EmbedderControlId) {}
 
-    /// Request to play a haptic effect on a connected gamepad.
-    fn play_gamepad_haptic_effect(
-        &self,
-        _webview: WebView,
-        _: usize,
-        _: GamepadHapticEffectType,
-        _: IpcSender<bool>,
-    ) {
-    }
-    /// Request to stop a haptic effect on a connected gamepad.
-    fn stop_gamepad_haptic_effect(&self, _webview: WebView, _: usize, _: IpcSender<bool>) {}
-
     /// Triggered when this [`WebView`] will load a web (HTTP/HTTPS) resource. The load may be
     /// intercepted and alternate contents can be loaded by the client by calling
     /// [`WebResourceLoad::intercept`]. If not handled, the load will continue as normal.
@@ -979,6 +1085,23 @@ pub trait WebViewDelegate {
 
     /// Request to display a notification.
     fn show_notification(&self, _webview: WebView, _notification: Notification) {}
+
+    /// A console message was logged by content in this [`WebView`].
+    /// <https://developer.mozilla.org/en-US/docs/Web/API/Console_API>
+    fn show_console_message(&self, _webview: WebView, _level: ConsoleLogLevel, _message: String) {}
+
+    /// There is a new accessibility tree update from this [`WebView`].
+    ///
+    /// Generally the impl should send this update to an AccessKit adapter, but it may need to queue
+    /// the update for later, if the [graft node] for this [`WebView`] has not yet been created
+    /// *and* your impl is unable to create it (and send that update to AccessKit) before sending
+    /// this update to AccessKit. For more details, see [`WebView::set_accessibility_active`].
+    fn notify_accessibility_tree_update(
+        &self,
+        _webview: WebView,
+        _tree_update: accesskit::TreeUpdate,
+    ) {
+    }
 }
 
 pub(crate) struct DefaultWebViewDelegate;
@@ -990,7 +1113,7 @@ mod test {
 
     #[test]
     fn test_allow_deny_request() {
-        use base::generic_channel;
+        use servo_base::generic_channel;
 
         use crate::responders::ServoErrorChannel;
 
@@ -1056,15 +1179,13 @@ mod test {
 
     #[test]
     fn test_authentication_request() {
-        use base::generic_channel;
-
         use crate::responders::ServoErrorChannel;
 
         let url = Url::parse("https://example.com").expect("Guaranteed by argument");
 
         // Explicit response yields that response and nothing else
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel");
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
         let request = AuthenticationRequest::new(url.clone(), false, sender, errors.sender());
         request.authenticate("diffie".to_owned(), "hunter2".to_owned());
         assert_eq!(
@@ -1079,7 +1200,7 @@ mod test {
 
         // No response yields None response and nothing else
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel");
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
         let request = AuthenticationRequest::new(url.clone(), false, sender, errors.sender());
         drop(request);
         assert_eq!(receiver.try_recv().ok(), Some(None));
@@ -1088,7 +1209,7 @@ mod test {
 
         // Explicit response when receiver disconnected yields error
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         let request = AuthenticationRequest::new(url.clone(), false, sender, errors.sender());
         drop(receiver);
         request.authenticate("diffie".to_owned(), "hunter2".to_owned());
@@ -1096,7 +1217,7 @@ mod test {
 
         // No response when receiver disconnected yields no error
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel");
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         let request = AuthenticationRequest::new(url.clone(), false, sender, errors.sender());
         drop(receiver);
         drop(request);
@@ -1105,7 +1226,6 @@ mod test {
 
     #[test]
     fn test_web_resource_load() {
-        use base::generic_channel;
         use http::{HeaderMap, Method, StatusCode};
 
         use crate::responders::ServoErrorChannel;
@@ -1113,7 +1233,11 @@ mod test {
         let web_resource_request = || WebResourceRequest {
             method: Method::GET,
             headers: HeaderMap::default(),
-            url: Url::parse("https://example.com").expect("Guaranteed by argument"),
+            url: Url::parse("https://example.com")
+                .expect("Guaranteed by argument")
+                .into(),
+            destination: content_security_policy::Destination::Document,
+            referrer_url: None,
             is_for_main_frame: false,
             is_redirect: false,
         };
@@ -1126,7 +1250,7 @@ mod test {
 
         // Explicit intercept with explicit cancel yields Start and Cancel and nothing else
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel");
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         request.intercept(web_resource_response()).cancel();
         assert!(matches!(
@@ -1142,7 +1266,7 @@ mod test {
 
         // Explicit intercept with no further action yields Start and FinishLoad and nothing else
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel");
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(request.intercept(web_resource_response()));
         assert!(matches!(
@@ -1158,7 +1282,7 @@ mod test {
 
         // No response yields DoNotIntercept and nothing else
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel");
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(request);
         assert!(matches!(
@@ -1170,7 +1294,7 @@ mod test {
 
         // Explicit intercept with explicit cancel when receiver disconnected yields error
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel");
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(receiver);
         request.intercept(web_resource_response()).cancel();
@@ -1178,7 +1302,7 @@ mod test {
 
         // Explicit intercept with no further action when receiver disconnected yields error
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel");
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(receiver);
         drop(request.intercept(web_resource_response()));
@@ -1186,7 +1310,7 @@ mod test {
 
         // No response when receiver disconnected yields no error
         let errors = ServoErrorChannel::default();
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel");
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let request = WebResourceLoad::new(web_resource_request(), sender, errors.sender());
         drop(receiver);
         drop(request);

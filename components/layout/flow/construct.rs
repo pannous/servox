@@ -2,8 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::borrow::Cow;
-
+use layout_api::LayoutNode;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use servo_arc::Arc;
 use style::properties::ComputedValues;
@@ -21,16 +20,22 @@ use crate::cell::ArcRefCell;
 use crate::context::LayoutContext;
 use crate::dom::{BoxSlot, LayoutBox, NodeExt};
 use crate::dom_traversal::{
-    Contents, NodeAndStyleInfo, NonReplacedContents, PseudoElementContentItem, TraversalHandler,
+    BoxTreeString, Contents, NodeAndStyleInfo, NonReplacedContents, PseudoElementContentItem,
+    TraversalHandler,
 };
 use crate::flow::float::FloatBox;
-use crate::flow::{BlockContainer, BlockFormattingContext, BlockLevelBox};
-use crate::formatting_contexts::IndependentFormattingContext;
+use crate::flow::same_formatting_context_block::SameFormattingContextBlock;
+use crate::flow::{
+    BlockContainer, BlockFormattingContext, BlockFormattingContextKind, BlockLevelBox,
+};
+use crate::formatting_contexts::{
+    IndependentFormattingContext, IndependentFormattingContextContents,
+};
 use crate::fragment_tree::FragmentFlags;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::AbsolutelyPositionedBox;
 use crate::style_ext::{ComputedValuesExt, DisplayGeneratingBox, DisplayInside, DisplayOutside};
-use crate::table::{AnonymousTableContent, Table};
+use crate::table::{AnonymousTableContent, AnonymousTableContentElement, Table};
 
 impl BlockFormattingContext {
     pub(crate) fn construct(
@@ -39,21 +44,23 @@ impl BlockFormattingContext {
         contents: NonReplacedContents,
         propagated_data: PropagatedBoxTreeData,
         is_list_item: bool,
+        kind: BlockFormattingContextKind,
     ) -> Self {
-        Self::from_block_container(BlockContainer::construct(
-            context,
-            info,
-            contents,
-            propagated_data,
-            is_list_item,
-        ))
+        Self::from_block_container(
+            BlockContainer::construct(context, info, contents, propagated_data, is_list_item),
+            kind,
+        )
     }
 
-    pub(crate) fn from_block_container(contents: BlockContainer) -> Self {
+    pub(crate) fn from_block_container(
+        contents: BlockContainer,
+        kind: BlockFormattingContextKind,
+    ) -> Self {
         let contains_floats = contents.contains_floats();
         Self {
             contents,
             contains_floats,
+            kind,
         }
     }
 }
@@ -65,7 +72,7 @@ struct BlockLevelJob<'dom> {
     kind: BlockLevelCreator,
 }
 
-enum BlockLevelCreator {
+pub(crate) enum BlockLevelCreator {
     SameFormattingContextBlock(IntermediateBlockContainer),
     Independent {
         display_inside: DisplayInside,
@@ -88,6 +95,47 @@ enum BlockLevelCreator {
     },
 }
 
+impl BlockLevelCreator {
+    pub(crate) fn new_for_inflow_block_level_element<'dom>(
+        info: &NodeAndStyleInfo<'dom>,
+        display_inside: DisplayInside,
+        contents: Contents,
+        propagated_data: PropagatedBoxTreeData,
+        parent_box_style: &ComputedValues,
+    ) -> Self {
+        match contents {
+            Contents::NonReplaced(contents) => match display_inside {
+                DisplayInside::Flow { is_list_item }
+                    // Fragment flags are just used to indicate whether the element is replaced or a widget,
+                    // and whether it's a body or root propagating its `overflow` to the viewport. We have
+                    // already checked that the former is not the case.
+                    // TODO(#39932): empty flags are wrong when propagating `overflow` to the viewport.
+                    if !info.style.establishes_block_formatting_context(
+                        FragmentFlags::empty(),
+                        parent_box_style,
+                    ) =>
+                {
+                    Self::SameFormattingContextBlock(
+                        IntermediateBlockContainer::Deferred {
+                            contents,
+                            propagated_data,
+                            is_list_item,
+                        },
+                    )
+                },
+                _ => Self::Independent {
+                    display_inside,
+                    contents: Contents::NonReplaced(contents),
+                },
+            },
+            Contents::Replaced(_) | Contents::Widget(_) => Self::Independent {
+                display_inside,
+                contents,
+            },
+        }
+    }
+}
+
 /// A block container that may still have to be constructed.
 ///
 /// Represents either the inline formatting context of an anonymous block
@@ -95,7 +143,7 @@ enum BlockLevelCreator {
 /// of a given element.
 ///
 /// Deferring allows using rayon’s `into_par_iter`.
-enum IntermediateBlockContainer {
+pub(crate) enum IntermediateBlockContainer {
     InlineFormattingContext(BlockContainer),
     Deferred {
         contents: NonReplacedContents,
@@ -130,9 +178,11 @@ pub(crate) struct BlockContainerBuilder<'dom, 'style> {
     /// (see `handle_block_level_element`).
     block_level_boxes: Vec<BlockLevelJob<'dom>>,
 
-    /// Whether or not this builder has yet produced a block which would be
-    /// be considered the first line for the purposes of `text-indent`.
-    have_already_seen_first_line_for_text_indent: bool,
+    /// Whether or not this builder has yet produced an inline formatting context
+    /// with the first formatted line:
+    /// <https://www.w3.org/TR/css-pseudo-4/#first-formatted-line>.
+    /// This is used for `text-indent` and `::first-letter`.
+    have_already_seen_first_formatted_line: bool,
 
     /// The propagated data to use for BoxTree construction.
     propagated_data: PropagatedBoxTreeData,
@@ -168,18 +218,18 @@ impl BlockContainer {
     ) -> BlockContainer {
         let mut builder = BlockContainerBuilder::new(context, info, propagated_data);
 
-        if is_list_item {
-            if let Some((marker_info, marker_contents)) = crate::lists::make_marker(context, info) {
-                match marker_info.style.clone_list_style_position() {
-                    ListStylePosition::Inside => {
-                        builder.handle_list_item_marker_inside(&marker_info, marker_contents)
-                    },
-                    ListStylePosition::Outside => builder.handle_list_item_marker_outside(
-                        &marker_info,
-                        marker_contents,
-                        info.style.clone(),
-                    ),
-                }
+        if is_list_item &&
+            let Some((marker_info, marker_contents)) = crate::lists::make_marker(context, info)
+        {
+            match marker_info.style.get_list_style_position() {
+                ListStylePosition::Inside => {
+                    builder.handle_list_item_marker_inside(&marker_info, marker_contents)
+                },
+                ListStylePosition::Outside => builder.handle_list_item_marker_outside(
+                    &marker_info,
+                    marker_contents,
+                    info.style.clone(),
+                ),
             }
         }
 
@@ -199,7 +249,7 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
             info,
             block_level_boxes: Vec::new(),
             propagated_data,
-            have_already_seen_first_line_for_text_indent: false,
+            have_already_seen_first_formatted_line: false,
             anonymous_box_info: None,
             anonymous_table_content: Vec::new(),
             inline_formatting_context_builder: None,
@@ -216,7 +266,13 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
     fn ensure_inline_formatting_context_builder(&mut self) -> &mut InlineFormattingContextBuilder {
         self.inline_formatting_context_builder
             .get_or_insert_with(|| {
-                let mut builder = InlineFormattingContextBuilder::new(self.info);
+                // ::first-letter must be on the first formatted line.
+                let should_process_first_letter = !self.have_already_seen_first_formatted_line;
+                let mut builder = InlineFormattingContextBuilder::new(
+                    self.info,
+                    self.context,
+                    should_process_first_letter,
+                );
                 for shared_inline_styles in self.display_contents_shared_styles.iter() {
                     builder.enter_display_contents(shared_inline_styles.clone());
                 }
@@ -227,7 +283,7 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
     fn finish_ongoing_inline_formatting_context(&mut self) -> Option<InlineFormattingContext> {
         self.inline_formatting_context_builder.take()?.finish(
             self.context,
-            !self.have_already_seen_first_line_for_text_indent,
+            !self.have_already_seen_first_formatted_line,
             self.info.node.is_single_line_text_input(),
             self.info.style.to_bidi_level(),
         )
@@ -249,7 +305,10 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
         }
 
         let context = self.context;
-        let block_level_boxes = if self.context.use_rayon {
+        let block_level_boxes = if self
+            .context
+            .should_parallelize(self.block_level_boxes.len())
+        {
             self.block_level_boxes
                 .into_par_iter()
                 .map(|block_level_job| block_level_job.finish(context))
@@ -278,15 +337,21 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
         // creation of an inline table. It requires the parent to be an inline box.
         let inline_table = self.currently_processing_inline_box();
 
-        let contents: Vec<AnonymousTableContent<'dom>> =
-            self.anonymous_table_content.drain(..).collect();
-        let last_text = match contents.last() {
-            Some(AnonymousTableContent::Text(info, text)) => Some((info.clone(), text.clone())),
-            _ => None,
-        };
+        let mut contents: Vec<AnonymousTableContent<'dom>> =
+            std::mem::take(&mut self.anonymous_table_content);
+        let last_element_index = contents
+            .iter()
+            .rposition(|content| matches!(content, AnonymousTableContent::Element { .. }))
+            .expect("Anonymous table contents should include some table-level element");
+        let trailing_contents = contents.split_off(last_element_index + 1);
 
-        let (table_info, ifc) =
-            Table::construct_anonymous(self.context, self.info, contents, self.propagated_data);
+        let (table_info, ifc) = Table::construct_anonymous(
+            self.context,
+            self,
+            self.info,
+            contents,
+            self.propagated_data,
+        );
 
         if inline_table {
             self.ensure_inline_formatting_context_builder()
@@ -308,7 +373,7 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
             });
         }
 
-        // If the last element in the anonymous table content is whitespace, that
+        // If the anonymous table contents end with trailing whitespace, that
         // whitespace doesn't actually belong to the table. It should be processed outside
         // ie become a space between the anonymous table and the rest of the block
         // content. Anonymous tables are really only constructed around internal table
@@ -317,8 +382,17 @@ impl<'dom, 'style> BlockContainerBuilder<'dom, 'style> {
         //
         // See https://drafts.csswg.org/css-tables/#fixup-algorithm sections "Remove
         // irrelevant boxes" and "Generate missing parents."
-        if let Some((info, text)) = last_text {
-            self.handle_text(&info, text);
+        for content in trailing_contents {
+            match content {
+                AnonymousTableContent::Text(info, text) => self.handle_text(&info, text),
+                AnonymousTableContent::EnterDisplayContents(styles) => {
+                    self.enter_display_contents(styles)
+                },
+                AnonymousTableContent::LeaveDisplayContents => self.leave_display_contents(),
+                AnonymousTableContent::Element { .. } => {
+                    unreachable!("All elements were placed inside the table")
+                },
+            }
         }
     }
 }
@@ -357,18 +431,20 @@ impl<'dom> TraversalHandler<'dom> for BlockContainerBuilder<'dom, '_> {
             },
             DisplayGeneratingBox::LayoutInternal(_) => {
                 self.anonymous_table_content
-                    .push(AnonymousTableContent::Element {
-                        info: info.clone(),
-                        display,
-                        contents,
-                        box_slot,
-                    });
+                    .push(AnonymousTableContent::Element(Box::new(
+                        AnonymousTableContentElement {
+                            info: info.clone(),
+                            display,
+                            contents,
+                            box_slot,
+                        },
+                    )));
             },
         }
     }
 
-    fn handle_text(&mut self, info: &NodeAndStyleInfo<'dom>, text: Cow<'dom, str>) {
-        if text.is_empty() {
+    fn handle_text(&mut self, info: &NodeAndStyleInfo<'dom>, text: BoxTreeString<'dom>) {
+        if text.is_empty() && !info.node.text_node_needs_caret_placeholder() {
             return;
         }
 
@@ -383,11 +459,19 @@ impl<'dom> TraversalHandler<'dom> for BlockContainerBuilder<'dom, '_> {
             self.finish_anonymous_table_if_needed();
         }
 
-        self.ensure_inline_formatting_context_builder()
-            .push_text(text, info);
+        self.ensure_inline_formatting_context_builder();
+        self.inline_formatting_context_builder
+            .as_mut()
+            .expect("Should be guaranteed by line above")
+            .push_text_with_possible_first_letter(text, info, self.info, self.context);
     }
 
     fn enter_display_contents(&mut self, styles: SharedInlineStyles) {
+        if !self.anonymous_table_content.is_empty() {
+            self.anonymous_table_content
+                .push(AnonymousTableContent::EnterDisplayContents(styles));
+            return;
+        }
         self.display_contents_shared_styles.push(styles.clone());
         if let Some(builder) = self.inline_formatting_context_builder.as_mut() {
             builder.enter_display_contents(styles);
@@ -395,6 +479,11 @@ impl<'dom> TraversalHandler<'dom> for BlockContainerBuilder<'dom, '_> {
     }
 
     fn leave_display_contents(&mut self) {
+        if !self.anonymous_table_content.is_empty() {
+            self.anonymous_table_content
+                .push(AnonymousTableContent::LeaveDisplayContents);
+            return;
+        }
         self.display_contents_shared_styles.pop();
         if let Some(builder) = self.inline_formatting_context_builder.as_mut() {
             builder.leave_display_contents();
@@ -444,7 +533,8 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
         contents: Contents,
         box_slot: BoxSlot<'dom>,
     ) {
-        let old_layout_box = box_slot.take_layout_box_if_undamaged(info.damage);
+        let context = self.context;
+        let old_layout_box = box_slot.take_layout_box();
         let (is_list_item, non_replaced_contents) = match (display_inside, contents) {
             (
                 DisplayInside::Flow { is_list_item },
@@ -452,7 +542,6 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
             ) => (is_list_item, non_replaced_contents),
             (_, contents) => {
                 // If this inline element is an atomic, handle it and return.
-                let context = self.context;
                 let propagated_data = self.propagated_data;
 
                 let construction_callback = || {
@@ -468,43 +557,42 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
                 let atomic = self
                     .ensure_inline_formatting_context_builder()
                     .push_atomic(construction_callback, old_layout_box);
-                box_slot.set(LayoutBox::InlineLevel(vec![atomic]));
+                box_slot.set(LayoutBox::InlineLevel(atomic));
                 return;
             },
         };
 
         // Otherwise, this is just a normal inline box. Whatever happened before, all we need to do
         // before recurring is to remember this ongoing inline level box.
-        self.ensure_inline_formatting_context_builder()
-            .start_inline_box(|| ArcRefCell::new(InlineBox::new(info)), old_layout_box);
+        let inline_builder = self.ensure_inline_formatting_context_builder();
+        let inline_item = inline_builder.start_inline_box(
+            || ArcRefCell::new(InlineBox::new(info, context)),
+            old_layout_box,
+        );
+        box_slot.set(LayoutBox::InlineLevel(inline_item));
 
-        if is_list_item {
-            if let Some((marker_info, marker_contents)) =
-                crate::lists::make_marker(self.context, info)
-            {
-                // Ignore `list-style-position` here:
-                // “If the list item is an inline box: this value is equivalent to `inside`.”
-                // https://drafts.csswg.org/css-lists/#list-style-position-outside
-                self.handle_list_item_marker_inside(&marker_info, marker_contents)
-            }
+        if info.node.is_html_wbr_element() {
+            inline_builder.push_soft_wrap_opportunity();
         }
 
-        // `unwrap` doesn’t panic here because `is_replaced` returned `false`.
+        if is_list_item &&
+            let Some((marker_info, marker_contents)) =
+                crate::lists::make_marker(self.context, info)
+        {
+            // Ignore `list-style-position` here:
+            // “If the list item is an inline box: this value is equivalent to `inside`.”
+            // https://drafts.csswg.org/css-lists/#list-style-position-outside
+            self.handle_list_item_marker_inside(&marker_info, marker_contents)
+        }
+
         non_replaced_contents.traverse(self.context, info, self);
 
         self.finish_anonymous_table_if_needed();
 
-        // As we are ending this inline box, during the course of the `traverse()` above, the ongoing
-        // inline formatting context may have been split around block-level elements. In that case,
-        // more than a single inline box tree item may have been produced for this inline-level box.
-        // `InlineFormattingContextBuilder::end_inline_box()` is returning all of those box tree
-        // items.
-        box_slot.set(LayoutBox::InlineLevel(
-            self.inline_formatting_context_builder
-                .as_mut()
-                .expect("Should be building an InlineFormattingContext")
-                .end_inline_box(),
-        ));
+        self.inline_formatting_context_builder
+            .as_mut()
+            .expect("Should be building an InlineFormattingContext")
+            .end_inline_box();
     }
 
     fn handle_block_level_element(
@@ -514,64 +602,34 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
         contents: Contents,
         box_slot: BoxSlot<'dom>,
     ) {
-        // We just found a block level element, all ongoing inline level boxes
-        // need to be split around it.
-        //
-        // After calling `split_around_block_and_finish`,
-        // `self.inline_formatting_context_builder` is set up with the state
-        // that we want to have after we push the block below.
-        if let Some(inline_formatting_context) = self
-            .inline_formatting_context_builder
-            .as_mut()
-            .and_then(|builder| {
-                builder.split_around_block_and_finish(
-                    self.context,
-                    !self.have_already_seen_first_line_for_text_indent,
-                    self.info.style.to_bidi_level(),
-                )
-            })
-        {
-            self.push_block_level_job_for_inline_formatting_context(inline_formatting_context);
-        }
-
         let propagated_data = self.propagated_data;
-        let kind = match contents {
-            Contents::NonReplaced(contents) => match display_inside {
-                DisplayInside::Flow { is_list_item }
-                    // Fragment flags are just used to indicate that the element is not replaced, so empty
-                    // flags are okay here.
-                    if !info.style.establishes_block_formatting_context(
-                        FragmentFlags::empty()
-                    ) =>
-                {
-                    BlockLevelCreator::SameFormattingContextBlock(
-                        IntermediateBlockContainer::Deferred {
-                            contents,
-                            propagated_data,
-                            is_list_item,
-                        },
-                    )
-                },
-                _ => BlockLevelCreator::Independent {
-                    display_inside,
-                    contents: Contents::NonReplaced(contents),
-                },
-            },
-            Contents::Replaced(_) | Contents::Widget(_) => BlockLevelCreator::Independent {
-                display_inside,
-                contents,
-            },
-        };
-        self.block_level_boxes.push(BlockLevelJob {
+        let kind = BlockLevelCreator::new_for_inflow_block_level_element(
+            info,
+            display_inside,
+            contents,
+            propagated_data,
+            &self.info.style,
+        );
+        let job = BlockLevelJob {
             info: info.clone(),
             box_slot,
             kind,
             propagated_data,
-        });
+        };
+        if let Some(builder) = self.inline_formatting_context_builder.as_mut() {
+            if builder.currently_processing_inline_box() {
+                builder.push_block_level_box(job.finish(self.context));
+                return;
+            }
+            if let Some(context) = self.finish_ongoing_inline_formatting_context() {
+                self.push_block_level_job_for_inline_formatting_context(context);
+            }
+        }
+        self.block_level_boxes.push(job);
 
         // Any block also counts as the first line for the purposes of text indent. Even if
         // they don't actually indent.
-        self.have_already_seen_first_line_for_text_indent = true;
+        self.have_already_seen_first_formatted_line = true;
     }
 
     fn handle_absolutely_positioned_element(
@@ -604,10 +662,10 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
                     contents,
                 ))
             };
-            let old_layout_box = box_slot.take_layout_box_if_undamaged(info.damage);
+            let old_layout_box = box_slot.take_layout_box();
             let inline_level_box =
                 inline_builder.push_absolutely_positioned_box(constructor, old_layout_box);
-            box_slot.set(LayoutBox::InlineLevel(vec![inline_level_box]));
+            box_slot.set(LayoutBox::InlineLevel(inline_level_box));
             return;
         }
 
@@ -630,22 +688,22 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
         contents: Contents,
         box_slot: BoxSlot<'dom>,
     ) {
-        if let Some(builder) = self.inline_formatting_context_builder.as_mut() {
-            if !builder.is_empty {
-                let constructor = || {
-                    ArcRefCell::new(FloatBox::construct(
-                        self.context,
-                        info,
-                        display_inside,
-                        contents,
-                        self.propagated_data,
-                    ))
-                };
-                let old_layout_box = box_slot.take_layout_box_if_undamaged(info.damage);
-                let inline_level_box = builder.push_float_box(constructor, old_layout_box);
-                box_slot.set(LayoutBox::InlineLevel(vec![inline_level_box]));
-                return;
-            }
+        if let Some(builder) = self.inline_formatting_context_builder.as_mut() &&
+            !builder.is_empty
+        {
+            let constructor = || {
+                ArcRefCell::new(FloatBox::construct(
+                    self.context,
+                    info,
+                    display_inside,
+                    contents,
+                    self.propagated_data,
+                ))
+            };
+            let old_layout_box = box_slot.take_layout_box();
+            let inline_level_box = builder.push_float_box(constructor, old_layout_box);
+            box_slot.set(LayoutBox::InlineLevel(inline_level_box));
+            return;
         }
 
         let kind = BlockLevelCreator::OutOfFlowFloatBox {
@@ -686,7 +744,7 @@ impl<'dom> BlockContainerBuilder<'dom, '_> {
             propagated_data: self.propagated_data,
         });
 
-        self.have_already_seen_first_line_for_text_indent = true;
+        self.have_already_seen_first_formatted_line = true;
     }
 }
 
@@ -694,29 +752,26 @@ impl BlockLevelJob<'_> {
     fn finish(self, context: &LayoutContext) -> ArcRefCell<BlockLevelBox> {
         let info = &self.info;
 
-        // If this `BlockLevelBox` is undamaged and it has been laid out before, reuse
-        // the old one, while being sure to clear the layout cache.
-        if !info.damage.has_box_damage() {
-            if let Some(block_level_box) = match self.box_slot.slot.as_ref() {
-                Some(box_slot) => match &*box_slot.borrow() {
-                    Some(LayoutBox::BlockLevel(block_level_box)) => Some(block_level_box.clone()),
-                    _ => None,
-                },
-                None => None,
-            } {
-                return block_level_box;
-            }
+        // If this `BlockLevelBox` exists, it has been laid out before and is
+        // reusable.
+        if let Some(block_level_box) = match &*self.box_slot.slot.borrow() {
+            Some(LayoutBox::BlockLevel(block_level_box)) => Some(block_level_box.clone()),
+            _ => None,
+        } {
+            return block_level_box;
         }
 
         let block_level_box = match self.kind {
             BlockLevelCreator::SameFormattingContextBlock(intermediate_block_container) => {
                 let contents = intermediate_block_container.finish(context, info);
                 let contains_floats = contents.contains_floats();
-                ArcRefCell::new(BlockLevelBox::SameFormattingContextBlock {
-                    base: LayoutBoxBase::new(info.into(), info.style.clone()),
-                    contents,
-                    contains_floats,
-                })
+
+                let base = LayoutBoxBase::new(info.into(), info.style.clone());
+                base.set_subtree_size(contents.subtree_size() + 1);
+
+                ArcRefCell::new(BlockLevelBox::SameFormattingContextBlock(
+                    SameFormattingContextBlock::new(base, contents, contains_floats),
+                ))
             },
             BlockLevelCreator::Independent {
                 display_inside,
@@ -768,10 +823,14 @@ impl BlockLevelJob<'_> {
                 let block_formatting_context = BlockFormattingContext {
                     contents: block_container,
                     contains_floats: false,
+                    kind: BlockFormattingContextKind::new(info),
                 };
                 ArcRefCell::new(BlockLevelBox::OutsideMarker(OutsideMarker {
-                    base: LayoutBoxBase::new(info.into(), info.style.clone()),
-                    block_formatting_context,
+                    context: IndependentFormattingContext::new(
+                        LayoutBoxBase::new(info.into(), info.style.clone()),
+                        IndependentFormattingContextContents::Flow(block_formatting_context),
+                        self.propagated_data,
+                    ),
                     list_item_style,
                 }))
             },

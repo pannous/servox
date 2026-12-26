@@ -1,11 +1,13 @@
 [package]
-name = "layout"
+name = "servo-layout"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+description.workspace = true
 
 [lib]
 name = "layout"
@@ -17,19 +19,21 @@ doctest = false
 tracing = ["dep:tracing"]
 
 [dependencies]
+accesskit = { workspace = true }
 app_units = { workspace = true }
+arrayvec = { workspace = true }
 atomic_refcell = { workspace = true }
-base = { workspace = true }
 bitflags = { workspace = true }
-compositing_traits = { workspace = true }
-cssparser = { workspace = true }
 data-url = { workspace = true }
 embedder_traits = { workspace = true }
+encoding_rs = { workspace = true }
 euclid = { workspace = true }
-fonts = { path = "../fonts" }
+font-types = { workspace = true }
+fonts = { workspace = true }
 fonts_traits = { workspace = true }
-html5ever = { workspace = true }
-icu_locid = { workspace = true }
+icu_casemap = { workspace = true }
+icu_locale_core = { workspace = true }
+icu_properties = { workspace = true, features = ["compiled_data"] }
 icu_segmenter = { workspace = true }
 itertools = { workspace = true }
 kurbo = { workspace = true }
@@ -38,20 +42,26 @@ log = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
 net_traits = { workspace = true }
+num-derive = { workspace = true }
+num-traits = { workspace = true }
+once_cell = { workspace = true }
+paint_api = { workspace = true }
 parking_lot = { workspace = true }
-pixels = { path = "../pixels" }
+phf = { workspace = true }
+pixels = { workspace = true }
 profile_traits = { workspace = true }
-range = { path = "../range" }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
-script = { path = "../script" }
+script = { workspace = true }
 script_traits = { workspace = true }
 selectors = { workspace = true }
+serde = { workspace = true }
+servo-base = { workspace = true }
+servo-config = { workspace = true }
+servo-geometry = { workspace = true }
 servo-tracing = { workspace = true }
+servo-url = { workspace = true }
 servo_arc = { workspace = true }
-servo_config = { path = "../config" }
-servo_geometry = { path = "../geometry" }
-servo_url = { path = "../url" }
 smallvec = { workspace = true }
 strum = { workspace = true }
 stylo = { workspace = true }
@@ -61,10 +71,16 @@ taffy = { workspace = true }
 tracing = { workspace = true, optional = true }
 unicode-bidi = { workspace = true }
 unicode-script = { workspace = true }
+unicode_categories = { workspace = true }
 url = { workspace = true }
+uuid = { workspace = true }
+web_atoms = { workspace = true }
 webrender_api = { workspace = true }
-xi-unicode = { workspace = true }
+writeable = { workspace = true }
 
 [dev-dependencies]
-num-traits = { workspace = true }
-quickcheck = "1"
+quickcheck = { workspace = true }
+fonts = { workspace = true }
+
+[lints]
+workspace = true

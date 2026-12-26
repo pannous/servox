@@ -7,6 +7,9 @@
 /components/fonts/platform/freetype/ohos/   @jschwe
 /.github/workflows/ohos.yml                 @jschwe
 
+# Reviewers for CI WebDriver scenario tests related code
+/etc/ci/scenario                            @jschwe @yezhizhen
+
 # Reviewers for compositing-related code
 /components/compositing @mrobinson
 
@@ -26,8 +29,11 @@
 /components/shared/canvas @sagudev
 
 # Reviewers for WebGPU related code
+/components/shared/webgpu @sagudev
 /components/webgpu @sagudev
+/components/script_webgpu @sagudev
 /components/script/dom/webgpu @sagudev
+/tests/wpt/webgpu @sagudev
 
 # Reviewers for WebDriver related code
 /components/webdriver_server @yezhizhen
@@ -35,6 +41,10 @@
 
 # Reviewers for XPath related code
 /components/xpath @simonwuelker
+
+# Reviewers for DevTools
+/components/devtools @atbrakhi @eerii
+/components/shared/devtools @atbrakhi @eerii
 
 # Reviewers for CI related code
 /.github/workflows @sagudev

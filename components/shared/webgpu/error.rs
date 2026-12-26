@@ -7,10 +7,10 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use wgpu_core::device::DeviceError;
+use wgpu_types::error::{ErrorType, WebGpuError};
 
 /// <https://www.w3.org/TR/webgpu/#gpu-error-scope>
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ErrorScope {
     pub errors: Vec<Error>,
     pub filter: ErrorFilter,
@@ -25,13 +25,7 @@ impl ErrorScope {
     }
 }
 
-/// <https://www.w3.org/TR/webgpu/#enumdef-gpuerrorfilter>
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-pub enum ErrorFilter {
-    Validation,
-    OutOfMemory,
-    Internal,
-}
+pub use wgpu_types::error::ErrorFilter;
 
 /// <https://www.w3.org/TR/webgpu/#gpuerror>
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -53,6 +47,26 @@ impl fmt::Display for Error {
     }
 }
 
+impl From<wgpu_types::error::Error> for Error {
+    fn from(error: wgpu_types::error::Error) -> Self {
+        match error {
+            wgpu_types::error::Error::OutOfMemory { .. } => Error::OutOfMemory(error.to_string()),
+            wgpu_types::error::Error::Validation { .. } => Error::Validation(error.to_string()),
+            wgpu_types::error::Error::Internal { .. } => Error::Internal(error.to_string()),
+        }
+    }
+}
+
+impl WebGpuError for Error {
+    fn webgpu_error_type(&self) -> ErrorType {
+        match self {
+            Error::Validation(_) => ErrorType::Validation,
+            Error::OutOfMemory(_) => ErrorType::OutOfMemory,
+            Error::Internal(_) => ErrorType::Internal,
+        }
+    }
+}
+
 impl Error {
     pub fn filter(&self) -> ErrorFilter {
         match self {
@@ -69,29 +83,4 @@ impl Error {
             Error::Internal(m) => m,
         }
     }
-
-    // TODO: labels
-    // based on https://github.com/gfx-rs/wgpu/blob/trunk/wgpu/src/backend/wgpu_core.rs#L289
-    pub fn from_error<E: std::error::Error + 'static>(error: E) -> Self {
-        let mut source_opt: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-        while let Some(source) = source_opt {
-            if let Some(DeviceError::OutOfMemory) = source.downcast_ref::<DeviceError>() {
-                return Self::OutOfMemory(error.to_string());
-            }
-            source_opt = source.source();
-        }
-        // TODO: This hack is needed because there are
-        // multiple OutOfMemory error variant in wgpu-core
-        // and even upstream does not handle them correctly
-        if format!("{error:?}").contains("OutOfMemory") {
-            return Self::OutOfMemory(error.to_string());
-        }
-        Self::Validation(error.to_string())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-pub enum PopError {
-    Lost,
-    Empty,
 }

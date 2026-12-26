@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 //@rustc-env:RUSTC_BOOTSTRAP=1
 
-#![allow(dead_code)]
+#![expect(dead_code)]
 
 trait TypeHolderTrait {
     #[crown::unrooted_must_root_lint::must_root]
@@ -20,6 +20,6 @@ impl TypeHolderTrait for TypeHolder {
 struct Foo;
 
 struct MustBeRooted<T: TypeHolderTrait>(T::F);
-//~^ ERROR: Type must be rooted, use #[crown::unrooted_must_root_lint::must_root] on the struct definition to propagate. [crown::unrooted_must_root]
+//~^ ERROR: type must be rooted, use #[crown::unrooted_must_root_lint::must_root] on the struct/enum definition to propagate [crown::unrooted_must_root]
 
 fn main() {}

@@ -13,9 +13,8 @@ import platform
 import subprocess
 from datetime import datetime
 from functools import partial
-from statistics import median, StatisticsError
-from urllib.parse import urlsplit, urlunsplit, urljoin
-
+from statistics import StatisticsError, median
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 DATE = datetime.now().strftime("%Y-%m-%d")
 MACHINE = platform.machine()
@@ -70,7 +69,7 @@ def run_servo_test(testcase, url, date, timeout, is_async):
 
     ua_script_path = "{}/user-agent-js".format(os.getcwd())
     command = [
-        "../../../target/release/servo",
+        "../../../target/release/servoshell",
         url,
         "--userscripts=" + ua_script_path,
         "--headless",

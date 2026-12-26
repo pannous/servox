@@ -8,34 +8,39 @@ use style::selector_parser::RestyleDamage;
 bitflags! {
     /// Individual layout actions that may be necessary after restyling. This is an extension
     /// of `RestyleDamage` from stylo, which only uses the 4 lower bits.
-    #[derive(Clone, Copy, Default, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug,Default, Eq, PartialEq)]
     pub struct LayoutDamage: u16 {
-        /// Recollect the box children for this element, because some of the them will be
-        /// rebuilt.
-        const RECOLLECT_BOX_TREE_CHILDREN = 0b0111_1111_1111 << 4;
+        // Layout Modes
+        //
+        // These should be kept in sync with the layout modes defined in Stylo's `RestyleDamage`.
+        // The entire damage machinery depends on `LayoutDamage` being a superset of `RestyleDamage`.
+        /// Repaint the node itself.
+        const Repaint = 0b0001;
+        /// Rebuilds the stacking contexts.
+        const RebuildStackingContextTree = 0b0011;
+        /// Recalculates the scrollable overflow.
+        const RecalculateOverflow = 0b0111;
+        /// Any other type of damage, which requires running layout again.
+        const Relayout = 0b1111;
+
+        // Layout-specific damage
         /// Clear the cached inline content sizes and recompute them during the next layout.
-        const RECOMPUTE_INLINE_CONTENT_SIZES = 0b1000_0000_0000 << 4;
-        /// Rebuild the entire box for this element, which means that every part of layout
-        /// needs to happen again.
-        const REBUILD_BOX = 0b1111_1111_1111 << 4;
+        const RecomputeInlineContentSizes = 0b1000_0000_0000_0000;
+        /// A descendant was collected as a layout root for fragment tree layout.
+        const DescendantCollectedAsLayoutRoot = 0b0100_0000_0000_0000;
+        /// Rebuild this box and all of its ancestors. Do not rebuild any children. This
+        /// is used when a box's content (such as text content) changes or a descendant
+        /// has box damage ([`Self::BOX_DAMAGE`]).
+        const DescendantHasBoxDamage = 0b0011_1111_1111_0000;
+        /// Rebuild this box, all of its ancestors and all of its descendants. This is the
+        /// most a box can be damaged.
+        const BoxDamage = 0b1111_1111_1111_0000;
     }
 }
 
 impl LayoutDamage {
-    pub fn recollect_box_tree_children() -> RestyleDamage {
-        RestyleDamage::from_bits_retain(LayoutDamage::RECOLLECT_BOX_TREE_CHILDREN.bits())
-    }
-
-    pub fn recompute_inline_content_sizes() -> RestyleDamage {
-        RestyleDamage::from_bits_retain(LayoutDamage::RECOMPUTE_INLINE_CONTENT_SIZES.bits())
-    }
-
-    pub fn rebuild_box_tree() -> RestyleDamage {
-        RestyleDamage::from_bits_retain(LayoutDamage::REBUILD_BOX.bits())
-    }
-
-    pub fn has_box_damage(&self) -> bool {
-        self.intersects(Self::REBUILD_BOX)
+    pub fn only_layout_modes(&self) -> LayoutDamage {
+        self.intersection(LayoutDamage::Relayout)
     }
 }
 
@@ -45,14 +50,8 @@ impl From<RestyleDamage> for LayoutDamage {
     }
 }
 
-impl std::fmt::Debug for LayoutDamage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.contains(Self::REBUILD_BOX) {
-            f.write_str("REBUILD_BOX")
-        } else if self.contains(Self::RECOLLECT_BOX_TREE_CHILDREN) {
-            f.write_str("RECOLLECT_BOX_TREE_CHILDREN")
-        } else {
-            f.write_str("EMPTY")
-        }
+impl From<LayoutDamage> for RestyleDamage {
+    fn from(layout_damage: LayoutDamage) -> Self {
+        RestyleDamage::from_bits_retain(layout_damage.bits())
     }
 }

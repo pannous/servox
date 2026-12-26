@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+// skip-unless CARGO_FEATURE_GAMEPAD
+
 // https://w3c.github.io/gamepad/#gamepad-interface
 [Exposed=Window, Pref="dom_gamepad_enabled"]
 interface Gamepad {
@@ -9,10 +11,17 @@ interface Gamepad {
     readonly attribute long index;
     readonly attribute boolean connected;
     readonly attribute DOMHighResTimeStamp timestamp;
-    readonly attribute DOMString mapping;
-    readonly attribute Float64Array axes;
-    [SameObject] readonly attribute GamepadButtonList buttons;
+    readonly attribute GamepadMappingType mapping;
+    readonly attribute /* FrozenArray<double> */ any axes;
+    readonly attribute /* FrozenArray<GamepadButton> */ any buttons;
     [SameObject] readonly attribute GamepadHapticActuator vibrationActuator;
+};
+
+// https://w3c.github.io/gamepad/#dom-gamepadmappingtype
+enum GamepadMappingType {
+  "",
+  "standard",
+  "xr-standard",
 };
 
 // https://w3c.github.io/gamepad/extensions.html#partial-gamepad-interface

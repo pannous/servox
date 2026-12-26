@@ -6,11 +6,16 @@
 //!
 //! [Firefox JS implementation]: https://searchfox.org/mozilla-central/source/devtools/server/actors/descriptors/process.js
 
+use std::sync::Arc;
+
+use malloc_size_of_derive::MallocSizeOf;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::StreamId;
-use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry};
+use crate::actor::{
+    Actor, ActorEncode, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name,
+};
 use crate::actors::root::DescriptorTraits;
 use crate::protocol::ClientRequest;
 
@@ -22,7 +27,7 @@ struct ListWorkersReply {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProcessActorMsg {
+pub(crate) struct ProcessActorMsg {
     actor: String,
     id: u32,
     is_parent: bool,
@@ -30,13 +35,22 @@ pub struct ProcessActorMsg {
     traits: DescriptorTraits,
 }
 
-pub struct ProcessActor {
+#[derive(MallocSizeOf)]
+pub(crate) struct ProcessActor {
     name: String,
 }
 
 impl Actor for ProcessActor {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn scope(&self) -> ActorScope {
+        ActorScope::Server
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Server
     }
 
     /// The process actor can handle the following messages:
@@ -53,7 +67,7 @@ impl Actor for ProcessActor {
         match msg_type {
             "listWorkers" => {
                 let reply = ListWorkersReply {
-                    from: self.name(),
+                    from: self.name().into(),
                     workers: vec![],
                 };
                 request.reply_final(&reply)?
@@ -66,15 +80,17 @@ impl Actor for ProcessActor {
 }
 
 impl ProcessActor {
-    pub fn new(name: String) -> Self {
-        Self { name }
+    pub fn register(registry: &ActorRegistry) -> Arc<Self> {
+        let name = new_actor_name::<Self>();
+        let actor = Self { name };
+        registry.register::<Self>(actor)
     }
 }
 
 impl ActorEncode<ProcessActorMsg> for ProcessActor {
     fn encode(&self, _: &ActorRegistry) -> ProcessActorMsg {
         ProcessActorMsg {
-            actor: self.name(),
+            actor: self.name().into(),
             id: 0,
             is_parent: true,
             is_windowless_parent: false,

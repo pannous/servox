@@ -8,7 +8,8 @@ from typing import (Any, Callable, Container, Dict, IO, Iterator, Iterable, List
 
 from . import jsonlib
 from . import vcs
-from .item import (ConformanceCheckerTest,
+from .item import (AccessibilityAPIMappingTest,
+                   ConformanceCheckerTest,
                    CrashTest,
                    ManifestItem,
                    ManualTest,
@@ -17,6 +18,7 @@ from .item import (ConformanceCheckerTest,
                    SpecItem,
                    SupportFile,
                    TestharnessTest,
+                   Test262Test,
                    VisualTest,
                    WebDriverSpecTest)
 from .log import get_logger
@@ -46,10 +48,12 @@ item_classes: Dict[Text, Type[ManifestItem]] = {"testharness": TestharnessTest,
                                                 "crashtest": CrashTest,
                                                 "manual": ManualTest,
                                                 "wdspec": WebDriverSpecTest,
+                                                "aamtest": AccessibilityAPIMappingTest,
                                                 "conformancechecker": ConformanceCheckerTest,
                                                 "visual": VisualTest,
                                                 "spec": SpecItem,
-                                                "support": SupportFile}
+                                                "support": SupportFile,
+                                                "test262": Test262Test}
 
 
 def compute_manifest_items(source_file: SourceFile) -> Optional[Tuple[Tuple[Text, ...], Text, Set[ManifestItem], Text]]:
@@ -178,25 +182,28 @@ class Manifest:
                 remaining_manifest_paths.remove(path_parts)
             else:
                 assert self.tests_root is not None
-                source_file = SourceFile(self.tests_root,
-                                         path,
-                                         self.url_base,
-                                         file_hash)
-
-                hash_changed: bool = False
+                source_file = None
 
                 if not is_new:
                     if file_hash is None:
+                        source_file = SourceFile(self.tests_root,
+                                                 path,
+                                                 self.url_base,
+                                                 file_hash)
                         file_hash = source_file.hash
                     remaining_manifest_paths.remove(path_parts)
                     old_type = types[path_parts]
                     old_hash = data[old_type].hashes[path_parts]
-                    if old_hash != file_hash:
-                        hash_changed = True
-                        del data[old_type][path_parts]
+                    if old_hash == file_hash:
+                        continue
+                    del data[old_type][path_parts]
 
-                if is_new or hash_changed:
-                    to_update.append(source_file)
+                if source_file is None:
+                    source_file = SourceFile(self.tests_root,
+                                             path,
+                                             self.url_base,
+                                             file_hash)
+                to_update.append(source_file)
 
         if to_update:
             logger.debug("Computing manifest update for %s items" % len(to_update))

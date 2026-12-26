@@ -2,11 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use base::Epoch;
-use canvas_traits::canvas::*;
-use compositing_traits::CrossProcessPaintApi;
 use euclid::default::{Point2D, Rect, Size2D, Transform2D};
+use malloc_size_of::MallocSizeOfOps;
+use paint_api::CrossProcessPaintApi;
 use pixels::Snapshot;
+use profile_traits::mem::Report;
+use servo_base::Epoch;
+use servo_canvas_traits::canvas::*;
 use webrender_api::ImageKey;
 
 use crate::backend::GenericDrawTarget;
@@ -41,14 +43,39 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
 
     pub(crate) fn set_image_key(&mut self, image_key: ImageKey) {
         let (descriptor, data) = self.draw_target.image_descriptor_and_serializable_data();
-        self.paint_api.add_image(image_key, descriptor, data);
+        self.paint_api.add_image(image_key, descriptor, data, false);
 
         if let Some(old_image_key) = self.image_key.replace(image_key) {
             self.paint_api.delete_image(old_image_key);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Returns memory-usage reports for a canvas.
+    ///
+    /// Called once for each canvas during memory reporting.
+    pub(crate) fn collect_memory_report(
+        &self,
+        canvas_id: CanvasId,
+        ops: &mut MallocSizeOfOps,
+    ) -> Vec<Report> {
+        let dimensions = self.draw_target.get_size();
+        let canvas_info_string = format!(
+            "canvas(id={}, {}x{})",
+            canvas_id.0, dimensions.width, dimensions.height
+        );
+        self.draw_target
+            .canvas_store_sizes(ops)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|canvas_store_type| Report {
+                path: profile_traits::path!["canvas", canvas_info_string, canvas_store_type.name],
+                kind: canvas_store_type.kind,
+                size: canvas_store_type.size,
+            })
+            .collect()
+    }
+
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn draw_image(
         &mut self,
         snapshot: Snapshot,
@@ -318,7 +345,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
 
         let (descriptor, data) = {
             let _span =
-                profile_traits::trace_span!("image_descriptor_and_serializable_data",).entered();
+                profile_traits::trace_span!("image_descriptor_and_serializable_data").entered();
             self.draw_target.image_descriptor_and_serializable_data()
         };
 
@@ -326,7 +353,7 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
             .update_image(image_key, descriptor, data, canvas_epoch);
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-putimagedata>
     pub(crate) fn put_image_data(&mut self, snapshot: Snapshot, rect: Rect<u32>) {
         assert_eq!(rect.size, snapshot.size());
         let source_surface = self

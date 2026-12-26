@@ -2,15 +2,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use canvas_traits::webgl::{TexFormat, WebGLVersion};
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
+use servo_canvas_traits::webgl::TexFormat;
 
-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
+use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
 use crate::dom::webgl::webgltexture::{TexCompression, TexCompressionValidation};
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct WEBGLCompressedTextureS3TC {
@@ -27,16 +28,12 @@ impl WEBGLCompressedTextureS3TC {
 
 impl WebGLExtension for WEBGLCompressedTextureS3TC {
     type Extension = WEBGLCompressedTextureS3TC;
-    fn new(ctx: &WebGLRenderingContext, can_gc: CanGc) -> DomRoot<WEBGLCompressedTextureS3TC> {
-        reflect_dom_object(
-            Box::new(WEBGLCompressedTextureS3TC::new_inherited()),
-            &*ctx.global(),
-            can_gc,
-        )
+    fn new(cx: &mut JSContext, ctx: &WebGLRenderingContext) -> DomRoot<WEBGLCompressedTextureS3TC> {
+        reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
     }
 
-    fn spec() -> WebGLExtensionSpec {
-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
+    fn availability() -> WebGLExtensionAvailability {
+        WebGLExtensionAvailability::All
     }
 
     fn is_supported(ext: &WebGLExtensions) -> bool {

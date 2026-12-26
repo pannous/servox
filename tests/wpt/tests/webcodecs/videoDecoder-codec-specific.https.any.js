@@ -113,6 +113,28 @@ promise_test(async t => {
   await checkImplements();
   const callbacks = {};
   const decoder = createVideoDecoder(t, callbacks);
+  const timestamps = [];
+  callbacks.output = frame => {
+    timestamps.push(frame.timestamp);
+    frame.close();
+  };
+
+  decoder.configure(CONFIG);
+  for (const chunk of CHUNKS)
+    decoder.decode(chunk);
+  decoder.configure(CONFIG);
+  await decoder.flush();
+
+  assert_array_equals(
+      timestamps.sort((a, b) => a - b),
+      CHUNKS.map(chunk => chunk.timestamp).sort((a, b) => a - b),
+      'timestamps');
+}, 'Test configure() outputs the frames of the chunks decoded before it');
+
+promise_test(async t => {
+  await checkImplements();
+  const callbacks = {};
+  const decoder = createVideoDecoder(t, callbacks);
   decoder.configure(CONFIG);
 
   // Ensure type value is verified.
@@ -508,3 +530,25 @@ promise_test(async t => {
   await decoder.flush();
   assert_equals(outputs, 1, 'outputs');
 }, 'Test configure, reset, configure does not stall');
+
+promise_test(async t => {
+  await checkImplements();
+  const callbacks = {};
+  const decoder = createVideoDecoder(t, callbacks);
+
+  decoder.configure(CONFIG);
+  decoder.decode(new EncodedVideoChunk(
+      {type: 'key', timestamp: 0, duration: 111, data: CHUNK_DATA[0]}));
+  decoder.decode(new EncodedVideoChunk(
+      {type: 'key', timestamp: 0, duration: 222, data: CHUNK_DATA[0]}));
+
+  const durations = [];
+  callbacks.output = frame => {
+    assert_equals(frame.timestamp, 0, 'timestamp');
+    durations.push(frame.duration);
+    frame.close();
+  };
+
+  await decoder.flush();
+  assert_array_equals(durations, [111, 222], 'durations');
+}, 'Test decoding chunks with duplicate timestamps preserves durations');

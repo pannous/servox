@@ -2,10 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::{self, cmp, fmt};
+use std::{self, fmt};
 
-use canvas_traits::webgl::WebGLError::*;
-use canvas_traits::webgl::{TexDataType, TexFormat};
+use servo_canvas_traits::webgl::WebGLError::*;
+use servo_canvas_traits::webgl::{TexDataType, TexFormat, WebGLVersion};
 
 use super::WebGLValidator;
 use super::types::TexImageTarget;
@@ -53,6 +53,10 @@ pub(crate) enum TexImageValidationError {
     InvalidCompressionFormat,
     /// Invalid X/Y texture offset parameters.
     InvalidOffsets,
+    /// No base image has been defined for this texture target and level.
+    MissingBaseTexture,
+    /// The texture already has immutable storage.
+    ImmutableTexture,
 }
 
 impl std::error::Error for TexImageValidationError {}
@@ -80,8 +84,45 @@ impl fmt::Display for TexImageValidationError {
             NonPotTexture => "Expected a power of two texture",
             InvalidCompressionFormat => "Unrecognized texture compression format",
             InvalidOffsets => "Invalid X/Y texture offset parameters",
+            MissingBaseTexture => "No base image defined for this texture target and level",
+            ImmutableTexture => "Texture storage is immutable",
         };
         write!(f, "TexImageValidationError({})", description)
+    }
+}
+
+/// Returns the texture bound to `target`. Generates `INVALID_OPERATION` if
+/// none is bound.
+pub(crate) fn bound_texture(
+    context: &WebGLRenderingContext,
+    target: TexImageTarget,
+) -> Result<DomRoot<WebGLTexture>, TexImageValidationError> {
+    context
+        .textures()
+        .active_texture_for_image_target(target)
+        .ok_or_else(|| {
+            context.webgl_error(InvalidOperation);
+            TexImageValidationError::TextureTargetNotBound(target.as_gl_constant())
+        })
+}
+
+/// Returns `internal_format` as a texture format this context accepts. Generates
+/// `INVALID_ENUM` otherwise.
+pub(crate) fn validate_internal_format(
+    context: &WebGLRenderingContext,
+    internal_format: u32,
+) -> Result<TexFormat, TexImageValidationError> {
+    match TexFormat::from_gl_constant(internal_format) {
+        Some(format)
+            if format.required_webgl_version() <= context.webgl_version() &&
+                format.usable_as_internal() =>
+        {
+            Ok(format)
+        },
+        _ => {
+            context.webgl_error(InvalidEnum);
+            Err(TexImageValidationError::InvalidTextureFormat)
+        },
     }
 }
 
@@ -89,10 +130,13 @@ pub(crate) struct CommonTexImage2DValidator<'a> {
     context: &'a WebGLRenderingContext,
     target: u32,
     level: i32,
-    internal_format: u32,
+    /// The new image's internal format; `None` takes the existing image's at `level`.
+    internal_format: Option<u32>,
     width: i32,
     height: i32,
     border: i32,
+    /// Whether `width` and `height` describe a region of an existing image.
+    is_sub_image: bool,
 }
 
 pub(crate) struct CommonTexImage2DValidatorResult {
@@ -121,10 +165,6 @@ impl WebGLValidator for CommonTexImage2DValidator<'_> {
             },
         };
 
-        let texture = self
-            .context
-            .textures()
-            .active_texture_for_image_target(target);
         let limits = self.context.limits();
 
         let max_size = if target.is_cubic() {
@@ -133,34 +173,15 @@ impl WebGLValidator for CommonTexImage2DValidator<'_> {
             limits.max_tex_size
         };
 
-        //  If an attempt is made to call this function with no WebGLTexture
-        //  bound, an INVALID_OPERATION error is generated.
-        let texture = match texture {
-            Some(texture) => texture,
-            None => {
-                self.context.webgl_error(InvalidOperation);
-                return Err(TexImageValidationError::TextureTargetNotBound(self.target));
-            },
-        };
-
-        // GL_INVALID_ENUM is generated if internal_format is not an accepted
-        // format.
-        let internal_format = match TexFormat::from_gl_constant(self.internal_format) {
-            Some(format)
-                if format.required_webgl_version() <= self.context.webgl_version() &&
-                    format.usable_as_internal() =>
-            {
-                format
-            },
-            _ => {
-                self.context.webgl_error(InvalidEnum);
-                return Err(TexImageValidationError::InvalidTextureFormat);
-            },
-        };
+        let texture = bound_texture(self.context, target)?;
+        let internal_format = self
+            .internal_format
+            .map(|internal_format| validate_internal_format(self.context, internal_format))
+            .transpose()?;
 
         // GL_INVALID_VALUE is generated if target is one of the six cube map 2D
         // image targets and the width and height parameters are not equal.
-        if target.is_cubic() && self.width != self.height {
+        if !self.is_sub_image && target.is_cubic() && self.width != self.height {
             self.context.webgl_error(InvalidValue);
             return Err(TexImageValidationError::InvalidCubicTextureDimensions);
         }
@@ -191,7 +212,12 @@ impl WebGLValidator for CommonTexImage2DValidator<'_> {
 
         // GL_INVALID_VALUE is generated if level is greater than zero and the
         // texture is not power of two.
-        if level > 0 && (!width.is_power_of_two() || !height.is_power_of_two()) {
+        // Only WebGL 1 restricts mipmaps to power-of-two sizes.
+        if !self.is_sub_image &&
+            self.context.webgl_version() == WebGLVersion::WebGL1 &&
+            level > 0 &&
+            (!width.is_power_of_two() || !height.is_power_of_two())
+        {
             self.context.webgl_error(InvalidValue);
             return Err(TexImageValidationError::NonPotTexture);
         }
@@ -210,6 +236,15 @@ impl WebGLValidator for CommonTexImage2DValidator<'_> {
             self.context.webgl_error(InvalidValue);
             return Err(TexImageValidationError::InvalidBorder);
         }
+
+        let Some(internal_format) = internal_format.or_else(|| {
+            texture
+                .image_info_for_target(&target, level)
+                .map(|image_info| image_info.internal_format())
+        }) else {
+            self.context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::MissingBaseTexture);
+        };
 
         Ok(CommonTexImage2DValidatorResult {
             texture,
@@ -237,11 +272,18 @@ impl<'a> CommonTexImage2DValidator<'a> {
             context,
             target,
             level,
-            internal_format,
+            internal_format: Some(internal_format),
             width,
             height,
             border,
+            is_sub_image: false,
         }
+    }
+
+    /// Marks `width` and `height` as a region of an existing image.
+    pub(crate) fn for_sub_image(mut self) -> Self {
+        self.is_sub_image = true;
+        self
     }
 }
 
@@ -253,7 +295,7 @@ pub(crate) struct TexImage2DValidator<'a> {
 
 impl<'a> TexImage2DValidator<'a> {
     /// TODO: Move data validation logic here.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         context: &'a WebGLRenderingContext,
         target: u32,
@@ -275,6 +317,33 @@ impl<'a> TexImage2DValidator<'a> {
                 height,
                 border,
             ),
+            format,
+            data_type,
+        }
+    }
+
+    /// Creates a validator for an upload of `format` and `data_type` pixels into a region of the
+    /// existing image at `level`.
+    pub(crate) fn new_sub_image(
+        context: &'a WebGLRenderingContext,
+        target: u32,
+        level: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data_type: u32,
+    ) -> Self {
+        TexImage2DValidator {
+            common_validator: CommonTexImage2DValidator {
+                context,
+                target,
+                level,
+                internal_format: None,
+                width,
+                height,
+                border: 0,
+                is_sub_image: true,
+            },
             format,
             data_type,
         }
@@ -315,10 +384,9 @@ impl WebGLValidator for TexImage2DValidator<'_> {
 
         // GL_INVALID_ENUM is generated if format or data_type is not an
         // accepted value.
-        let data_type = match TexDataType::from_gl_constant(self.data_type) {
-            Some(data_type) if data_type.required_webgl_version() <= context.webgl_version() => {
-                data_type
-            },
+        let version = context.webgl_version();
+        let data_type = match TexDataType::from_webgl_constant(self.data_type, version) {
+            Some(data_type) if data_type.required_webgl_version() <= version => data_type,
             _ => {
                 context.webgl_error(InvalidEnum);
                 return Err(TexImageValidationError::InvalidDataType);
@@ -342,8 +410,8 @@ impl WebGLValidator for TexImage2DValidator<'_> {
 
         // NOTE: In WebGL2 data type check should be done based on the internal
         // format, but in some functions this validator is called with the
-        // regular unsized format as parameter (eg. TexSubImage2D). For now
-        // it's left here to avoid duplication.
+        // regular unsized format as parameter. For now it's left here to avoid
+        // duplication.
         //
         // GL_INVALID_OPERATION is generated if type is
         // GL_UNSIGNED_SHORT_4_4_4_4 or GL_UNSIGNED_SHORT_5_5_5_1 and format is
@@ -385,7 +453,7 @@ pub(crate) struct CommonCompressedTexImage2DValidator<'a> {
 }
 
 impl<'a> CommonCompressedTexImage2DValidator<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         context: &'a WebGLRenderingContext,
         target: u32,
@@ -409,6 +477,12 @@ impl<'a> CommonCompressedTexImage2DValidator<'a> {
             data_len,
         }
     }
+
+    /// Marks `width` and `height` as a region of an existing image.
+    pub(crate) fn for_sub_image(mut self) -> Self {
+        self.common_validator = self.common_validator.for_sub_image();
+        self
+    }
 }
 
 pub(crate) struct CommonCompressedTexImage2DValidatorResult {
@@ -421,7 +495,7 @@ pub(crate) struct CommonCompressedTexImage2DValidatorResult {
 }
 
 fn valid_s3tc_dimension(level: u32, side_length: u32, block_size: u32) -> bool {
-    (side_length % block_size == 0) || (level > 0 && [0, 1, 2].contains(&side_length))
+    side_length.is_multiple_of(block_size) || (level > 0 && [0, 1, 2].contains(&side_length))
 }
 
 fn valid_compressed_data_len(
@@ -452,9 +526,9 @@ fn is_subimage_blockaligned(
     let block_width = compression.block_width as u32;
     let block_height = compression.block_height as u32;
 
-    (xoffset % block_width == 0 && yoffset % block_height == 0) &&
-        (width % block_width == 0 || xoffset + width == tex_info.width()) &&
-        (height % block_height == 0 || yoffset + height == tex_info.height())
+    (xoffset.is_multiple_of(block_width) && yoffset.is_multiple_of(block_height)) &&
+        (width.is_multiple_of(block_width) || xoffset + width == tex_info.width()) &&
+        (height.is_multiple_of(block_height) || yoffset + height == tex_info.height())
 }
 
 impl WebGLValidator for CommonCompressedTexImage2DValidator<'_> {
@@ -509,7 +583,7 @@ pub(crate) struct CompressedTexImage2DValidator<'a> {
 }
 
 impl<'a> CompressedTexImage2DValidator<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         context: &'a WebGLRenderingContext,
         target: u32,
@@ -586,7 +660,7 @@ pub(crate) struct CompressedTexSubImage2DValidator<'a> {
 }
 
 impl<'a> CompressedTexSubImage2DValidator<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         context: &'a WebGLRenderingContext,
         target: u32,
@@ -608,7 +682,8 @@ impl<'a> CompressedTexSubImage2DValidator<'a> {
                 0,
                 compression_format,
                 data_len,
-            ),
+            )
+            .for_sub_image(),
             xoffset,
             yoffset,
         }
@@ -630,7 +705,12 @@ impl WebGLValidator for CompressedTexSubImage2DValidator<'_> {
             compression,
         } = self.compression_validator.validate()?;
 
-        let tex_info = texture.image_info_for_target(&target, level).unwrap();
+        // GL_INVALID_OPERATION is generated if no base image has been defined
+        // for this texture target and level via compressedTexImage2D.
+        let Some(tex_info) = texture.image_info_for_target(&target, level) else {
+            context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::MissingBaseTexture);
+        };
 
         // GL_INVALID_VALUE is generated if:
         //   - xoffset or yoffset is less than 0
@@ -683,8 +763,13 @@ impl WebGLValidator for CompressedTexSubImage2DValidator<'_> {
 }
 
 pub(crate) struct TexStorageValidator<'a> {
-    common_validator: CommonTexImage2DValidator<'a>,
+    context: &'a WebGLRenderingContext,
     dimensions: u8,
+    target: u32,
+    levels: i32,
+    internal_format: u32,
+    width: i32,
+    height: i32,
     depth: i32,
 }
 
@@ -699,7 +784,7 @@ pub(crate) struct TexStorageValidatorResult {
 }
 
 impl<'a> TexStorageValidator<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         context: &'a WebGLRenderingContext,
         dimensions: u8,
@@ -711,16 +796,13 @@ impl<'a> TexStorageValidator<'a> {
         depth: i32,
     ) -> Self {
         TexStorageValidator {
-            common_validator: CommonTexImage2DValidator::new(
-                context,
-                target,
-                levels,
-                internal_format,
-                width,
-                height,
-                0,
-            ),
+            context,
             dimensions,
+            target,
+            levels,
+            internal_format,
+            width,
+            height,
             depth,
         }
     }
@@ -731,64 +813,116 @@ impl WebGLValidator for TexStorageValidator<'_> {
     type ValidatedOutput = TexStorageValidatorResult;
 
     fn validate(self) -> Result<Self::ValidatedOutput, TexImageValidationError> {
-        let context = self.common_validator.context;
-        let CommonTexImage2DValidatorResult {
-            texture,
-            target,
-            level,
-            internal_format,
-            width,
-            height,
-            border: _,
-        } = self.common_validator.validate()?;
+        let context = self.context;
 
-        if self.depth < 1 {
-            context.webgl_error(InvalidValue);
-            return Err(TexImageValidationError::DepthTooLow);
-        }
-        if level < 1 {
-            context.webgl_error(InvalidValue);
-            return Err(TexImageValidationError::LevelTooLow);
-        }
-
-        let dimensions_valid = match target {
-            TexImageTarget::Texture2D | TexImageTarget::CubeMap => self.dimensions == 2,
-            TexImageTarget::Texture3D | TexImageTarget::Texture2DArray => self.dimensions == 3,
-            _ => false,
+        // Cube map faces are image targets, not storage targets.
+        let target = match TexImageTarget::from_gl_constant(self.target) {
+            Some(
+                target @ (TexImageTarget::Texture2D |
+                TexImageTarget::CubeMap |
+                TexImageTarget::Texture3D |
+                TexImageTarget::Texture2DArray),
+            ) if target.dimensions() == self.dimensions => target,
+            _ => {
+                context.webgl_error(InvalidEnum);
+                return Err(TexImageValidationError::InvalidTextureTarget(self.target));
+            },
         };
-        if !dimensions_valid {
-            context.webgl_error(InvalidEnum);
-            return Err(TexImageValidationError::InvalidTextureTarget(
-                target.as_gl_constant(),
-            ));
+
+        let texture = bound_texture(context, target)?;
+        if texture.target().is_none() {
+            context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::TextureTargetNotBound(self.target));
+        }
+        if texture.is_immutable() {
+            context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::ImmutableTexture);
         }
 
+        let internal_format = validate_internal_format(context, self.internal_format)?;
         if !internal_format.is_sized() {
             context.webgl_error(InvalidEnum);
             return Err(TexImageValidationError::InvalidTextureFormat);
         }
-
-        let max_level = cmp::max(width, height).ilog2() + 1;
-        if level > max_level {
+        if internal_format.is_compressed() &&
+            context
+                .extension_manager()
+                .get_tex_compression_format(internal_format.as_gl_constant())
+                .is_none()
+        {
+            context.webgl_error(InvalidEnum);
+            return Err(TexImageValidationError::InvalidCompressionFormat);
+        }
+        // Compressed formats have no 3D layout, only 2D arrays of compressed images.
+        if target == TexImageTarget::Texture3D && internal_format.is_compressed() {
             context.webgl_error(InvalidOperation);
-            return Err(TexImageValidationError::LevelTooHigh);
+            return Err(TexImageValidationError::InvalidTextureFormat);
+        }
+        if target == TexImageTarget::Texture3D &&
+            matches!(
+                internal_format.to_unsized(),
+                TexFormat::DepthComponent | TexFormat::DepthStencil
+            )
+        {
+            context.webgl_error(InvalidOperation);
+            return Err(TexImageValidationError::InvalidTextureFormat);
         }
 
-        if texture.target().is_none() {
+        if self.levels < 1 {
+            context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::LevelTooLow);
+        }
+        if self.width < 1 || self.height < 1 {
+            context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::NegativeDimension);
+        }
+        if self.depth < 1 {
+            context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::DepthTooLow);
+        }
+        let levels = self.levels as u32;
+        let width = self.width as u32;
+        let height = self.height as u32;
+        let depth = self.depth as u32;
+
+        if target.is_cubic() && width != height {
+            context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::InvalidCubicTextureDimensions);
+        }
+
+        // Largest width and height, and largest depth, of the base level.
+        let limits = context.limits();
+        let (max_size, max_depth) = match target {
+            TexImageTarget::Texture3D => (limits.max_3d_tex_size, limits.max_3d_tex_size),
+            TexImageTarget::Texture2DArray => {
+                (limits.max_tex_size, limits.max_array_texture_layers)
+            },
+            TexImageTarget::CubeMap => (limits.max_cube_map_tex_size, 1),
+            _ => (limits.max_tex_size, 1),
+        };
+        if width > max_size || height > max_size || depth > max_depth {
+            context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::TextureTooBig);
+        }
+
+        // Array layers are not mipmapped, so depth bounds the chain of a 3D texture only.
+        let max_extent = match target {
+            TexImageTarget::Texture3D => width.max(height).max(depth),
+            _ => width.max(height),
+        };
+        if levels > max_extent.ilog2() + 1 {
             context.webgl_error(InvalidOperation);
-            return Err(TexImageValidationError::TextureTargetNotBound(
-                target.as_gl_constant(),
-            ));
+            return Err(TexImageValidationError::LevelTooHigh);
         }
 
         Ok(TexStorageValidatorResult {
             texture,
             target,
-            levels: level,
+            levels,
             internal_format,
             width,
             height,
-            depth: self.depth as u32,
+            depth,
         })
     }
 }

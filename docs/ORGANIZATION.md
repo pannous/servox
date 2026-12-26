@@ -1,6 +1,6 @@
-# Servo’s directory structure
+# Servo’s directory structure  
 
-Moved to the Servo book:
+Moved to the Servo book:  
 
-- Servo’s architecture
-  - [Directory structure](https://book.servo.org/architecture/directory-structure.html)
+- Servo’s architecture  
+  - [Project structure](https://book.servo.org/design-documentation/project-structure.html)  

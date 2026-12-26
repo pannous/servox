@@ -2,16 +2,20 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+
 use std::ptr;
 
 use html5ever::interface::QualName;
 use html5ever::{LocalName, local_name, ns};
+use js::conversions::ToJSValConvertible;
 use js::glue::{UnwrapObjectDynamic, UnwrapObjectStatic};
-use js::jsapi::{CallArgs, CurrentGlobalOrNull, JSAutoRealm, JSObject};
-use js::rust::wrappers::{JS_SetPrototype, JS_WrapObject};
+use js::jsapi::{CallArgs, JSObject};
+use js::realm::AutoRealm;
+use js::rust::wrappers2::{JS_SetPrototype, JS_WrapObject};
 use js::rust::{HandleObject, MutableHandleObject, MutableHandleValue};
-use script_bindings::conversions::SafeToJSValConvertible;
 use script_bindings::interface::get_desired_proto;
+use script_bindings::reflector::DomObject;
 
 use super::utils::ProtoOrIfaceArray;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -27,86 +31,73 @@ use crate::dom::bindings::codegen::Bindings::{
     HTMLHtmlElementBinding, HTMLIFrameElementBinding, HTMLImageElementBinding,
     HTMLInputElementBinding, HTMLLIElementBinding, HTMLLabelElementBinding,
     HTMLLegendElementBinding, HTMLLinkElementBinding, HTMLMapElementBinding,
-    HTMLMenuElementBinding, HTMLMetaElementBinding, HTMLMeterElementBinding, HTMLModElementBinding,
-    HTMLOListElementBinding, HTMLObjectElementBinding, HTMLOptGroupElementBinding,
-    HTMLOptionElementBinding, HTMLOutputElementBinding, HTMLParagraphElementBinding,
-    HTMLParamElementBinding, HTMLPictureElementBinding, HTMLPreElementBinding,
-    HTMLProgressElementBinding, HTMLQuoteElementBinding, HTMLScriptElementBinding,
-    HTMLSelectElementBinding, HTMLSlotElementBinding, HTMLSourceElementBinding,
-    HTMLSpanElementBinding, HTMLStyleElementBinding, HTMLTableCaptionElementBinding,
-    HTMLTableCellElementBinding, HTMLTableColElementBinding, HTMLTableElementBinding,
-    HTMLTableRowElementBinding, HTMLTableSectionElementBinding, HTMLTemplateElementBinding,
-    HTMLTextAreaElementBinding, HTMLTimeElementBinding, HTMLTitleElementBinding,
-    HTMLTrackElementBinding, HTMLUListElementBinding, HTMLVideoElementBinding,
+    HTMLMarqueeElementBinding, HTMLMenuElementBinding, HTMLMetaElementBinding,
+    HTMLMeterElementBinding, HTMLModElementBinding, HTMLOListElementBinding,
+    HTMLObjectElementBinding, HTMLOptGroupElementBinding, HTMLOptionElementBinding,
+    HTMLOutputElementBinding, HTMLParagraphElementBinding, HTMLParamElementBinding,
+    HTMLPictureElementBinding, HTMLPreElementBinding, HTMLProgressElementBinding,
+    HTMLQuoteElementBinding, HTMLScriptElementBinding, HTMLSelectElementBinding,
+    HTMLSlotElementBinding, HTMLSourceElementBinding, HTMLSpanElementBinding,
+    HTMLStyleElementBinding, HTMLTableCaptionElementBinding, HTMLTableCellElementBinding,
+    HTMLTableColElementBinding, HTMLTableElementBinding, HTMLTableRowElementBinding,
+    HTMLTableSectionElementBinding, HTMLTemplateElementBinding, HTMLTextAreaElementBinding,
+    HTMLTimeElementBinding, HTMLTitleElementBinding, HTMLTrackElementBinding,
+    HTMLUListElementBinding, HTMLVideoElementBinding,
 };
 use crate::dom::bindings::codegen::PrototypeList;
 use crate::dom::bindings::conversions::DerivedFrom;
 use crate::dom::bindings::error::{Error, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::DomObject;
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::create::create_native_html_element;
 use crate::dom::customelementregistry::{ConstructionStackEntry, CustomElementState};
+use crate::dom::element::create::create_native_html_element;
 use crate::dom::element::{Element, ElementCreator};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::window::Window;
-use crate::script_runtime::{CanGc, JSContext, JSContext as SafeJSContext};
 
 /// <https://html.spec.whatwg.org/multipage/#htmlconstructor>
 fn html_constructor(
-    cx: JSContext,
+    cx: &mut js::context::JSContext,
     global: &GlobalScope,
     call_args: &CallArgs,
     check_type: fn(&Element) -> bool,
     proto_id: PrototypeList::ID,
-    creator: unsafe fn(SafeJSContext, HandleObject, *mut ProtoOrIfaceArray),
-    can_gc: CanGc,
+    creator: unsafe fn(&mut js::context::JSContext, HandleObject, *mut ProtoOrIfaceArray),
 ) -> Result<(), ()> {
     let window = global.downcast::<Window>().unwrap();
     let document = window.Document();
 
     // Step 1. Let registry be current global object's custom element registry.
-    let registry = window.CustomElements();
+    let registry = window.CustomElements(cx);
 
     // Step 2 https://html.spec.whatwg.org/multipage/#htmlconstructor
     // The custom element definition cannot use an element interface as its constructor
 
     // The new_target might be a cross-compartment wrapper. Get the underlying object
     // so we can do the spec's object-identity checks.
-    rooted!(in(*cx) let new_target_unwrapped = unsafe {
-        UnwrapObjectDynamic(call_args.new_target().to_object(), *cx, true)
+    rooted!(&in(cx) let new_target_unwrapped = unsafe {
+        UnwrapObjectDynamic(call_args.new_target().to_object(), cx.raw_cx(), true)
     });
     if new_target_unwrapped.is_null() {
-        throw_dom_exception(
-            cx,
-            global,
-            Error::Type("new.target is null".to_owned()),
-            can_gc,
-        );
+        throw_dom_exception(cx, global, Error::Type(c"new.target is null".to_owned()));
         return Err(());
     }
     if call_args.callee() == new_target_unwrapped.get() {
-        throw_dom_exception(
-            cx,
-            global,
-            Error::Type("new.target must not be the active function object".to_owned()),
-            can_gc,
-        );
+        throw_dom_exception(cx, global, Error::Type(c"Illegal constructor.".to_owned()));
         return Err(());
     }
 
     // Step 3. Let definition be the item in registry's custom element definition set with constructor
     // equal to NewTarget. If there is no such item, then throw a TypeError.
-    rooted!(in(*cx) let new_target = call_args.new_target().to_object());
+    rooted!(&in(cx) let new_target = call_args.new_target().to_object());
     let definition = match registry.lookup_definition_by_constructor(new_target.handle()) {
         Some(definition) => definition,
         None => {
             throw_dom_exception(
                 cx,
                 global,
-                Error::Type("No custom element definition found for new.target".to_owned()),
-                can_gc,
+                Error::Type(c"No custom element definition found for new.target".to_owned()),
             );
             return Err(());
         },
@@ -115,34 +106,30 @@ fn html_constructor(
     // Step 4. Let isValue be null.
     let mut is_value = None;
 
-    rooted!(in(*cx) let callee = unsafe { UnwrapObjectStatic(call_args.callee()) });
+    rooted!(&in(cx) let callee = unsafe { UnwrapObjectStatic(call_args.callee()) });
     if callee.is_null() {
-        throw_dom_exception(cx, global, Error::Security(None), can_gc);
+        throw_dom_exception(cx, global, Error::Security(None));
         return Err(());
     }
 
     {
-        let _ac = JSAutoRealm::new(*cx, callee.get());
-        rooted!(in(*cx) let mut constructor = ptr::null_mut::<JSObject>());
-        rooted!(in(*cx) let global_object = unsafe { CurrentGlobalOrNull(*cx) });
+        let mut realm = AutoRealm::new_from_handle(cx, callee.handle());
+        let (global_object, cx) = realm.global_and_reborrow();
+        rooted!(&in(cx) let mut constructor = ptr::null_mut::<JSObject>());
 
         // Step 5. If definition's local name is equal to definition's name
         // (i.e., definition is for an autonomous custom element):
         if definition.is_autonomous() {
             // Since this element is autonomous, its active function object must be the HTMLElement
             // Retrieve the constructor object for HTMLElement
-            HTMLElementBinding::GetConstructorObject(
-                cx,
-                global_object.handle(),
-                constructor.handle_mut(),
-            );
+            HTMLElementBinding::GetConstructorObject(cx, global_object, constructor.handle_mut());
         }
         // Step 6. Otherwise (i.e., if definition is for a customized built-in element):
         else {
             get_constructor_object_from_local_name(
                 definition.local_name.clone(),
                 cx,
-                global_object.handle(),
+                global_object,
                 constructor.handle_mut(),
             );
 
@@ -154,29 +141,31 @@ fn html_constructor(
             throw_dom_exception(
                 cx,
                 global,
-                Error::Type("Custom element does not extend the proper interface".to_owned()),
-                can_gc,
+                Error::Type(c"Custom element does not extend the proper interface".to_owned()),
             );
             return Err(());
         }
     }
 
     // Step 6
-    rooted!(in(*cx) let mut prototype = ptr::null_mut::<JSObject>());
+    rooted!(&in(cx) let mut prototype = ptr::null_mut::<JSObject>());
     get_desired_proto(cx, call_args, proto_id, creator, prototype.handle_mut())?;
 
-    let entry = definition.construction_stack.borrow().last().cloned();
-    let result = match entry {
+    let construction_stack_borrow = definition.construction_stack.borrow();
+    let result = match construction_stack_borrow.last().as_ref() {
         // Step 7. If definition's construction stack is empty:
         None => {
+            drop(construction_stack_borrow);
+
             // Step 7.1
             let name = QualName::new(None, ns!(html), definition.local_name.clone());
             // Any prototype used to create these elements will be overwritten before returning
             // from this function, so we don't bother overwriting the defaults here.
             let element = if definition.is_autonomous() {
-                DomRoot::upcast(HTMLElement::new(name.local, None, &document, None, can_gc))
+                DomRoot::upcast(HTMLElement::new(cx, name.local, None, &document, None))
             } else {
                 create_native_html_element(
+                    cx,
                     name,
                     None,
                     &document,
@@ -188,18 +177,18 @@ fn html_constructor(
             // Step 7.2-7.5 are performed in the generated caller code.
 
             // Step 7.6 Set element's custom element state to "custom".
-            element.set_custom_element_state(CustomElementState::Custom);
+            element.set_custom_element_state(CustomElementState::Custom, cx.no_gc());
 
             // Step 7.7 Set element's custom element definition to definition.
-            element.set_custom_element_definition(definition.clone());
+            element.set_custom_element_definition(definition, cx.no_gc());
 
             // Step 7.8 Set element's is value to isValue.
             if let Some(is_value) = is_value {
-                element.set_is(is_value);
+                element.set_is(is_value, cx.no_gc());
             }
 
             if !check_type(&element) {
-                throw_dom_exception(cx, global, Error::InvalidState(None), can_gc);
+                throw_dom_exception(cx, global, Error::InvalidState(None));
                 return Err(());
             } else {
                 // Step 7.9 Return element.
@@ -210,38 +199,46 @@ fn html_constructor(
         Some(ConstructionStackEntry::Element(element)) => {
             // Step 11 is performed in the generated caller code.
 
-            // Step 12
-            let mut construction_stack = definition.construction_stack.borrow_mut();
-            construction_stack.pop();
-            construction_stack.push(ConstructionStackEntry::AlreadyConstructedMarker);
-
             // Step 13
-            if !check_type(&element) {
-                throw_dom_exception(cx, global, Error::InvalidState(None), can_gc);
+            if !check_type(element) {
+                throw_dom_exception(cx, global, Error::InvalidState(None));
                 return Err(());
-            } else {
-                element
             }
+
+            let element = element.as_rooted();
+            drop(construction_stack_borrow);
+
+            // Step 15. Replace the last entry in definition's construction stack with an already
+            // constructed marker.
+            {
+                let mut construction_stack =
+                    definition.construction_stack.safe_borrow_mut(cx.no_gc());
+                construction_stack.pop();
+                construction_stack.push(ConstructionStackEntry::AlreadyConstructedMarker);
+            }
+            element
         },
         // Step 10
         Some(ConstructionStackEntry::AlreadyConstructedMarker) => {
-            let s = "Top of construction stack marked AlreadyConstructed due to \
+            let s = c"Top of construction stack marked AlreadyConstructed due to \
                      a custom element constructor constructing itself after super()"
-                .to_string();
-            throw_dom_exception(cx, global, Error::Type(s), can_gc);
+                .to_owned();
+            throw_dom_exception(cx, global, Error::Type(s));
             return Err(());
         },
     };
 
-    rooted!(in(*cx) let mut element = result.reflector().get_jsobject().get());
+    rooted!(&in(cx) let mut element = result.reflector().get_jsobject().get());
     unsafe {
-        if !JS_WrapObject(*cx, element.handle_mut()) {
+        if !JS_WrapObject(cx, element.handle_mut()) {
             return Err(());
         }
 
-        JS_SetPrototype(*cx, element.handle(), prototype.handle());
+        if !JS_SetPrototype(cx, element.handle(), prototype.handle()) {
+            return Err(());
+        }
 
-        result.safe_to_jsval(cx, MutableHandleValue::from_raw(call_args.rval()), can_gc);
+        result.to_jsval(cx, MutableHandleValue::from_raw(call_args.rval()));
     }
     Ok(())
 }
@@ -252,7 +249,7 @@ fn html_constructor(
 /// extended attribute.
 fn get_constructor_object_from_local_name(
     name: LocalName,
-    cx: JSContext,
+    cx: &mut js::context::JSContext,
     global: HandleObject,
     rval: MutableHandleObject,
 ) -> bool {
@@ -327,7 +324,7 @@ fn get_constructor_object_from_local_name(
         local_name!("main") => HTMLElementBinding::GetConstructorObject,
         local_name!("map") => HTMLMapElementBinding::GetConstructorObject,
         local_name!("mark") => HTMLElementBinding::GetConstructorObject,
-        local_name!("marquee") => HTMLElementBinding::GetConstructorObject,
+        local_name!("marquee") => HTMLMarqueeElementBinding::GetConstructorObject,
         local_name!("menu") => HTMLMenuElementBinding::GetConstructorObject,
         local_name!("meta") => HTMLMetaElementBinding::GetConstructorObject,
         local_name!("meter") => HTMLMeterElementBinding::GetConstructorObject,
@@ -391,12 +388,11 @@ fn get_constructor_object_from_local_name(
 }
 
 pub(crate) fn call_html_constructor<T: DerivedFrom<Element> + DomObject>(
-    cx: JSContext,
+    cx: &mut js::context::JSContext,
     args: &CallArgs,
     global: &GlobalScope,
     proto_id: PrototypeList::ID,
-    creator: unsafe fn(SafeJSContext, HandleObject, *mut ProtoOrIfaceArray),
-    can_gc: CanGc,
+    creator: unsafe fn(&mut js::context::JSContext, HandleObject, *mut ProtoOrIfaceArray),
 ) -> bool {
     fn element_derives_interface<T: DerivedFrom<Element>>(element: &Element) -> bool {
         element.is::<T>()
@@ -409,7 +405,6 @@ pub(crate) fn call_html_constructor<T: DerivedFrom<Element> + DomObject>(
         element_derives_interface::<T>,
         proto_id,
         creator,
-        can_gc,
     )
     .is_ok()
 }

@@ -6,13 +6,17 @@
 //! This actor manages the configuration flags that the devtools host can apply to the targets.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use embedder_traits::Theme;
 use log::warn;
+use malloc_size_of_derive::MallocSizeOf;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry};
+use crate::actor::{
+    Actor, ActorEncode, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name,
+};
 use crate::actors::browsing_context::BrowsingContextActor;
 use crate::actors::tab::TabDescriptorActor;
 use crate::protocol::ClientRequest;
@@ -20,19 +24,21 @@ use crate::{EmptyReplyMsg, RootActor, StreamId};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TargetConfigurationTraits {
+pub(crate) struct TargetConfigurationTraits {
     supported_options: HashMap<&'static str, bool>,
 }
 
 #[derive(Serialize)]
-pub struct TargetConfigurationActorMsg {
+pub(crate) struct TargetConfigurationActorMsg {
     actor: String,
     configuration: HashMap<&'static str, bool>,
     traits: TargetConfigurationTraits,
 }
 
-pub struct TargetConfigurationActor {
+#[derive(MallocSizeOf)]
+pub(crate) struct TargetConfigurationActor {
     name: String,
+    scope: ActorScope,
     configuration: HashMap<&'static str, bool>,
     supported_options: HashMap<&'static str, bool>,
 }
@@ -45,8 +51,16 @@ struct JavascriptEnabledReply {
 }
 
 impl Actor for TargetConfigurationActor {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Target
     }
 
     /// The target configuration actor can handle the following messages:
@@ -67,18 +81,18 @@ impl Actor for TargetConfigurationActor {
                     .ok_or(ActorError::MissingParameter)?
                     .as_object()
                     .ok_or(ActorError::BadParameterType)?;
-                if let Some(scheme) = config.get("colorSchemeSimulation").and_then(|v| v.as_str()) {
-                    let theme = match scheme {
-                        "dark" => Theme::Dark,
-                        "light" => Theme::Light,
-                        _ => Theme::Light,
+                if let Some(scheme_value) = config.get("colorSchemeSimulation") {
+                    let theme = match scheme_value.as_str() {
+                        Some("dark") => Some(Theme::Dark),
+                        Some("light") => Some(Theme::Light),
+                        _ => None,
                     };
                     let root_actor = registry.find::<RootActor>("root");
                     if let Some(tab_name) = root_actor.active_tab() {
-                        let tab_actor = registry.find::<TabDescriptorActor>(&tab_name);
-                        let browsing_context_name = tab_actor.browsing_context();
-                        let browsing_context_actor =
-                            registry.find::<BrowsingContextActor>(&browsing_context_name);
+                        let tab_descriptor_actor = registry.find::<TabDescriptorActor>(&tab_name);
+                        let browsing_context_actor = registry.find::<BrowsingContextActor>(
+                            &tab_descriptor_actor.browsing_context_name,
+                        );
                         browsing_context_actor
                             .simulate_color_scheme(theme)
                             .map_err(|_| ActorError::Internal)?;
@@ -86,12 +100,14 @@ impl Actor for TargetConfigurationActor {
                         warn!("No active tab for updateConfiguration");
                     }
                 }
-                let msg = EmptyReplyMsg { from: self.name() };
+                let msg = EmptyReplyMsg {
+                    from: self.name().into(),
+                };
                 request.reply_final(&msg)?
             },
             "isJavascriptEnabled" => {
                 let msg = JavascriptEnabledReply {
-                    from: self.name(),
+                    from: self.name().into(),
                     javascript_enabled: true,
                 };
                 request.reply_final(&msg)?
@@ -103,9 +119,11 @@ impl Actor for TargetConfigurationActor {
 }
 
 impl TargetConfigurationActor {
-    pub fn new(name: String) -> Self {
-        Self {
+    pub fn register(registry: &ActorRegistry, scope: ActorScope) -> Arc<Self> {
+        let name = new_actor_name::<Self>();
+        let actor = Self {
             name,
+            scope,
             configuration: HashMap::new(),
             supported_options: HashMap::from([
                 ("cacheDisabled", false),
@@ -126,14 +144,15 @@ impl TargetConfigurationActor {
                 ("tracerOptions", false),
                 ("useSimpleHighlightersForReducedMotion", false),
             ]),
-        }
+        };
+        registry.register::<Self>(actor)
     }
 }
 
 impl ActorEncode<TargetConfigurationActorMsg> for TargetConfigurationActor {
     fn encode(&self, _: &ActorRegistry) -> TargetConfigurationActorMsg {
         TargetConfigurationActorMsg {
-            actor: self.name(),
+            actor: self.name().into(),
             configuration: self.configuration.clone(),
             traits: TargetConfigurationTraits {
                 supported_options: self.supported_options.clone(),

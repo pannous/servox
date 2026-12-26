@@ -1,61 +1,75 @@
-import { common } from '@kit.AbilityKit';
-import display from '@ohos.display';
-import deviceInfo from '@ohos.deviceInfo';
-import promptAction from '@ohos.promptAction';
+import { BusinessError } from '@ohos.base';
+import servoshell from 'libservoshell.so';
 
-interface ServoXComponentInterface {
-  loadURL(url: string): void;
-
-  goBack(): void;
-
-  goForward(): void;
-
-  registerURLcallback(callback: (url: string) => void): void;
-  registerTerminateCallback(callback: () => void): void;
-
-  registerPromptToastCallback(callback: (msg: string) => void): void
-
-  focusWebview(index: number):void;
-
-  initServo(options: InitOpts): void;
-}
-
-interface InitOpts {
-  url: string;
-  resourceDir: string,
-  commandlineArgs: string,
-}
-
-function prompt_toast(msg: string) {
-  promptAction.showToast({
-    message: msg,
-    duration: 2000
-  });
-}
-
-// Use the getShared API to obtain the LocalStorage instance shared by stage.
-let storage = LocalStorage.getShared()
-
-@Entry(storage)
+@Entry({ useSharedStorage: true })
 @Component
 struct Index {
-  xComponentContext: ServoXComponentInterface | undefined = undefined;
-  xComponentAttrs: XComponentAttrs = {
-    id: 'ServoDemo',
-    type: XComponentType.SURFACE,
-    libraryname: 'servoshell',
+  // The state seem to be required to be on the top.
+  @State urlToLoad: string = ""
+  @State tablist: Array<number> = [0];
+  @State currentId: number = 0;
+  private nextTabId: number = 1;
+
+  @Builder
+  tabBuilder(id: number, index: number) {
+    Row() {
+      // TODO: Hook-up title here.
+      Text(String(index))
+        .padding('10pt')
+      Button('X')
+        .backgroundColor('#00000000')
+        .visibility(this.tablist.length > 1 && index != 0 ? Visibility.Visible : Visibility.Hidden)
+        .fontColor(Color.Black)
+        .fontWeight(FontWeight.Bolder)
+        .onClick((event) => {
+          // TODO: Instead of defaulting to the first, remember the previously focused Webview.
+          this.currentId = this.tablist[0];
+          servoshell.focusWindow(this.currentId);
+          servoshell.closeWindow(id);
+          this.tablist.splice(this.tablist.indexOf(id), 1);
+        })
+    }
+    .width(65)
+    .height(40)
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(this.currentId === id ? '#1B8381' : Color.White)
+    .borderRadius(10)
+    .shadow({
+      radius: 10,
+      color: Color.Gray,
+      offsetX: 10,
+      offsetY: 10
+    })
+    .onClick(() => {
+      this.currentId = id;
+      servoshell.focusWindow(id)
+    })
   }
-  private context = getContext(this) as common.UIAbilityContext;
-  @LocalStorageProp('InitialURI') InitialURI: string = "unused"
-  @LocalStorageProp('CommandlineArgs') CommandlineArgs: string = ""
-  @State urlToLoad: string = this.InitialURI
-  @State tablist: Array<number> = [];
-  @State currentIndex: number = 0;
+
+  aboutToAppear(): void {
+    console.info("aboutToAppear - registering callbacks!")
+    servoshell.registerURLcallback((new_url: string) => {
+      console.info('New URL from native: ', new_url)
+      this.urlToLoad = new_url
+    })
+    const promptAction = this.getUIContext().getPromptAction();
+    servoshell.registerPromptToastCallback((msg: string) => {
+      try {
+        promptAction.showToast({
+          message: msg,
+          duration: 2000
+        });
+      } catch (error) {
+        let err = error as BusinessError;
+        console.warn(`showToast failed with error code ${err.code}, message: ${err.message}`);
+      }
+    })
+  }
 
   // Called when the user swipes from the right or left edge to the middle
   // Default behavior is bringing the app to the background.
-  onBackPress(): boolean | void {
-    this.xComponentContext?.goBack()
+  onBackPress(): boolean {
+    servoshell.goBack();
     return true;
   }
 
@@ -63,7 +77,7 @@ struct Index {
     // We originally use `Column()` here, but for some reason the column
     // extends beyond the edge of the screen. This does not happen with
     // Flex.
-    Flex({ direction: FlexDirection.Column}) {
+    Flex({ direction: FlexDirection.Column }) {
       Row() {
         Button('+')
           .backgroundColor(Color.White)
@@ -72,15 +86,9 @@ struct Index {
           .fontSize(22)
           .width('12%')
           .onClick((event) => {
-            if (this.tablist.length==0) {
-              this.tablist.push(2);
-            } else {
-              this.tablist.push(this.tablist[this.tablist.length-1]+1);
-            }
-            // yes this is correct as we always have one tab extra
-	    // The tab extra is seperate for the initialization and will always exist.
-	    // It is not in the tablist.
-            this.currentIndex = this.tablist.length;
+            const new_id = this.nextTabId++;
+            this.tablist.push(new_id)
+            this.currentId = new_id;
           })
         Button('⇦')
           .backgroundColor(Color.White)
@@ -98,7 +106,7 @@ struct Index {
           .fontSize(12)
           .width('12%')
           .onClick(() => {
-            this.xComponentContext?.goForward()
+            servoshell.goForward()
           })
         TextInput({ placeholder: 'URL', text: $$this.urlToLoad })
           .type(InputType.URL)
@@ -107,50 +115,38 @@ struct Index {
             this.urlToLoad = value
           })
           .onSubmit((EnterKeyType) => {
-            this.xComponentContext?.loadURL(this.urlToLoad)
+            servoshell.loadURL(this.urlToLoad)
             console.info('Load URL: ', this.urlToLoad)
           })
       }
 
-      Tabs({ barPosition: BarPosition.Start, index: this.currentIndex}) {
-        TabContent() {
-          XComponent(this.xComponentAttrs)
-            .focusable(true)
-            .onLoad((xComponentContext) => {
-              this.xComponentContext = xComponentContext as ServoXComponentInterface;
-              let resource_dir: string = this.context.resourceDir;
-              let cache_dir: string = this.context.cacheDir;
-              console.debug("resourceDir: ", resource_dir);
-              console.debug("cacheDir: ", cache_dir);
-              let init_options: InitOpts = {
-                url: this.urlToLoad,
-                resourceDir: resource_dir,
-                commandlineArgs: this.CommandlineArgs
-              }
-              this.xComponentContext.initServo(init_options)
-              this.xComponentContext.registerURLcallback((new_url) => {
-                console.info('New URL from native: ', new_url)
-                this.urlToLoad = new_url
-              })
-              this.xComponentContext.registerPromptToastCallback(prompt_toast)
-            })
-        }.tabBar('1')
-        ForEach(this.tablist, (item: number) => {
-          TabContent() {
-            XComponent(this.xComponentAttrs)
-              .focusable(true)
-          }.tabBar(String(item))
+      List({ space: 10 }) {
+        ForEach(this.tablist, (item: number, index: number) => {
+          ListItem() {
+            this.tabBuilder(item, index)
+          }
         })
-      }.onChange((index: number) => {
-        this.xComponentContext?.focusWebview(index);
-      })
+      }
+      .listDirection(Axis.Horizontal)
+      .height(40)
+      .width('100%')
+      .padding({ left: 10, right: 10 })
+      .backgroundColor('#e1e1e1')
+
+      Stack() {
+        ForEach(this.tablist, (item: number) => {
+          XComponent({ id: 'servo-window-' + item, type: XComponentType.SURFACE, libraryname: 'servoshell' })
+            .width('100%')
+            .height('100%')
+            .visibility(this.currentId === item ? Visibility.Visible : Visibility.Hidden)
+            .focusable(true)
+            .focusOnTouch(true)
+        }, (item: number) => String(item))
+      }
+      .flexGrow(1)
+      .width('100%')
+      .backgroundColor('#e1e1e1')
     }
     .width('100%')
   }
-}
-
-interface XComponentAttrs {
-  id: string;
-  type: number;
-  libraryname: string;
 }

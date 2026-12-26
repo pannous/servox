@@ -91,6 +91,10 @@ class NoSuchRequestException(BidiException):
     error_code = "no such request"
 
 
+class NoSuchScreencastException(BidiException):
+    error_code = "no such screencast"
+
+
 class NoSuchScriptException(BidiException):
     error_code = "no such script"
 
@@ -101,6 +105,10 @@ class NoSuchUserContextException(BidiException):
 
 class NoSuchWebExtensionException(BidiException):
     error_code = "no such web extension"
+
+
+class SessionNotCreatedException(BidiException):
+    error_code = "session not created"
 
 
 class UnableToCaptureScreenException(BidiException):

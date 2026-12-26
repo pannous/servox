@@ -2,7 +2,9 @@
 <meta charset="UTF-8">
 <title>CSS Reference: symbols function, invalid</title>
 <link rel="author" title="Xidorn Quan" href="https://www.upsuper.org/">
-<style type="text/css">
+<link rel="stylesheet" href="/fonts/ahem.css">
+<meta name="flags" content="ahem image">
+<style>
   @counter-style triangle-right {
     system: cyclic;
     symbols: \25b8;
@@ -33,11 +35,11 @@
   .t-d { list-style-type: triangle-down; }
   .t-r { list-style-type: triangle-right; }
   .t-l { list-style-type: triangle-left; }
-  div { font: 16px system-ui; margin: 1em; border: 1px solid gray; }
-  li::marker { font-family: inherit; }
+  div { font: 20px Ahem; margin: 1em; border: 1px solid gray; display: inline-block; vertical-align: top; }
+  li::marker { font-family: system-ui; }
 </style>
 
-<div style="width: 10em;">
+<div style="width: 15em;">
 <ul dir="ltr">
   <li class="t-r">closed ltr
   <li class="t-d">open ltr
@@ -49,7 +51,7 @@
 <p dir="ltr">&#x25b8;&nbsp;closed ltr
 <p dir="rtl">&#x25c2;&nbsp;closed rtl
 </div>
-<div style="writing-mode: vertical-lr; height: 10em;">
+<div style="writing-mode: vertical-lr; height: 15em;">
 <ul dir="ltr">
   <li class="t-d">closed ltr
   <li class="t-r">open ltr
@@ -61,7 +63,7 @@
 <p dir="ltr">&#x25be;&nbsp;closed ltr
 <p dir="rtl">&#x25b4;&nbsp;closed rtl
 </div>
-<div style="writing-mode: vertical-rl; height: 10em;">
+<div style="writing-mode: vertical-rl; height: 15em;">
 <ul dir="ltr">
   <li class="t-d">closed ltr
   <li class="t-l">open ltr

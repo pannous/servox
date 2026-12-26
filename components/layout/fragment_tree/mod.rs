@@ -5,8 +5,9 @@
 mod base_fragment;
 mod box_fragment;
 mod containing_block;
+mod debug;
 mod fragment;
-#[allow(clippy::module_inception)]
+#[expect(clippy::module_inception)]
 mod fragment_tree;
 mod hoisted_shared_fragment;
 mod positioning_fragment;

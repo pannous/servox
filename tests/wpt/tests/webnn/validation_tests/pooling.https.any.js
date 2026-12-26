@@ -68,35 +68,35 @@ const tests = [
     output: {dataType: 'float32', shape: [1, 3, 4, 4]}
   },
   {
-    name: 'Test pool2d with strides, padding and roundingType="floor".',
+    name: 'Test pool2d with strides, padding and outputShapeRounding="floor".',
     input: {dataType: 'float32', shape: [1, 3, 7, 7]},
     options: {
       windowDimensions: [4, 4],
       padding: [1, 1, 1, 1],
       strides: [2, 2],
-      roundingType: 'floor',
+      outputShapeRounding: 'floor',
     },
     output: {dataType: 'float32', shape: [1, 3, 3, 3]}
   },
   {
-    name: 'Test pool2d with strides, padding and roundingType="ceil".',
+    name: 'Test pool2d with strides, padding and outputShapeRounding="ceil".',
     input: {dataType: 'float16', shape: [1, 3, 7, 7]},
     options: {
       windowDimensions: [4, 4],
       padding: [1, 1, 1, 1],
       strides: [2, 2],
-      roundingType: 'ceil',
+      outputShapeRounding: 'ceil',
     },
     output: {dataType: 'float16', shape: [1, 3, 4, 4]}
   },
   {
-    name: 'Test pool2d with explicit outputSizes ignored roundingType',
+    name: 'Test pool2d with explicit outputSizes ignored outputShapeRounding',
     input: {dataType: 'float32', shape: [1, 3, 7, 7]},
     options: {
       windowDimensions: [4, 4],
       padding: [1, 1, 1, 1],
       strides: [2, 2],
-      roundingType: 'ceil',
+      outputShapeRounding: 'ceil',
       outputSizes: [3, 3],
     },
     output: {dataType: 'float32', shape: [1, 3, 3, 3]}
@@ -142,6 +142,27 @@ const tests = [
     output: {dataType: 'float16', shape: [1, 3, 3, 2]}
   },
   {
+    name:
+        'Test pool2d with padding larger than windowDimensions but smaller than effective window.',
+    input: {dataType: 'float32', shape: [1, 3, 5, 5]},
+    options: {
+      windowDimensions: [3, 3],
+      dilations: [3, 3],
+      padding: [3, 3, 3, 3],
+    },
+    output: {dataType: 'float32', shape: [1, 3, 5, 5]}
+  },
+  {
+    name: 'Test pool2d with dilations equal to input dimensions.',
+    input: {dataType: 'float32', shape: [1, 3, 2, 2]},
+    options: {
+      windowDimensions: [2, 2],
+      dilations: [2, 2],
+      padding: [1, 0, 1, 0],
+    },
+    output: {dataType: 'float32', shape: [1, 3, 1, 1]}
+  },
+  {
     name: 'Throw if the input is not a 4-D tensor.',
     input: {dataType: 'float32', shape: [1, 5, 5]},
     options: {label},
@@ -151,9 +172,9 @@ const tests = [
     input: {dataType: 'float32', shape: [1, 2, 5, 5]},
     options: {
       windowDimensions: [2, 2],
-      padding: [2, 2, 2, 2],
+      padding: [1, 1, 1, 1],
       strides: [2, 2],
-      outputSizes: [3, 3],
+      outputSizes: [2, 2],
       label: label,
     },
   },
@@ -162,7 +183,7 @@ const tests = [
     input: {dataType: 'float32', shape: [1, 2, 5, 5]},
     options: {
       windowDimensions: [2, 2],
-      padding: [2, 2, 2, 2],
+      padding: [1, 1, 1, 1],
       strides: [2, 2],
       outputSizes: [1, 2, 4, 4],
       label: label,
@@ -173,7 +194,7 @@ const tests = [
     input: {dataType: 'float32', shape: [1, 2, 5, 5]},
     options: {
       windowDimensions: [2, 2],
-      padding: [2, 2, 2, 2],
+      padding: [1, 1, 1, 1],
       strides: [2, 2],
       outputSizes: [0, 4],
       label: label,
@@ -184,7 +205,7 @@ const tests = [
     input: {dataType: 'float32', shape: [1, 2, 5, 5]},
     options: {
       windowDimensions: [2, 2],
-      padding: [2, 2, 2, 2],
+      padding: [1, 1, 1, 1],
       strides: [2, 2],
       outputSizes: [4, 0],
       label: label,
@@ -296,6 +317,166 @@ const tests = [
       label: label,
     },
   },
+  {
+    name: 'Throw if the product of window dimensions is too large',
+    input: {dataType: 'float16', shape: [1, 1, 1, 1]},
+    options: {
+      windowDimensions: [1000092567, 1152814792],
+      padding: [500046283, 500046283, 576407395, 576407396],
+      strides: [1, 1],
+      layout: 'nhwc',
+      label: label,
+    },
+  },
+  {
+    name: 'Throw if a stride is larger than the padded input height.',
+    input: {dataType: 'float32', shape: [1, 3, 5, 5]},
+    options: {
+      windowDimensions: [1, 1],
+      strides: [kMaxUnsignedLong, 1],
+      label: label,
+    },
+  },
+  {
+    name: 'Throw if a stride is larger than the padded input width.',
+    input: {dataType: 'float32', shape: [1, 3, 5, 5]},
+    options: {
+      windowDimensions: [1, 1],
+      strides: [1, kMaxUnsignedLong],
+      label: label,
+    },
+  },
+  {
+    name: 'Throw if a dilation is larger than the padded input height.',
+    input: {dataType: 'float32', shape: [1, 3, 5, 5]},
+    options: {
+      windowDimensions: [1, 1],
+      dilations: [kMaxUnsignedLong, 1],
+      label: label,
+    },
+  },
+  {
+    name: 'Throw if a dilation is larger than the padded input width.',
+    input: {dataType: 'float32', shape: [1, 3, 5, 5]},
+    options: {
+      windowDimensions: [1, 1],
+      dilations: [1, kMaxUnsignedLong],
+      label: label,
+    },
+  },
+  {
+    name: 'Throw if the dilated effective window height is larger than the ' +
+        'padded input height.',
+    input: {dataType: 'float32', shape: [1, 3, 5, 5]},
+    // Effective window height = (3 - 1) * 3 + 1 = 7 > padded height 5, while
+    // the dilation itself (3) is not larger than the padded input.
+    options: {
+      windowDimensions: [3, 1],
+      dilations: [3, 1],
+      label: label,
+    },
+  },
+  {
+    name: 'Throw if the dilated effective window width is larger than the ' +
+        'padded input width.',
+    input: {dataType: 'float32', shape: [1, 3, 5, 5]},
+    // Effective window width = (3 - 1) * 3 + 1 = 7 > padded width 5, while the
+    // dilation itself (3) is not larger than the padded input.
+    options: {
+      windowDimensions: [1, 3],
+      dilations: [1, 3],
+      label: label,
+    },
+  },
+  {
+    name:
+        'Throw if beginning height padding is equal to the effective window height.',
+    input: {dataType: 'float32', shape: [1, 3, 4, 4]},
+    options: {
+      windowDimensions: [2, 2],
+      padding: [2, 0, 0, 0],
+      label: label,
+    },
+  },
+  {
+    name:
+        'Throw if ending height padding is larger than the effective window height.',
+    input: {dataType: 'float32', shape: [1, 3, 4, 4]},
+    options: {
+      windowDimensions: [1, 1],
+      padding: [0, 2, 0, 0],
+      label: label,
+    },
+  },
+  {
+    name:
+        'Throw if beginning width padding is equal to the effective window width.',
+    input: {dataType: 'float32', shape: [1, 3, 4, 4]},
+    options: {
+      windowDimensions: [2, 2],
+      padding: [0, 0, 2, 0],
+      label: label,
+    },
+  },
+  {
+    name:
+        'Throw if ending width padding is equal to the dilated effective window width.',
+    input: {dataType: 'float32', shape: [1, 3, 5, 5]},
+    options: {
+      windowDimensions: [2, 2],
+      dilations: [2, 2],
+      padding: [0, 0, 0, 3],
+      label: label,
+    },
+  },
+  {
+    name: 'Throw if dilation height is larger than input height.',
+    input: {dataType: 'float32', shape: [1, 3, 1, 5]},
+    // Dilation (2) <= padded height (3), but > input height (1), so the
+    // dilated window taps straddle the single real input row.
+    options: {
+      windowDimensions: [2, 1],
+      dilations: [2, 1],
+      padding: [1, 1, 0, 0],
+      label: label,
+    },
+  },
+  {
+    name: 'Throw if dilation width is larger than input width.',
+    input: {dataType: 'float32', shape: [1, 3, 5, 1]},
+    // Dilation (2) <= padded width (3), but > input width (1), so the dilated
+    // window taps straddle the single real input column.
+    options: {
+      windowDimensions: [1, 2],
+      dilations: [1, 2],
+      padding: [0, 0, 1, 1],
+      label: label,
+    },
+  },
+  {
+    name: 'Throw if the last pooling window along height lies entirely in ' +
+        'padding with outputShapeRounding="ceil".',
+    input: {dataType: 'float32', shape: [1, 2, 5, 5]},
+    options: {
+      windowDimensions: [3, 3],
+      padding: [1, 1, 0, 0],
+      strides: [3, 1],
+      outputShapeRounding: 'ceil',
+      label: label,
+    },
+  },
+  {
+    name: 'Throw if the last pooling window along width lies entirely in ' +
+        'padding with explicit outputSizes.',
+    input: {dataType: 'float32', shape: [1, 2, 5, 5]},
+    options: {
+      windowDimensions: [3, 3],
+      padding: [0, 0, 1, 1],
+      strides: [1, 3],
+      outputSizes: [3, 3],
+      label: label,
+    },
+  },
 ];
 
 tests.forEach(
@@ -337,3 +518,9 @@ promise_test(async t => {
       builder.input('input', {dataType: 'uint8', shape: [1, 2, 4, 4]});
   assert_throws_js(TypeError, () => builder.l2Pool2d(input));
 }, '[l2Pool2d] Throw if the input data type is not floating point');
+
+kPoolingOperators.forEach((operatorName) => {
+  validateOperandRank(operatorName, 'input', (builder, input) => {
+    return builder[operatorName](input);
+  });
+});

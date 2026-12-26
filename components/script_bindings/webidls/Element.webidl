@@ -86,6 +86,8 @@ interface Element : Node {
 
   [Throws] ShadowRoot attachShadow(ShadowRootInit init);
   readonly attribute ShadowRoot? shadowRoot;
+
+  readonly attribute CustomElementRegistry? customElementRegistry;
 };
 
 dictionary ShadowRootInit {
@@ -125,7 +127,7 @@ partial interface Element {
 
 // https://html.spec.whatwg.org/multipage/#dom-parsing-and-serialization
 partial interface Element {
-  [CEReactions, Throws] undefined setHTMLUnsafe((TrustedHTML or DOMString) html);
+  [CEReactions, Throws] undefined setHTMLUnsafe((TrustedHTML or DOMString) html, optional (SetHTMLUnsafeOptions or TrustedHTMLParserOptions) options = {});
   DOMString getHTML(optional GetHTMLOptions options = {});
 
   [CEReactions, Throws] attribute (TrustedHTML or [LegacyNullToEmptyString] DOMString) innerHTML;
@@ -148,8 +150,33 @@ enum ScrollLogicalPosition { "start", "center", "end", "nearest" };
 enum ScrollIntoViewContainer { "all", "nearest" };
 
 // https://fullscreen.spec.whatwg.org/#api
+enum FullscreenNavigationUI {
+  "auto",
+  "show",
+  "hide"
+};
+
+enum FullscreenKeyboardLock {
+  "browser",
+  "none"
+};
+
+dictionary FullscreenOptions {
+  FullscreenKeyboardLock keyboardLock = "none";
+  FullscreenNavigationUI navigationUI = "auto";
+};
+
 partial interface Element {
-  Promise<undefined> requestFullscreen();
+  Promise<undefined> requestFullscreen(optional FullscreenOptions options = {});
+  attribute EventHandler onfullscreenchange;
+  attribute EventHandler onfullscreenerror;
+};
+
+// https://w3c.github.io/pointerevents/#extensions-to-the-element-interface
+partial interface Element {
+  [Throws] undefined setPointerCapture(long pointerId);
+  [Throws] undefined releasePointerCapture(long pointerId);
+  boolean hasPointerCapture(long pointerId);
 };
 
 Element includes ChildNode;
@@ -162,3 +189,11 @@ Element includes ARIAMixin;
 partial interface Element {
   [SameObject, PutForwards=value] readonly attribute DOMTokenList part;
 };
+
+// https://wicg.github.io/sanitizer-api/#sanitizer-api
+partial interface Element {
+  [CEReactions, Throws] undefined setHTML(DOMString html, optional SetHTMLOptions options = {});
+};
+
+// https://drafts.csswg.org/web-animations-1/#extensions-to-the-element-interface
+Element includes Animatable;

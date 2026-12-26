@@ -7,8 +7,6 @@
 interface HTMLSelectElement : HTMLElement {
   [HTMLConstructor] constructor();
 
-  // [CEReactions]
-  //          attribute boolean autofocus;
   [CEReactions]
            attribute boolean disabled;
   readonly attribute HTMLFormElement? form;
@@ -37,7 +35,7 @@ interface HTMLSelectElement : HTMLElement {
   undefined remove(long index);
   [CEReactions, Throws] setter undefined (unsigned long index, HTMLOptionElement? option);
 
-  // readonly attribute HTMLCollection selectedOptions;
+  [SameObject] readonly attribute HTMLCollection selectedOptions;
   attribute long selectedIndex;
   attribute DOMString value;
 

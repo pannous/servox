@@ -9,8 +9,8 @@
 use std::time::Duration;
 use std::{fmt, mem};
 
-use base::id::ScriptEventLoopId;
 use serde::{Deserialize, Serialize};
+use servo_base::id::ScriptEventLoopId;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 /// The equivalent of script::script_runtime::ScriptEventCategory
@@ -22,11 +22,12 @@ pub enum ScriptHangAnnotation {
     DocumentEvent,
     FileRead,
     FontLoading,
+    Functional,
     FormPlannedNavigation,
     GeolocationEvent,
     ImageCacheMsg,
     InputEvent,
-    HistoryEvent,
+    NavigationAndTraversalEvent,
     NetworkEvent,
     Rendering,
     Resize,
@@ -42,7 +43,6 @@ pub enum ScriptHangAnnotation {
     ServiceWorkerEvent,
     EnterFullscreen,
     ExitFullscreen,
-    WebVREvent,
     PerformanceTimelineTask,
     PortMessage,
     WebGPUMsg,
@@ -51,24 +51,6 @@ pub enum ScriptHangAnnotation {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum HangAnnotation {
     Script(ScriptHangAnnotation),
-}
-
-/// Hang-alerts are sent by the monitor to the constellation.
-#[derive(Deserialize, Serialize)]
-pub enum HangMonitorAlert {
-    /// A component hang has been detected.
-    Hang(HangAlert),
-    /// Report a completed sampled profile.
-    Profile(Vec<u8>),
-}
-
-impl fmt::Debug for HangMonitorAlert {
-    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            HangMonitorAlert::Hang(..) => write!(fmt, "Hang"),
-            HangMonitorAlert::Profile(..) => write!(fmt, "Profile"),
-        }
-    }
 }
 
 /// Hang-alerts are sent by the monitor to the constellation.
@@ -206,8 +188,6 @@ pub trait BackgroundHangMonitorExitSignal: Send {
 /// Messages to control the sampling profiler.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum BackgroundHangMonitorControlMsg {
-    /// Toggle the sampler, with a given sampling rate and max total sampling duration.
-    ToggleSampler(Duration, Duration),
     /// Propagate exit signal to monitored components, and shutdown when they have.
     Exit,
 }

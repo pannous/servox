@@ -4,8 +4,7 @@
 
 #[cfg(target_os = "android")]
 mod android;
-mod app;
-pub(crate) mod gamepad;
+pub(crate) mod app;
 mod host_trait;
 mod log;
 #[cfg(target_env = "ohos")]

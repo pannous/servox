@@ -3,19 +3,20 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::default::Default;
+use std::f64::consts::{FRAC_PI_2, PI};
 use std::str::FromStr;
 
-use base::Epoch;
 use euclid::Angle;
 use euclid::approxeq::ApproxEq;
 use euclid::default::{Point2D, Rect, Size2D, Transform2D};
 use fonts_traits::{FontDataAndIndex, FontIdentifier};
-use ipc_channel::ipc::IpcSender;
 use kurbo::{BezPath, ParamCurveNearest as _, PathEl, Point, Shape, Triangle};
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 use pixels::SharedSnapshot;
 use serde::{Deserialize, Serialize};
+use servo_base::Epoch;
+use servo_base::generic_channel::GenericSender;
 use strum::{Display, EnumString};
 use style::color::AbsoluteColor;
 use webrender_api::ImageKey;
@@ -30,6 +31,19 @@ impl MallocSizeOf for Path {
 }
 
 pub struct IndexSizeError;
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoundRectRadius {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub enum RangeError {
+    /// `radii` was not a list of size one, two, three, or four.
+    InvalidSize,
+    /// A radius was negative.
+    NegativeRadius,
+}
 
 impl Path {
     pub fn new() -> Self {
@@ -227,7 +241,6 @@ impl Path {
         self.0.current_position()
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-arc>
     pub fn arc(
         &mut self,
@@ -251,7 +264,7 @@ impl Path {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ellipse>
     pub fn ellipse(
         &mut self,
@@ -281,57 +294,43 @@ impl Path {
             return Err(IndexSizeError);
         }
 
-        let mut start = Angle::radians(start_angle);
-        let mut end = Angle::radians(end_angle);
+        let start = Angle::radians(start_angle);
+        let end = Angle::radians(end_angle);
 
-        // Wrap angles mod 2 * PI if necessary
-        if !counterclockwise && start > end + Angle::two_pi() ||
-            counterclockwise && end > start + Angle::two_pi()
-        {
-            start = start.positive();
-            end = end.positive();
-        }
-
-        // Calculate the total arc we're going to sweep.
-        let sweep = match counterclockwise {
-            true => {
-                if end - start == Angle::two_pi() {
-                    -Angle::two_pi()
-                } else if end > start {
-                    -(Angle::two_pi() - (end - start))
-                } else {
-                    -(start - end)
-                }
-            },
-            false => {
-                if start - end == Angle::two_pi() {
-                    Angle::two_pi()
-                } else if start > end {
-                    Angle::two_pi() - (start - end)
-                } else {
-                    end - start
-                }
-            },
+        // The total sweep angle, positive in the given direction
+        let dir_sweep = if counterclockwise {
+            start - end
+        } else {
+            end - start
         };
 
-        let arc = kurbo::Arc::new(
+        // Find the positive sweep angle in the given direction, in range [0, 2*PI].
+        let wrapped_sweep = if dir_sweep >= Angle::two_pi() {
+            Angle::two_pi()
+        } else if dir_sweep >= Angle::zero() {
+            dir_sweep
+        } else if dir_sweep.positive() != Angle::zero() {
+            // Wrap negative values that aren't exact multiples of -2*PI.
+            dir_sweep.positive()
+        } else {
+            Angle::two_pi()
+        };
+
+        // Wrap `start` and convert `wrapped_sweep` to clockwise-positive.
+        let start = start.positive();
+        let sweep = if counterclockwise {
+            -wrapped_sweep
+        } else {
+            wrapped_sweep
+        };
+
+        self.append_ellipse_arc(
             (x, y),
             (radius_x, radius_y),
             start.radians,
             sweep.radians,
             rotation_angle,
         );
-
-        let mut iter = arc.path_elements(0.01);
-        let kurbo::PathEl::MoveTo(start_point) = iter.next().unwrap() else {
-            unreachable!()
-        };
-
-        self.line_to(start_point.x, start_point.y);
-
-        if sweep.radians.abs() > 1e-3 {
-            self.0.extend(iter);
-        }
 
         Ok(())
     }
@@ -356,6 +355,182 @@ impl Path {
 
         // Step 4. Create a new subpath with the point (x, y) as the only point in the subpath.
         self.0.move_to((x, y));
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-roundrect>
+    pub fn round_rect(
+        &mut self,
+        mut x: f64,
+        mut y: f64,
+        mut w: f64,
+        mut h: f64,
+        radii: &[RoundRectRadius],
+    ) -> Result<(), RangeError> {
+        // Step 1. If any of x, y, w, or h are infinite or NaN, then return.
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+            return Ok(());
+        }
+
+        // Step 3. If radii is not a list of size one, two, three, or four, then throw a
+        // RangeError.
+        if radii.is_empty() || radii.len() > 4 {
+            return Err(RangeError::InvalidSize);
+        }
+
+        // Steps 4 - 5. If any radius is infinite or NaN, then return; if any radius is negative,
+        // then throw a RangeError.
+        for radius in radii {
+            if !(radius.x.is_finite() && radius.y.is_finite()) {
+                return Ok(());
+            }
+            if radius.x < 0.0 || radius.y < 0.0 {
+                return Err(RangeError::NegativeRadius);
+            }
+        }
+        // From now on, radii is called normalizedRadii in spec.
+        let normalized_radii = radii;
+        // Steps 6 - 10. Assign upperLeft, upperRight, lowerRight and lowerLeft.
+        let (mut upper_left, mut upper_right, mut lower_right, mut lower_left) =
+            match normalized_radii {
+                // If normalizedRadii's size is 1, then set upperLeft, upperRight, lowerRight,
+                // and lowerLeft to normalizedRadii[0].
+                [a] => (*a, *a, *a, *a),
+                // If normalizedRadii's size is 2, then set upperLeft and lowerRight to
+                // normalizedRadii[0] and set upperRight and lowerLeft to normalizedRadii[1].
+                [a, b] => (*a, *b, *a, *b),
+                // If normalizedRadii's size is 3, then set upperLeft to normalizedRadii[0],
+                // set upperRight and lowerLeft to normalizedRadii[1],
+                // and set lowerRight to normalizedRadii[2].
+                [a, b, c] => (*a, *b, *c, *b),
+                // If normalizedRadii's size is 4, then set upperLeft to normalizedRadii[0],
+                // set upperRight to normalizedRadii[1], set lowerRight to normalizedRadii[2],
+                // and set lowerLeft to normalizedRadii[3].
+                [a, b, c, d] => (*a, *b, *c, *d),
+                _ => unreachable!(),
+            };
+
+        // Not explicitly stated in steps. See non-normative part of `roundRect` in
+        // <https://html.spec.whatwg.org/multipage/#building-paths>
+        // When w is negative, the rounded rectangle is flipped horizontally, which means that
+        // the radius values that normally apply to the left corners are used on the right and
+        // vice versa. Similarly, when h is negative, the rounded rect is flipped vertically.
+        let (orig_x, orig_y) = (x, y);
+        let counterclockwise = (w < 0.0) != (h < 0.0);
+        use std::mem::swap;
+        if w < 0.0 {
+            swap(&mut upper_left, &mut upper_right);
+            swap(&mut lower_left, &mut lower_right);
+            x += w;
+            w = -w;
+        }
+        if h < 0.0 {
+            swap(&mut upper_left, &mut lower_left);
+            swap(&mut upper_right, &mut lower_right);
+            y += h;
+            h = -h;
+        }
+
+        // Step 11. Corner curves must not overlap. Scale all radii to prevent this.
+        let top = upper_left.x + upper_right.x;
+        let right = upper_right.y + lower_right.y;
+        let bottom = lower_right.x + lower_left.x;
+        let left = upper_left.y + lower_left.y;
+        let scale = (w / top).min(h / right).min(w / bottom).min(h / left);
+        if scale < 1.0 {
+            upper_left.x *= scale;
+            upper_left.y *= scale;
+            upper_right.x *= scale;
+            upper_right.y *= scale;
+            lower_right.x *= scale;
+            lower_right.y *= scale;
+            lower_left.x *= scale;
+            lower_left.y *= scale;
+        }
+
+        // Step 12. Create a new subpath.
+        let mut subpath = Path::new();
+        // Step 12.1. Move to the point (x + upperLeft["x"], y).
+        subpath.0.move_to((x + upper_left.x, y));
+        // Step 12.2. Draw a straight line to the point (x + w − upperRight["x"], y).
+        subpath.0.line_to((x + w - upper_right.x, y));
+        // Step 12.3. Draw an arc to the point (x + w, y + upperRight["y"]).
+        subpath.round_rect_arc(
+            x + w - upper_right.x,
+            y + upper_right.y,
+            upper_right.x,
+            upper_right.y,
+            -FRAC_PI_2,
+        );
+        // Step 12.4. Draw a straight line to the point (x + w, y + h − lowerRight["y"]).
+        subpath.0.line_to((x + w, y + h - lower_right.y));
+        // Step 12.5. Draw an arc to the point (x + w − lowerRight["x"], y + h).
+        subpath.round_rect_arc(
+            x + w - lower_right.x,
+            y + h - lower_right.y,
+            lower_right.x,
+            lower_right.y,
+            0.0,
+        );
+        // Step 12.6. Draw a straight line to the point (x + lowerLeft["x"], y + h).
+        subpath.0.line_to((x + lower_left.x, y + h));
+        // Step 12.7. Draw an arc to the point (x, y + h − lowerLeft["y"]).
+        subpath.round_rect_arc(
+            x + lower_left.x,
+            y + h - lower_left.y,
+            lower_left.x,
+            lower_left.y,
+            FRAC_PI_2,
+        );
+        // Step 12.8. Draw a straight line to the point (x, y + upperLeft["y"]).
+        subpath.0.line_to((x, y + upper_left.y));
+        // Step 12.9. Draw an arc to the point (x + upperLeft["x"], y).
+        subpath.round_rect_arc(
+            x + upper_left.x,
+            y + upper_left.y,
+            upper_left.x,
+            upper_left.y,
+            PI,
+        );
+
+        // Step 13. Mark the subpath as closed.
+        subpath.0.close_path();
+
+        if counterclockwise {
+            subpath.0 = subpath.0.reverse_subpaths();
+        }
+        self.0.extend(subpath.0.elements().iter().cloned());
+
+        // Step 14. Create a new subpath with the original point (x, y) as the only point in the
+        // subpath.
+        self.0.move_to((orig_x, orig_y));
+
+        Ok(())
+    }
+
+    fn append_ellipse_arc(
+        &mut self,
+        center: (f64, f64),
+        radii: (f64, f64),
+        start_angle: f64,
+        sweep: f64,
+        rotation: f64,
+    ) {
+        let arc = kurbo::Arc::new(center, radii, start_angle, sweep, rotation);
+        let mut iter = arc.path_elements(0.01);
+
+        let Some(PathEl::MoveTo(start_point)) = iter.next() else {
+            unreachable!()
+        };
+        self.line_to(start_point.x, start_point.y);
+        if sweep.abs() > 1e-3 {
+            self.0.extend(iter);
+        }
+    }
+
+    /// Appends a quarter arc, sweeping clockwise by [`FRAC_PI_2`], for a `roundRect` corner.
+    #[inline]
+    fn round_rect_arc(&mut self, cx: f64, cy: f64, rx: f64, ry: f64, start_angle: f64) {
+        self.append_ellipse_arc((cx, cy), (rx, ry), start_angle, FRAC_PI_2, 0.0);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-context-2d-ispointinpath>
@@ -393,7 +568,7 @@ impl Path {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub enum FillRule {
     Nonzero,
     Evenodd,
@@ -438,16 +613,14 @@ pub struct LineOptions {
     pub dash_offset: f64,
 }
 
-#[expect(clippy::large_enum_variant)]
-#[derive(Debug, Deserialize, Serialize)]
-pub enum CanvasMsg {
-    Canvas2d(Canvas2dMsg, CanvasId),
-    Recreate(Option<Size2D<u64>>, CanvasId),
-    Close(CanvasId),
-}
+pub type CanvasMsg = (CanvasId, CanvasCommand);
 
-#[derive(Debug, Deserialize, Serialize, Display)]
-pub enum Canvas2dMsg {
+#[derive(Debug, Deserialize, Serialize, Display, MallocSizeOf)]
+pub enum CanvasCommand {
+    /// This is used for resizing (when size is provided) or just clearing the canvas (when size is `None`).
+    Recreate(Option<Size2D<u64>>),
+    /// Destroy the canvas (its id will be invalidated).
+    Destroy,
     SetImageKey(ImageKey),
     DrawImage(
         SharedSnapshot,
@@ -510,7 +683,7 @@ pub enum Canvas2dMsg {
         CompositionOptions,
         Transform2D<f64>,
     ),
-    GetImageData(Option<Rect<u32>>, IpcSender<SharedSnapshot>),
+    GetImageData(Option<Rect<u32>>, GenericSender<SharedSnapshot>),
     PutImageData(Rect<u32>, SharedSnapshot),
     StrokeRect(
         Rect<f32>,
@@ -529,6 +702,7 @@ pub enum Canvas2dMsg {
         Transform2D<f64>,
     ),
     UpdateImage(Option<Epoch>),
+    ProcessBatchMessages(Vec<CanvasCommand>),
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -597,7 +771,7 @@ impl RadialGradientStyle {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct SurfaceStyle {
     pub surface_data: SharedSnapshot,
     pub surface_size: Size2D<u32>,
@@ -624,7 +798,7 @@ impl SurfaceStyle {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub enum FillOrStrokeStyle {
     Color(AbsoluteColor),
     LinearGradient(LinearGradientStyle),
@@ -701,7 +875,7 @@ pub enum RepetitionStyle {
     NoRepeat,
 }
 
-/// <https://drafts.fxtf.org/compositing/#compositemode>
+/// <https://drafts.csswg.org/compositing/#compositemode>
 #[derive(
     Clone, Copy, Debug, Deserialize, Display, EnumString, MallocSizeOf, PartialEq, Serialize,
 )]
@@ -723,7 +897,7 @@ pub enum CompositionStyle {
     // PlusLighter,
 }
 
-/// <https://drafts.fxtf.org/compositing/#ltblendmodegt>
+/// <https://drafts.csswg.org/compositing/#ltblendmodegt>
 #[derive(
     Clone, Copy, Debug, Deserialize, Display, EnumString, MallocSizeOf, PartialEq, Serialize,
 )]
@@ -775,13 +949,13 @@ impl FromStr for CompositionOrBlending {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct GlyphAndPosition {
     pub id: u32,
     pub point: Point2D<f32>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, MallocSizeOf)]
 pub struct CanvasFont {
     /// A [`FontIdentifier`] for this [`CanvasFont`], maybe either `Local` or `Web`.
     pub identifier: FontIdentifier,
@@ -792,16 +966,17 @@ pub struct CanvasFont {
 
 impl CanvasFont {
     pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
-        self.data.clone().or_else(|| match &self.identifier {
+        match &self.identifier {
             FontIdentifier::Local(local_font_identifier) => {
                 local_font_identifier.font_data_and_index()
             },
-            FontIdentifier::Web(_) => None,
-        })
+            FontIdentifier::Web(_) => self.data.clone(),
+            FontIdentifier::ArrayBuffer(_) => self.data.clone(),
+        }
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, MallocSizeOf)]
 pub struct TextRun {
     pub font: CanvasFont,
     pub pt_size: f32,

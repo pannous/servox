@@ -3,7 +3,7 @@
      xmlns:h="http://www.w3.org/1999/xhtml">
   <title>SVGGraphicsElement with padding</title>
   <metadata>
-    <h:link rel="help" href="https://svgwg.org/svg2-draft/types.html#InterfaceSVGGraphicsElement"/>
+    <h:link rel="help" href="https://w3c.github.io/svgwg/svg2-draft/types.html#InterfaceSVGGraphicsElement"/>
   </metadata>
   <h:script src="/resources/testharness.js"/>
   <h:script src="/resources/testharnessreport.js"/>
@@ -78,7 +78,10 @@
         let pt = DOMPoint.fromPoint({x: 50, y: 50});
         let transformedPoint = pt.matrixTransform(ctm.inverse());
         svg.removeAttribute("style");
-        assert_equals(transformedPoint.x, pt.x - 3);
+        // The border box is 112px wide, so the transform origin is 56px from
+        // its left edge. User x maps to 56 + 2 * (12 + x - 56) = 2x - 32,
+        // which is 50 for x = 41.
+        assert_equals(transformedPoint.x, pt.x - 9);
         assert_equals(transformedPoint.y, pt.y);
     }, 'getScreenCTM with padding-left, scale');
 

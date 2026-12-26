@@ -4,13 +4,14 @@
 
 use std::ops::Deref;
 
-use base::id::TEST_WEBVIEW_ID;
 use headers::{ContentType, HeaderMapExt};
 use hyper_serde::Serde;
 use mime::{self, Mime};
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::Referrer;
 use net_traits::response::ResponseBody;
 use net_traits::{FetchMetadata, FilteredMetadata, NetworkError};
+use servo_base::id::TEST_WEBVIEW_ID;
 use servo_url::ServoUrl;
 
 use crate::fetch;
@@ -24,7 +25,7 @@ fn assert_parse(
 ) {
     use net_traits::request::RequestBuilder;
 
-    let url = ServoUrl::parse(url).unwrap();
+    let url = UrlWithBlobClaim::new(ServoUrl::parse(url).unwrap(), None);
     let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
         .origin(url.origin())
         .pipeline_id(None)
@@ -41,13 +42,14 @@ fn assert_parse(
             let header_content_type = response.headers.typed_get::<ContentType>();
             assert_eq!(header_content_type, content_type);
 
-            let metadata = match response.metadata() {
+            match response.metadata() {
                 Ok(FetchMetadata::Filtered {
                     filtered: FilteredMetadata::Basic(m),
                     ..
                 }) => m,
                 result => panic!("{:?}", result),
             };
+            let metadata = response.metadata().unwrap().metadata().clone();
             assert_eq!(metadata.content_type.map(Serde::into_inner), content_type);
             assert_eq!(metadata.charset.as_ref().map(String::deref), charset);
 
@@ -63,7 +65,7 @@ fn assert_parse(
             assert!(response.is_network_error());
             assert_eq!(
                 response.metadata().err(),
-                Some(NetworkError::Internal(
+                Some(NetworkError::ResourceLoadError(
                     "Decoding data URL failed".to_owned()
                 ))
             );

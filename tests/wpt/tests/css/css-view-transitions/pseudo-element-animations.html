@@ -1,6 +1,7 @@
 <!doctype html>
 <meta charset=utf-8>
 <title>CSS Animations and Web Animations on view transition pseudos</title>
+<link rel="author" title="Tim Nguyen" href="https://github.com/nt1m">
 <link rel="help" href="https://drafts.csswg.org/css-animations-1/">
 <link rel="help" href="https://drafts.csswg.org/web-animations-1/#dom-animatable-animate">
 <script src="/resources/testharness.js"></script>
@@ -134,5 +135,39 @@ promise_test(async t => {
   document.documentElement.style.viewTransitionName = "none";
   document.documentElement.style.display = "inline";
 }, "The specified CSS Animations are removed if setting display:none.");
+
+promise_test(async t => {
+  document.documentElement.style.viewTransitionName = "camelCase";
+  t.add_cleanup(() => {
+    document.documentElement.style.viewTransitionName = "none";
+  });
+
+  let viewTransition = document.startViewTransition(() => {});
+  t.add_cleanup(() => {
+    viewTransition.skipTransition();
+  });
+  await viewTransition.ready;
+
+  for (const pseudo of [
+    "::view-transition-group(camelCase)",
+    "::view-transition-image-pair(camelCase)",
+    "::view-transition-old(camelCase)",
+    "::view-transition-new(camelCase)",
+  ]) {
+    let animation = document.documentElement.animate(
+      { transform: ["scale(1)", "scale(2)"] },
+      { duration: 1000, pseudoElement: pseudo }
+    );
+    assert_equals(animation.effect.pseudoElement, pseudo);
+    animation.pause();
+    animation.currentTime = 500;
+    assert_equals(
+      getComputedStyle(document.documentElement, pseudo).transform,
+      "matrix(1.5, 0, 0, 1.5, 0, 0)",
+      `Script animation applies to case-sensitive ${pseudo}`
+    );
+    animation.cancel();
+  }
+}, "Script animations preserve case-sensitive view-transition-name in pseudoElement.");
 
 </script>

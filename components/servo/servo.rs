@@ -4,88 +4,181 @@
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::cmp::max;
-use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
-use background_hang_monitor::HangMonitorRegister;
-use base::generic_channel::{GenericCallback, GenericSender, RoutedReceiver};
-pub use base::id::WebViewId;
-use base::id::{PipelineNamespace, PipelineNamespaceId};
-#[cfg(feature = "bluetooth")]
-use bluetooth::BluetoothThreadFactory;
-#[cfg(feature = "bluetooth")]
-use bluetooth_traits::BluetoothRequest;
-use compositing::{InitialPaintState, Paint};
-pub use compositing_traits::rendering_context::RenderingContext;
-use compositing_traits::{CrossProcessPaintApi, PaintMessage, PaintProxy};
-#[cfg(all(
-    not(target_os = "windows"),
-    not(target_os = "ios"),
-    not(target_os = "android"),
-    not(target_arch = "arm"),
-    not(target_arch = "aarch64"),
-    not(target_env = "ohos"),
-))]
-use constellation::content_process_sandbox_profile;
-use constellation::{
-    Constellation, FromEmbedderLogger, FromScriptLogger, InitialConstellationState,
-    NewScriptEventLoopProcessInfo, UnprivilegedContent,
-};
-use constellation_traits::{EmbedderToConstellationMessage, ScriptToConstellationSender};
+use accesskit::ActionRequest;
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use embedder_traits::user_content_manager::UserContentManager;
 pub use embedder_traits::*;
 use env_logger::Builder as EnvLoggerBuilder;
-use fonts::SystemFontService;
+use fonts::{SystemFontService, SystemFontServiceProxy};
 #[cfg(all(
+    feature = "multiprocess",
     not(target_os = "windows"),
     not(target_os = "ios"),
     not(target_os = "android"),
     not(target_arch = "arm"),
     not(target_arch = "aarch64"),
+    not(target_arch = "riscv32"),
+    not(target_arch = "riscv64"),
     not(target_env = "ohos"),
 ))]
 use gaol::sandbox::{ChildSandbox, ChildSandboxMethods};
-use ipc_channel::ipc::{self, IpcSender, channel};
-use ipc_channel::router::ROUTER;
+#[cfg(feature = "multiprocess")]
+use ipc_channel::ipc::{self, IpcSender};
 use layout::LayoutFactoryImpl;
+#[cfg(feature = "multiprocess")]
 use layout_api::ScriptThreadFactory;
 use log::{Log, Metadata, Record, debug, warn};
 use media::{GlApi, NativeDisplay, WindowGLContext};
+use net::embedder::NetToEmbedderMsg;
+#[cfg(feature = "multiprocess")]
 use net::image_cache::ImageCacheFactoryImpl;
 use net::protocols::ProtocolRegistry;
 use net::resource_thread::new_resource_threads;
-use net_traits::{ResourceThreads, exit_fetch_thread, start_fetch_thread};
-use profile::{mem as profile_mem, system_reporter, time as profile_time};
-use profile_traits::mem::{MemoryReportResult, ProfilerMsg, Reporter};
+#[cfg(feature = "multiprocess")]
+use net_traits::FetchThread;
+use net_traits::ResourceThreads;
+use paint::{InitialPaintState, Paint};
+pub use paint_api::rendering_context::RenderingContext;
+use paint_api::{CrossProcessPaintApi, PaintMessage, PaintProxy};
+use pixels::{DefaultImageCodec, ImageCodec};
+use profile::{mem as profile_mem, time as profile_time};
+use profile_traits::mem::MemoryReportResult;
+#[cfg(feature = "multiprocess")]
+use profile_traits::mem::{ProfilerMsg, Reporter};
 use profile_traits::{mem, time};
 use rustc_hash::FxHashMap;
-use script::{JSEngineSetup, ServiceWorkerManager};
-use servo_config::opts::Opts;
+use script::JSEngineSetup;
+#[cfg(feature = "multiprocess")]
+use script::ServiceWorkerManager;
+#[cfg(feature = "multiprocess")]
+use servo_background_hang_monitor::HangMonitorRegister;
+#[cfg(feature = "bluetooth")]
+use servo_base::generic_channel::GenericSender;
+use servo_base::generic_channel::{GenericCallback, RoutedReceiver, SendError};
+pub use servo_base::id::WebViewId;
+use servo_base::id::{EMBEDDER_PIPELINE_NAMESPACE_ID, PipelineId, PipelineNamespace};
+#[cfg(feature = "bluetooth")]
+use servo_bluetooth::BluetoothThreadFactory;
+#[cfg(feature = "bluetooth")]
+use servo_bluetooth_traits::BluetoothRequest;
+use servo_config::opts::{DiagnosticsLoggingOption, Opts};
 use servo_config::prefs::{PrefValue, Preferences};
 use servo_config::{opts, pref, prefs};
+#[cfg(feature = "multiprocess")]
+use servo_constellation::UnprivilegedContent;
+#[cfg(all(
+    feature = "multiprocess",
+    not(target_os = "windows"),
+    not(target_os = "ios"),
+    not(target_os = "android"),
+    not(target_arch = "arm"),
+    not(target_arch = "aarch64"),
+    not(target_arch = "riscv32"),
+    not(target_arch = "riscv64"),
+    not(target_env = "ohos"),
+))]
+use servo_constellation::content_process_sandbox_profile;
+use servo_constellation::{
+    Constellation, ConstellationToEmbedderMsg, FromEmbedderLogger, InitialConstellationState,
+};
+#[cfg(feature = "multiprocess")]
+use servo_constellation::{FromScriptLogger, NewScriptEventLoopProcessInfo};
+use servo_constellation_traits::EmbedderToConstellationMessage;
+#[cfg(feature = "multiprocess")]
+use servo_constellation_traits::ScriptToConstellationSender;
 use servo_geometry::{
     DeviceIndependentIntRect, convert_rect_to_css_pixel, convert_size_to_css_pixel,
 };
 use servo_media::ServoMedia;
 use servo_media::player::context::GlContext;
-use storage::new_storage_threads;
+use servo_wakelock::DefaultWakeLockDelegate;
+use storage::{DataDirectory, new_storage_threads};
+use storage_traits::StorageThreads;
+#[cfg(feature = "multiprocess")]
 use style::global_style_data::StyleThreadPool;
+#[cfg(feature = "storage-sql-conformance")]
+use vedro_sql::Provider;
+#[cfg(feature = "storage-sql-conformance")]
+use vedro_sqlite::SqliteProvider;
+#[cfg(feature = "webxr")]
+use webxr::WebXrRegistry;
 
 use crate::clipboard_delegate::StringRequest;
-use crate::cookies::CookieManager;
+#[cfg(feature = "gamepad")]
+use crate::gamepad_delegate::{GamepadHapticEffectRequest, GamepadHapticEffectRequestType};
+use crate::geolocation_delegate::{PositionRequest, PositionWatch};
 use crate::javascript_evaluator::JavaScriptEvaluator;
+use crate::network_manager::NetworkManager;
 use crate::proxies::ConstellationProxy;
 use crate::responders::ServoErrorChannel;
 use crate::servo_delegate::{DefaultServoDelegate, ServoDelegate, ServoError};
+use crate::site_data_manager::{CookieOperationResponse, SiteDataManager};
 use crate::webview::{MINIMUM_WEBVIEW_SIZE, WebView, WebViewInner};
 use crate::webview_delegate::{
-    AllowOrDenyRequest, AuthenticationRequest, EmbedderControl, FilePicker, NavigationRequest,
-    PermissionRequest, ProtocolHandlerRegistration, WebResourceLoad,
+    AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, EmbedderControl,
+    FilePicker, NavigationRequest, PermissionRequest, ProtocolHandlerRegistration, WebResourceLoad,
 };
 
+#[cfg(all(
+    feature = "media-gstreamer",
+    not(any(target_os = "android", target_env = "ohos"))
+))]
+mod media_platform {
+    use servo_media_gstreamer::GStreamerBackend;
+
+    use super::ServoMedia;
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn init() {
+        ServoMedia::init_with_backend(|| {
+            use servo_media::BackendInit;
+
+            let mut plugin_dir = std::env::current_exe().unwrap();
+            plugin_dir.pop();
+
+            if cfg!(target_os = "macos") {
+                plugin_dir.push("lib");
+            }
+
+            let plugin_list = crate::gstreamer_plugins::gstreamer_plugins();
+            match GStreamerBackend::init_with_plugins(plugin_dir, &plugin_list) {
+                Ok(backend) => return backend,
+                Err(error) => {
+                    log::warn!(
+                        "Error initializing GStreamer: {error:?}. \
+                        Trying fallback initialization."
+                    );
+                },
+            }
+
+            GStreamerBackend::init()
+        });
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn init() {
+        ServoMedia::init::<GStreamerBackend>();
+    }
+}
+
+#[cfg(target_env = "ohos")]
+mod media_platform {
+    use servo_media_ohos::OhosBackend;
+
+    use super::ServoMedia;
+    pub fn init() {
+        ServoMedia::init::<OhosBackend>();
+    }
+}
+
+#[cfg(all(
+    not(target_env = "ohos"),
+    not(all(feature = "media-gstreamer", not(target_os = "android")))
+))]
 mod media_platform {
     use super::ServoMedia;
     pub fn init() {
@@ -93,12 +186,103 @@ mod media_platform {
     }
 }
 
+#[allow(clippy::enum_variant_names)]
+enum Message {
+    FromNet(NetToEmbedderMsg),
+    FromConstellation(ConstellationToEmbedderMsg),
+    FromUnknown(EmbedderMsg),
+}
+
+/// Holds a prebuilt `crossbeam_channel::Select` over the crossbeam
+/// receivers so our [`spin_event_loop`] loop doesn't rebuild it on every
+/// iteration.
+///
+/// [`spin_event_loop`]: ServoInner::spin_event_loop
+struct EmbedderMessageSelector<'a> {
+    select: crossbeam_channel::Select<'a>,
+    receivers: (
+        &'a Receiver<EmbedderMsg>,
+        &'a Receiver<NetToEmbedderMsg>,
+        &'a Receiver<ConstellationToEmbedderMsg>,
+    ),
+}
+
+impl<'a> EmbedderMessageSelector<'a> {
+    fn new(
+        embedder_receiver: &'a Receiver<EmbedderMsg>,
+        net_embedder_receiver: &'a Receiver<NetToEmbedderMsg>,
+        constellation_embedder_receiver: &'a Receiver<ConstellationToEmbedderMsg>,
+    ) -> Self {
+        let mut select = crossbeam_channel::Select::new();
+        // The order of `.recv()` calls **must** match the order of fields in `receivers`.
+        // In `try_recv()` we assume the `select` index matches the order of receivers in the tuple.
+        let embedder_index = select.recv(embedder_receiver);
+        debug_assert_eq!(embedder_index, 0);
+        let net_embedder_index = select.recv(net_embedder_receiver);
+        debug_assert_eq!(net_embedder_index, 1);
+        let constellation_embedder_index = select.recv(constellation_embedder_receiver);
+        debug_assert_eq!(constellation_embedder_index, 2);
+        Self {
+            select,
+            receivers: (
+                embedder_receiver,
+                net_embedder_receiver,
+                constellation_embedder_receiver,
+            ),
+        }
+    }
+
+    #[servo_tracing::instrument(
+        level = "debug",
+        name = "EmbedderMessageSelector::try_recv_one_message",
+        skip_all
+    )]
+    fn try_recv_one_message(&mut self) -> Option<Message> {
+        let operation = self.select.try_select().ok()?;
+        let index = operation.index();
+        if index == 0 {
+            let message = operation.recv(self.receivers.0).ok()?;
+            Some(Message::FromUnknown(message))
+        } else if index == 1 {
+            let message = operation.recv(self.receivers.1).ok()?;
+            Some(Message::FromNet(message))
+        } else if index == 2 {
+            let message = operation.recv(self.receivers.2).ok()?;
+            Some(Message::FromConstellation(message))
+        } else {
+            log::error!("No select operation registered for {index:?}");
+            None
+        }
+    }
+}
+
+pub struct PendingHandledInputEvent {
+    pub event_id: InputEventId,
+    pub webview_id: WebViewId,
+}
+
 struct ServoInner {
     delegate: RefCell<Rc<dyn ServoDelegate>>,
     paint: Rc<RefCell<Paint>>,
     constellation_proxy: ConstellationProxy,
     embedder_receiver: Receiver<EmbedderMsg>,
-    cookie_manager: Rc<RefCell<CookieManager>>,
+    net_embedder_receiver: Receiver<NetToEmbedderMsg>,
+    constellation_embedder_receiver: Receiver<ConstellationToEmbedderMsg>,
+    network_manager: Rc<RefCell<NetworkManager>>,
+    site_data_manager: SiteDataManager,
+    /// The [`DataDirectory`] that tracks the target of persistent storage. This serves to keep
+    /// temporary directories alive in the case that storage is not meant to persist.
+    #[cfg_attr(not(feature = "storage-sql-conformance"), allow(dead_code))]
+    storage_directory: DataDirectory,
+    /// The SQL implementation used for storage.
+    #[cfg(feature = "storage-sql-conformance")]
+    sql_provider: Arc<dyn Provider>,
+    /// The [`DataDirectory`] that tracks the target caches. This serves to keep temporary
+    /// directories alive in the case that caches are not meant to persist.
+    _cache_directory: DataDirectory,
+    /// The [`DataDirectory`] that refers to a temporary directory to use for private data, when
+    /// it is *impossible* to avoid writing that data to disk.
+    _private_storage_directory: DataDirectory,
     /// A struct that tracks ongoing JavaScript evaluations and is responsible for
     /// calling the callback when the evaluation is complete.
     javascript_evaluator: Rc<RefCell<JavaScriptEvaluator>>,
@@ -115,6 +299,17 @@ struct ServoInner {
     /// and deinitialization of the JS Engine. Multiprocess Servo instances have their
     /// own instance that exists in the content process instead.
     _js_engine_setup: Option<JSEngineSetup>,
+    /// [`InputEventId`]s that have been handled, but for which the embedder has
+    /// not been notified yet.
+    pending_handled_input_events: RefCell<Vec<PendingHandledInputEvent>>,
+    /// An [`EventLoopWaker`] used to wake up the main embedder event loop.
+    event_loop_waker: Box<dyn EventLoopWaker>,
+    /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
+    /// that asked for them.
+    geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
+    /// This thread needs to be joined when exiting to prevent us initializing the RNG
+    /// during shutdown, which caused aborts.
+    tls_prewarm_thread: Option<JoinHandle<()>>,
 }
 
 impl ServoInner {
@@ -125,6 +320,35 @@ impl ServoInner {
             .and_then(WebView::from_weak_handle)
     }
 
+    /// Forget a geolocation watch, returning whether we were still tracking it.
+    fn untrack_geolocation_watch(&self, watch_id: &GeolocationWatchId) -> bool {
+        let mut watches = self.geolocation_watches.borrow_mut();
+        let Some(pipeline_watches) = watches.get_mut(&watch_id.pipeline_id) else {
+            return false;
+        };
+        let Some(index) = pipeline_watches.iter().position(|id| id == watch_id) else {
+            return false;
+        };
+        pipeline_watches.swap_remove(index);
+        if pipeline_watches.is_empty() {
+            watches.remove(&watch_id.pipeline_id);
+        }
+        true
+    }
+
+    /// Tell the GeolocationDelegate to stop a watch, if we still believe it to be running.
+    fn stop_geolocation_watch(&self, watch_id: &GeolocationWatchId) {
+        if !self.untrack_geolocation_watch(watch_id) {
+            return;
+        }
+        if let Some(webview) = self.get_webview_handle(watch_id.webview_id) {
+            webview
+                .geolocation_delegate()
+                .stop_watch(webview.clone(), watch_id);
+        }
+    }
+
+    #[servo_tracing::instrument(level = "debug", skip_all)]
     fn spin_event_loop(&self) -> bool {
         if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
             return false;
@@ -144,12 +368,42 @@ impl ServoInner {
             paint.handle_messages(messages);
         }
 
+        let mut selector = EmbedderMessageSelector::new(
+            &self.embedder_receiver,
+            &self.net_embedder_receiver,
+            &self.constellation_embedder_receiver,
+        );
         // Only handle incoming embedder messages if `Paint` hasn't already started shutting down.
-        while let Ok(message) = self.embedder_receiver.try_recv() {
-            self.handle_embedder_message(message);
-
+        while let Some(message) = selector.try_recv_one_message() {
+            match message {
+                Message::FromUnknown(message) => self.handle_embedder_message(message),
+                Message::FromNet(message) => self.handle_net_embedder_message(message),
+                Message::FromConstellation(message) => {
+                    self.handle_constellation_embedder_message(message)
+                },
+            }
             if self.shutdown_state.get() == ShutdownState::FinishedShuttingDown {
                 break;
+            }
+        }
+        let pending_handled_input_events =
+            std::mem::take(&mut *self.pending_handled_input_events.borrow_mut());
+        for PendingHandledInputEvent {
+            event_id,
+            webview_id,
+        } in pending_handled_input_events
+        {
+            self.paint.borrow_mut().notify_input_event_handled(
+                webview_id,
+                event_id,
+                InputEventResult::DispatchFailed,
+            );
+            if let Some(webview) = self.get_webview_handle(webview_id) {
+                webview.delegate().notify_input_event_handled(
+                    webview,
+                    event_id,
+                    InputEventResult::DispatchFailed,
+                );
             }
         }
 
@@ -160,6 +414,8 @@ impl ServoInner {
         }
 
         self.paint.borrow_mut().perform_updates();
+        self.run_pending_paint_callbacks();
+        self.resend_accessibility_root_nodes_for_viewport_changes();
         self.send_new_frame_ready_messages();
         self.handle_delegate_errors();
         self.clean_up_destroyed_webview_handles();
@@ -169,6 +425,35 @@ impl ServoInner {
         }
 
         true
+    }
+
+    /// Calls the callbacks that [`Paint`] queued while it was borrowed.
+    fn run_pending_paint_callbacks(&self) {
+        let pending_paint_callbacks = self.paint.borrow().take_pending_callbacks();
+        for callback in pending_paint_callbacks {
+            callback();
+        }
+    }
+
+    /// Resend the root accessibility node for any [`WebView`] whose viewport geometry changed
+    /// post-last-spin (see [`WebView::note_accessibility_viewport_changed()`]). This runs
+    /// after `perform_updates` so the paint `RefCell` is no longer borrowed, and our
+    /// embedder-facing methods calling into the [`WebViewDelegate`] avoid re-entrant
+    /// borrows within the embedder!
+    fn resend_accessibility_root_nodes_for_viewport_changes(&self) {
+        // Collect handles first so the `webviews` borrow is released before we call into the
+        // WebViewDelegate, which the embedder may re-enter.
+        let webviews: Vec<WebView> = self
+            .webviews
+            .borrow()
+            .values()
+            .filter_map(WebView::from_weak_handle)
+            .collect();
+        for webview in webviews {
+            if webview.take_accessibility_viewport_changed() {
+                webview.send_accessibility_root_node();
+            }
+        }
     }
 
     fn send_new_frame_ready_messages(&self) {
@@ -204,9 +489,82 @@ impl ServoInner {
         self.paint.borrow_mut().finish_shutting_down();
     }
 
+    fn handle_net_embedder_message(&self, message: NetToEmbedderMsg) {
+        match message {
+            NetToEmbedderMsg::SelectFiles(control_id, file_picker_request, response_sender) => {
+                if file_picker_request.accept_current_paths_for_testing {
+                    let _ = response_sender.send(Some(file_picker_request.current_paths));
+                    return;
+                }
+                if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
+                    webview.delegate().show_embedder_control(
+                        webview,
+                        EmbedderControl::FilePicker(FilePicker {
+                            id: control_id,
+                            file_picker_request,
+                            response_sender: Some(response_sender),
+                        }),
+                    );
+                }
+            },
+            NetToEmbedderMsg::WebResourceRequested(
+                webview_id,
+                web_resource_request,
+                response_sender,
+            ) => {
+                if let Some(webview) =
+                    webview_id.and_then(|webview_id| self.get_webview_handle(webview_id))
+                {
+                    let web_resource_load = WebResourceLoad::new(
+                        web_resource_request,
+                        response_sender,
+                        self.servo_errors.sender(),
+                    );
+                    webview
+                        .delegate()
+                        .load_web_resource(webview, web_resource_load);
+                } else {
+                    let web_resource_load = WebResourceLoad::new(
+                        web_resource_request,
+                        response_sender,
+                        self.servo_errors.sender(),
+                    );
+                    self.delegate.borrow().load_web_resource(web_resource_load);
+                }
+            },
+            NetToEmbedderMsg::RequestAuthentication(
+                webview_id,
+                url,
+                for_proxy,
+                response_sender,
+            ) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    let authentication_request = AuthenticationRequest::new(
+                        url.into_url(),
+                        for_proxy,
+                        response_sender,
+                        self.servo_errors.sender(),
+                    );
+                    webview
+                        .delegate()
+                        .request_authentication(webview, authentication_request);
+                }
+            },
+            NetToEmbedderMsg::EmbedderCookieOperationResponseWithCookies(operation_id, cookies) => {
+                self.site_data_manager.handle_cookie_response(
+                    operation_id,
+                    CookieOperationResponse::Cookies(cookies),
+                );
+            },
+            NetToEmbedderMsg::EmbedderCookieOperationResponse(operation_id) => {
+                self.site_data_manager
+                    .handle_cookie_response(operation_id, CookieOperationResponse::Done);
+            },
+        }
+    }
+
     fn handle_embedder_message(&self, message: EmbedderMsg) {
         match message {
-            EmbedderMsg::ShutdownComplete => self.finish_shutting_down(),
             EmbedderMsg::Status(webview_id, status_text) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_status_text(status_text);
@@ -237,17 +595,6 @@ impl ServoInner {
                     );
                 }
             },
-            EmbedderMsg::AllowNavigationRequest(webview_id, pipeline_id, servo_url) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    let request = NavigationRequest {
-                        url: servo_url.into_url(),
-                        pipeline_id,
-                        constellation_proxy: self.constellation_proxy.clone(),
-                        response_sent: false,
-                    };
-                    webview.delegate().request_navigation(webview, request);
-                }
-            },
             EmbedderMsg::AllowProtocolHandlerRequest(
                 webview_id,
                 registration_update,
@@ -276,37 +623,6 @@ impl ServoInner {
                     );
                 }
             },
-            EmbedderMsg::AllowOpeningWebView(webview_id, response_sender) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    let webview_id_and_viewport_details = webview
-                        .delegate()
-                        .request_open_auxiliary_webview(webview)
-                        .map(|webview| (webview.id(), webview.viewport_details()));
-                    let _ = response_sender.send(webview_id_and_viewport_details);
-                }
-            },
-            EmbedderMsg::WebViewClosed(webview_id) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.delegate().notify_closed(webview);
-                }
-            },
-            EmbedderMsg::WebViewFocused(webview_id, focus_result) => {
-                if focus_result {
-                    for id in self.webviews.borrow().keys() {
-                        if let Some(webview) = self.get_webview_handle(*id) {
-                            let focused = webview.id() == webview_id;
-                            webview.set_focused(focused);
-                        }
-                    }
-                }
-            },
-            EmbedderMsg::WebViewBlurred => {
-                for id in self.webviews.borrow().keys() {
-                    if let Some(webview) = self.get_webview_handle(*id) {
-                        webview.set_focused(false);
-                    }
-                }
-            },
             EmbedderMsg::AllowUnload(webview_id, response_sender) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let request = AllowOrDenyRequest::new(
@@ -317,22 +633,25 @@ impl ServoInner {
                     webview.delegate().request_unload(webview, request);
                 }
             },
-            EmbedderMsg::FinishJavaScriptEvaluation(evaluation_id, result) => {
-                self.javascript_evaluator
-                    .borrow_mut()
-                    .finish_evaluation(evaluation_id, result);
-            },
-            EmbedderMsg::InputEventHandled(webview_id, input_event_id, result) => {
-                self.paint.borrow_mut().notify_input_event_handled(
-                    webview_id,
-                    input_event_id,
+            EmbedderMsg::InputEventsHandled(webview_id, event_outcomes) => {
+                let webview = self.get_webview_handle(webview_id);
+                for InputEventOutcome {
+                    id: input_event_id,
                     result,
-                );
-
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview
-                        .delegate()
-                        .notify_input_event_handled(webview, input_event_id, result);
+                } in event_outcomes
+                {
+                    self.paint.borrow_mut().notify_input_event_handled(
+                        webview_id,
+                        input_event_id,
+                        result,
+                    );
+                    if let Some(ref webview) = webview {
+                        webview.delegate().notify_input_event_handled(
+                            webview.clone(),
+                            input_event_id,
+                            result,
+                        );
+                    }
                 }
             },
             EmbedderMsg::ClearClipboard(webview_id) => {
@@ -352,31 +671,29 @@ impl ServoInner {
                     webview.clipboard_delegate().set_text(webview, string);
                 }
             },
+            EmbedderMsg::RegisterCursor(webview_id, cursor_id, image, metadata) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.register_cursor(cursor_id, image, metadata);
+                }
+            },
             EmbedderMsg::SetCursor(webview_id, cursor) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_cursor(cursor);
                 }
             },
-            EmbedderMsg::NewFavicon(webview_id, image) => {
+            EmbedderMsg::SetFavicon(webview_id, image) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_favicon(image);
+                }
+            },
+            EmbedderMsg::ClearCursors(webview_id, cursor_ids) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.clear_cursors(cursor_ids);
                 }
             },
             EmbedderMsg::NotifyLoadStatusChanged(webview_id, load_status) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_load_status(load_status);
-                }
-            },
-            EmbedderMsg::HistoryTraversalComplete(webview_id, traversal_id) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview
-                        .delegate()
-                        .notify_traversal_complete(webview.clone(), traversal_id);
-                }
-            },
-            EmbedderMsg::HistoryChanged(webview_id, new_back_forward_list, current_list_index) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.set_history(new_back_forward_list, current_list_index);
                 }
             },
             EmbedderMsg::NotifyFullscreenStateChanged(webview_id, fullscreen) => {
@@ -386,75 +703,12 @@ impl ServoInner {
                         .notify_fullscreen_state_changed(webview, fullscreen);
                 }
             },
-            EmbedderMsg::WebResourceRequested(
-                webview_id,
-                web_resource_request,
-                response_sender,
-            ) => {
-                if let Some(webview) =
-                    webview_id.and_then(|webview_id| self.get_webview_handle(webview_id))
-                {
-                    let web_resource_load = WebResourceLoad::new(
-                        web_resource_request,
-                        response_sender,
-                        self.servo_errors.sender(),
-                    );
-                    webview
-                        .delegate()
-                        .load_web_resource(webview, web_resource_load);
-                } else {
-                    let web_resource_load = WebResourceLoad::new(
-                        web_resource_request,
-                        response_sender,
-                        self.servo_errors.sender(),
-                    );
-                    self.delegate.borrow().load_web_resource(web_resource_load);
-                }
-            },
-            EmbedderMsg::Panic(webview_id, reason, backtrace) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview
-                        .delegate()
-                        .notify_crashed(webview, reason, backtrace);
-                }
-            },
             EmbedderMsg::GetSelectedBluetoothDevice(webview_id, items, response_sender) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.delegate().show_bluetooth_device_dialog(
                         webview,
-                        items,
-                        response_sender,
+                        BluetoothDeviceSelectionRequest::new(items, response_sender),
                     );
-                }
-            },
-            EmbedderMsg::SelectFiles(control_id, file_picker_request, response_sender) => {
-                if file_picker_request.accept_current_paths_for_testing {
-                    let _ = response_sender.send(Some(file_picker_request.current_paths));
-                    return;
-                }
-                if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
-                    webview.delegate().show_embedder_control(
-                        webview,
-                        EmbedderControl::FilePicker(FilePicker {
-                            id: control_id,
-                            file_picker_request,
-                            response_sender,
-                            response_sent: false,
-                        }),
-                    );
-                }
-            },
-            EmbedderMsg::RequestAuthentication(webview_id, url, for_proxy, response_sender) => {
-                if let Some(webview) = self.get_webview_handle(webview_id) {
-                    let authentication_request = AuthenticationRequest::new(
-                        url.into_url(),
-                        for_proxy,
-                        response_sender,
-                        self.servo_errors.sender(),
-                    );
-                    webview
-                        .delegate()
-                        .request_authentication(webview, authentication_request);
                 }
             },
             EmbedderMsg::PromptPermission(webview_id, requested_feature, response_sender) => {
@@ -472,13 +726,44 @@ impl ServoInner {
                         .request_permission(webview, permission_request);
                 }
             },
-            EmbedderMsg::ReportProfile(_items) => {},
-            EmbedderMsg::MediaSessionEvent(webview_id, media_session_event) => {
+            EmbedderMsg::RequestPermission(webview_id, requested_feature, callback) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
+                    let permission_request = PermissionRequest {
+                        requested_feature,
+                        allow_deny_request: AllowOrDenyRequest::new_from_callback(
+                            callback,
+                            AllowOrDeny::Deny,
+                            self.servo_errors.sender(),
+                        ),
+                    };
                     webview
                         .delegate()
-                        .notify_media_session_event(webview, media_session_event);
+                        .request_permission(webview, permission_request);
                 }
+            },
+            EmbedderMsg::RequestGeolocationPosition(webview_id, options, result_sender) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.geolocation_delegate().request_position(
+                        webview.clone(),
+                        PositionRequest::new(result_sender, options),
+                    );
+                }
+            },
+            EmbedderMsg::StartGeolocationWatch(watch_id, options, result_sender) => {
+                if let Some(webview) = self.get_webview_handle(watch_id.webview_id) {
+                    self.geolocation_watches
+                        .borrow_mut()
+                        .entry(watch_id.pipeline_id)
+                        .or_default()
+                        .push(watch_id.clone());
+                    webview.geolocation_delegate().start_watch(
+                        webview.clone(),
+                        PositionWatch::new(watch_id, result_sender, options),
+                    );
+                }
+            },
+            EmbedderMsg::StopGeolocationWatch(watch_id) => {
+                self.stop_geolocation_watch(&watch_id);
             },
             EmbedderMsg::OnDevtoolsStarted(port, token) => match port {
                 Ok(port) => self
@@ -499,28 +784,43 @@ impl ServoInner {
                         self.servo_errors.sender(),
                     ));
             },
+            #[cfg(feature = "gamepad")]
             EmbedderMsg::PlayGamepadHapticEffect(
                 webview_id,
                 gamepad_index,
                 gamepad_haptic_effect_type,
-                ipc_sender,
+                callback,
             ) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.delegate().play_gamepad_haptic_effect(
-                        webview,
+                    let request = GamepadHapticEffectRequest::new(
                         gamepad_index,
-                        gamepad_haptic_effect_type,
-                        ipc_sender,
+                        GamepadHapticEffectRequestType::Play(gamepad_haptic_effect_type),
+                        Box::new(move |success| {
+                            callback
+                                .send(success)
+                                .expect("Could not send message via callback")
+                        }),
                     );
+                    webview
+                        .gamepad_delegate()
+                        .handle_haptic_effect_request(request);
                 }
             },
-            EmbedderMsg::StopGamepadHapticEffect(webview_id, gamepad_index, ipc_sender) => {
+            #[cfg(feature = "gamepad")]
+            EmbedderMsg::StopGamepadHapticEffect(webview_id, gamepad_index, callback) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.delegate().stop_gamepad_haptic_effect(
-                        webview,
+                    let request = GamepadHapticEffectRequest::new(
                         gamepad_index,
-                        ipc_sender,
+                        GamepadHapticEffectRequestType::Stop,
+                        Box::new(move |success| {
+                            callback
+                                .send(success)
+                                .expect("Could not send message via callback")
+                        }),
                     );
+                    webview
+                        .gamepad_delegate()
+                        .handle_haptic_effect_request(request);
                 }
             },
             EmbedderMsg::ShowNotification(webview_id, notification) => {
@@ -529,9 +829,26 @@ impl ServoInner {
                     None => self.delegate.borrow().show_notification(notification),
                 }
             },
-            EmbedderMsg::ShowEmbedderControl(control_id, position, embedder_control_request) => {
+            EmbedderMsg::ShowConsoleApiMessage(webview_id, level, message) => {
+                match webview_id.and_then(|webview_id| self.get_webview_handle(webview_id)) {
+                    Some(webview) => webview
+                        .delegate()
+                        .show_console_message(webview, level, message),
+                    None => self.delegate.borrow().show_console_message(level, message),
+                }
+            },
+            EmbedderMsg::ShowEmbedderControl(control_id, rect, embedder_control_request) => {
                 if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
-                    webview.show_embedder_control(control_id, position, embedder_control_request);
+                    let device_rect = self
+                        .paint
+                        .borrow()
+                        .map_pipeline_rect_to_device_rect(control_id.webview_id, rect)
+                        .unwrap_or_default();
+                    webview.show_embedder_control(
+                        control_id,
+                        device_rect.to_i32(),
+                        embedder_control_request,
+                    );
                 }
             },
             EmbedderMsg::HideEmbedderControl(control_id) => {
@@ -583,6 +900,109 @@ impl ServoInner {
                     warn!("Failed to respond to GetScreenMetrics: {error}");
                 }
             },
+            EmbedderMsg::AccessibilityTreeUpdate(webview_id, tree_update, epoch) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.process_accessibility_tree_update(tree_update, epoch);
+                }
+            },
+        }
+    }
+
+    fn handle_constellation_embedder_message(&self, message: ConstellationToEmbedderMsg) {
+        match message {
+            ConstellationToEmbedderMsg::ShutdownComplete => self.finish_shutting_down(),
+            ConstellationToEmbedderMsg::AllowNavigationRequest(
+                webview_id,
+                pipeline_id,
+                servo_url,
+            ) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    let request = NavigationRequest {
+                        url: servo_url.into_url(),
+                        pipeline_id,
+                        constellation_proxy: self.constellation_proxy.clone(),
+                        response_sent: false,
+                    };
+                    webview.delegate().request_navigation(webview, request);
+                }
+            },
+            ConstellationToEmbedderMsg::AllowOpeningWebView(webview_id, response_sender) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.request_create_new(response_sender);
+                }
+            },
+            ConstellationToEmbedderMsg::WebViewClosed(webview_id) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().notify_closed(webview);
+                }
+            },
+            ConstellationToEmbedderMsg::FinishJavaScriptEvaluation(evaluation_id, result) => {
+                self.javascript_evaluator
+                    .borrow_mut()
+                    .finish_evaluation(evaluation_id, result);
+            },
+            ConstellationToEmbedderMsg::InputEventsHandled(webview_id, event_outcomes) => {
+                let webview = self.get_webview_handle(webview_id);
+                for InputEventOutcome {
+                    id: input_event_id,
+                    result,
+                } in event_outcomes
+                {
+                    self.paint.borrow_mut().notify_input_event_handled(
+                        webview_id,
+                        input_event_id,
+                        result,
+                    );
+                    if let Some(ref webview) = webview {
+                        webview.delegate().notify_input_event_handled(
+                            webview.clone(),
+                            input_event_id,
+                            result,
+                        );
+                    }
+                }
+            },
+            ConstellationToEmbedderMsg::HistoryTraversalComplete(webview_id, traversal_id) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .notify_traversal_complete(webview.clone(), traversal_id);
+                }
+            },
+            ConstellationToEmbedderMsg::HistoryChanged(
+                webview_id,
+                new_back_forward_list,
+                current_list_index,
+            ) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.set_history(new_back_forward_list, current_list_index);
+                }
+            },
+            ConstellationToEmbedderMsg::Panic(webview_id, reason, backtrace) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .notify_crashed(webview, reason, backtrace);
+                }
+            },
+            ConstellationToEmbedderMsg::PipelineExited(pipeline_id) => {
+                let orphaned = self
+                    .geolocation_watches
+                    .borrow()
+                    .get(&pipeline_id)
+                    .cloned()
+                    .unwrap_or_default();
+                for watch_id in orphaned {
+                    self.stop_geolocation_watch(&watch_id);
+                }
+            },
+            ConstellationToEmbedderMsg::MediaSessionEvent(webview_id, media_session_event) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .notify_media_session_event(webview, media_session_event);
+                }
+            },
         }
     }
 }
@@ -595,8 +1015,17 @@ impl Drop for ServoInner {
         while self.spin_event_loop() {
             std::thread::sleep(Duration::from_micros(500));
         }
+        if let Some(join_handle) = self.tls_prewarm_thread.take() {
+            let _ = join_handle.join();
+        }
     }
 }
+
+#[cfg(feature = "devtools")]
+type DevtoolsMessage = devtools_traits::DevtoolsControlMsg;
+
+#[cfg(not(feature = "devtools"))]
+type DevtoolsMessage = ();
 
 /// An in-process handle to a `Servo` instance. Cloning the handle does not create a new instance
 /// of `Servo`.
@@ -610,11 +1039,11 @@ impl Drop for ServoInner {
 pub struct Servo(Rc<ServoInner>);
 
 impl Servo {
-    #[servo_tracing::instrument(skip(builder))]
+    #[servo_tracing::instrument(name = "Servo::new", skip(builder))]
     fn new(builder: ServoBuilder) -> Self {
         // Global configuration options, parsed from the command line.
-        let opts = builder.opts.map(|opts| *opts);
-        opts::initialize_options(opts.unwrap_or_default());
+        let opts = builder.opts.map(|opts| *opts).unwrap_or_default();
+        opts::initialize_options(opts);
         let opts = opts::get();
 
         // Set the preferences globally.
@@ -628,17 +1057,18 @@ impl Servo {
             !pref!(layout_style_sharing_cache_enabled),
             Ordering::Relaxed,
         );
-        style::context::DEFAULT_DUMP_STYLE_STATISTICS
-            .store(opts.debug.style_statistics, Ordering::Relaxed);
-        style::traversal::IS_SERVO_NONINCREMENTAL_LAYOUT
-            .store(opts.nonincremental_layout, Ordering::Relaxed);
+        style::context::DEFAULT_DUMP_STYLE_STATISTICS.store(
+            opts.debug
+                .is_enabled(DiagnosticsLoggingOption::StyleStatistics),
+            Ordering::Relaxed,
+        );
 
         if !opts.multiprocess {
             media_platform::init();
         }
 
         // Reserving a namespace to create WebViewId.
-        PipelineNamespace::install(PipelineNamespaceId(0));
+        PipelineNamespace::install(EMBEDDER_PIPELINE_NAMESPACE_ID);
 
         // Get both endpoints of a special channel for communication between
         // the client window and `Paint`. This channel is unique because
@@ -648,20 +1078,24 @@ impl Servo {
         let (paint_proxy, paint_receiver) = create_paint_channel(event_loop_waker.clone());
         let (constellation_proxy, embedder_to_constellation_receiver) = ConstellationProxy::new();
         let (embedder_proxy, embedder_receiver) = create_embedder_channel(event_loop_waker.clone());
+        let (net_embedder_proxy, net_embedder_receiver) =
+            create_generic_embedder_channel::<NetToEmbedderMsg>(event_loop_waker.clone());
+        let (constellation_embedder_proxy, constellation_embedder_receiver) =
+            create_generic_embedder_channel::<ConstellationToEmbedderMsg>(event_loop_waker.clone());
         let time_profiler_chan = profile_time::Profiler::create(
             &opts.time_profiling,
             opts.time_profiler_trace_path.clone(),
         );
         let mem_profiler_chan = profile_mem::Profiler::create();
 
-        let devtools_sender = if pref!(devtools_server_enabled) {
-            Some(devtools::start_server(
-                pref!(devtools_server_port) as u16,
+        let mut devtools_sender: Option<Sender<DevtoolsMessage>> = None;
+        #[cfg(feature = "devtools")]
+        if pref!(devtools_server_enabled) {
+            devtools_sender = Some(devtools::start_server(
                 embedder_proxy.clone(),
+                mem_profiler_chan.clone(),
             ))
-        } else {
-            None
-        };
+        }
 
         // Important that this call is done in a single-threaded fashion, we
         // can't defer it after `create_constellation` has started.
@@ -682,44 +1116,66 @@ impl Servo {
         let paint = Paint::new(InitialPaintState {
             paint_proxy: paint_proxy.clone(),
             receiver: paint_receiver,
-            embedder_to_constellation_sender: constellation_proxy.sender().clone(),
+            embedder_to_constellation_sender: constellation_proxy.sender(),
             time_profiler_chan: time_profiler_chan.clone(),
             mem_profiler_chan: mem_profiler_chan.clone(),
             shutdown_state: shutdown_state.clone(),
-            event_loop_waker,
-            #[cfg(feature = "webxr")]
-            webxr_registry: builder.webxr_registry,
+            event_loop_waker: event_loop_waker.clone(),
         });
 
         let protocols = Arc::new(protocols);
+        let storage_directory = match &opts.storage_directory {
+            Some(storage_directory) => DataDirectory::from_path(storage_directory.clone()),
+            None => DataDirectory::temporary_with_fallback(opts.cache_directory.as_deref()),
+        };
+        let cache_directory = match &opts.cache_directory {
+            Some(cache_directory) => DataDirectory::from_path(cache_directory.clone()),
+            None => DataDirectory::temporary_with_fallback(None),
+        };
+        let private_storage_directory =
+            DataDirectory::temporary_with_fallback(opts.cache_directory.as_deref());
+
         let (public_resource_threads, private_resource_threads, async_runtime) =
             new_resource_threads(
                 devtools_sender.clone(),
                 time_profiler_chan.clone(),
                 mem_profiler_chan.clone(),
-                embedder_proxy.clone(),
-                opts.config_dir.clone(),
+                net_embedder_proxy,
+                storage_directory.path(),
+                cache_directory.path(),
                 opts.certificate_path.clone(),
                 opts.ignore_certificate_errors,
                 protocols.clone(),
             );
 
+        let (private_storage_threads, public_storage_threads) = new_storage_threads(
+            mem_profiler_chan.clone(),
+            &storage_directory,
+            &private_storage_directory,
+        );
+
         create_constellation(
             embedder_to_constellation_receiver,
             &paint.borrow(),
-            opts.config_dir.clone(),
             embedder_proxy,
-            paint_proxy.clone(),
+            constellation_embedder_proxy,
+            paint_proxy,
             time_profiler_chan,
             mem_profiler_chan,
+            #[cfg(feature = "devtools")]
             devtools_sender,
             protocols,
-            builder.user_content_manager,
             public_resource_threads.clone(),
             private_resource_threads.clone(),
             async_runtime,
+            public_storage_threads.clone(),
+            private_storage_threads.clone(),
+            builder.image_decoder,
         );
 
+        let tls_prewarm_thread = net::connector::prewarm_tls();
+
+        #[cfg(feature = "multiprocess")]
         if opts::get().multiprocess {
             prefs::add_observer(Box::new(constellation_proxy.clone()));
         }
@@ -727,19 +1183,40 @@ impl Servo {
         Servo(Rc::new(ServoInner {
             delegate: RefCell::new(Rc::new(DefaultServoDelegate)),
             paint,
-            cookie_manager: Rc::new(RefCell::new(CookieManager::new(
+            network_manager: Rc::new(RefCell::new(NetworkManager::new(
+                public_resource_threads.clone(),
+                private_resource_threads.clone(),
+                constellation_proxy.clone(),
+            ))),
+            site_data_manager: SiteDataManager::new(
                 public_resource_threads,
                 private_resource_threads,
-            ))),
+                public_storage_threads,
+                private_storage_threads,
+            ),
+            storage_directory,
+            // TODO: Let embedders choose the SQL implementation used for storage,
+            // for example OpenHarmony's RDB, with a `ServoBuilder::sql_provider`
+            // method. SQLite is the default.
+            #[cfg(feature = "storage-sql-conformance")]
+            sql_provider: Arc::new(SqliteProvider),
+            _cache_directory: cache_directory,
+            _private_storage_directory: private_storage_directory,
             javascript_evaluator: Rc::new(RefCell::new(JavaScriptEvaluator::new(
                 constellation_proxy.clone(),
             ))),
             constellation_proxy,
             embedder_receiver,
+            net_embedder_receiver,
+            constellation_embedder_receiver,
             shutdown_state,
             webviews: Default::default(),
             servo_errors: ServoErrorChannel::default(),
             _js_engine_setup: js_engine_setup,
+            pending_handled_input_events: Default::default(),
+            event_loop_waker,
+            geolocation_watches: Default::default(),
+            tls_prewarm_thread,
         }))
     }
 
@@ -752,7 +1229,7 @@ impl Servo {
     }
 
     /// **EXPERIMENTAL:** Intialize GL accelerated media playback. This currently only works on a limited number
-    /// of platforms. This should be run *before* calling [`Servo::new`] and creating the first [`WebView`].
+    /// of platforms. This should be run *before* creating [`Servo`] and its first [`WebView`].
     pub fn initialize_gl_accelerated_media(display: NativeDisplay, api: GlApi, context: GlContext) {
         WindowGLContext::initialize(display, api, context)
     }
@@ -760,10 +1237,19 @@ impl Servo {
     /// Spin the Servo event loop, which:
     ///
     ///   - Performs updates in `Paint`, such as queued pinch zoom events
-    ///   - Runs delebgate methods on all `WebView`s and `Servo` itself
+    ///   - Runs delegate methods on all `WebView`s and `Servo` itself
     ///   - Maybe update the rendered `Paint` output, but *without* swapping buffers.
     pub fn spin_event_loop(&self) {
         self.0.spin_event_loop();
+    }
+
+    /// Runs the conformance checks of the SQL implementation used for storage on a
+    /// separate thread and logs the results. Call it once logging is set up (for
+    /// example after [`Servo::setup_logging`]), otherwise the results are lost.
+    /// Join the returned handle to wait for the checks to finish.
+    #[cfg(feature = "storage-sql-conformance")]
+    pub fn check_storage_sql_conformance(&self) -> std::thread::JoinHandle<()> {
+        storage::check_sql_conformance(self.0.storage_directory.path(), self.0.sql_provider.clone())
     }
 
     pub fn setup_logging(&self) {
@@ -779,14 +1265,10 @@ impl Servo {
         log::set_max_level(filter);
     }
 
-    pub fn create_memory_report(&self, snd: IpcSender<MemoryReportResult>) {
+    pub fn create_memory_report(&self, snd: GenericCallback<MemoryReportResult>) {
         self.0
             .constellation_proxy
             .send(EmbedderToConstellationMessage::CreateMemoryReport(snd));
-    }
-
-    pub fn constellation_sender(&self) -> Sender<EmbedderToConstellationMessage> {
-        self.0.constellation_proxy.sender()
     }
 
     pub fn execute_webdriver_command(&self, command: WebDriverCommandMsg) {
@@ -801,8 +1283,25 @@ impl Servo {
         prefs::set(preferences);
     }
 
-    pub fn cookie_manager<'a>(&'a self) -> Ref<'a, CookieManager> {
-        self.0.cookie_manager.borrow()
+    pub fn network_manager<'a>(&'a self) -> Ref<'a, NetworkManager> {
+        self.0.network_manager.borrow()
+    }
+
+    pub fn site_data_manager(&self) -> &SiteDataManager {
+        &self.0.site_data_manager
+    }
+
+    /// When an [`ActionRequest`] is received from AccessKit, forward it to the appropriate document
+    /// to fulfill the action in the request.
+    ///
+    /// For example, if an AccessKit adapter sends a request for an [`accesskit::Action::Click`]
+    /// with a particular [`accesskit::TreeId`] and [`accesskit::NodeId`], determine which document
+    /// contains the tree matching the [`accesskit::TreeId`] and forward the [`ActionRequest`]
+    /// there, so that it can find the appropriate node to take the click action on.
+    pub fn forward_accessibility_action(&self, action_request: ActionRequest) {
+        self.0.constellation_proxy.send(
+            EmbedderToConstellationMessage::ForwardAccessibilityAction(action_request),
+        );
     }
 
     pub(crate) fn paint<'a>(&'a self) -> Ref<'a, Paint> {
@@ -811,6 +1310,14 @@ impl Servo {
 
     pub(crate) fn paint_mut<'a>(&'a self) -> RefMut<'a, Paint> {
         self.0.paint.borrow_mut()
+    }
+
+    pub(crate) fn run_pending_paint_callbacks(&self) {
+        self.0.run_pending_paint_callbacks();
+    }
+
+    pub(crate) fn event_loop_waker(&self) -> &dyn EventLoopWaker {
+        &*self.0.event_loop_waker
     }
 
     pub(crate) fn webviews_mut<'a>(
@@ -825,6 +1332,19 @@ impl Servo {
 
     pub(crate) fn javascript_evaluator_mut<'a>(&'a self) -> RefMut<'a, JavaScriptEvaluator> {
         self.0.javascript_evaluator.borrow_mut()
+    }
+
+    pub(crate) fn add_pending_handled_input_event(&self, residue_event: PendingHandledInputEvent) {
+        self.0
+            .pending_handled_input_events
+            .borrow_mut()
+            .push(residue_event);
+    }
+
+    #[cfg(feature = "webxr")]
+    /// Registers a [`WebXrRegistry`]
+    pub fn register_webxr_registry(&self, registry: Box<dyn WebXrRegistry>) {
+        self.0.paint.borrow().register_webxr_registry(registry);
     }
 }
 
@@ -841,6 +1361,19 @@ fn create_embedder_channel(
     )
 }
 
+fn create_generic_embedder_channel<T>(
+    event_loop_waker: Box<dyn EventLoopWaker>,
+) -> (GenericEmbedderProxy<T>, Receiver<T>) {
+    let (sender, receiver) = unbounded();
+    (
+        GenericEmbedderProxy {
+            sender,
+            event_loop_waker,
+        },
+        receiver,
+    )
+}
+
 fn create_paint_channel(
     event_loop_waker: Box<dyn EventLoopWaker>,
 ) -> (PaintProxy, RoutedReceiver<PaintMessage>) {
@@ -848,7 +1381,7 @@ fn create_paint_channel(
     let sender_clone = sender.clone();
     let event_loop_waker_clone = event_loop_waker.clone();
     // This callback is equivalent to `PaintProxy::send`
-    let result_callback = move |msg: Result<PaintMessage, ipc_channel::Error>| {
+    let result_callback = move |msg: Result<PaintMessage, SendError>| {
         if let Err(err) = sender_clone.send(msg) {
             warn!("Failed to send response ({:?}).", err);
         }
@@ -867,21 +1400,25 @@ fn create_paint_channel(
     (paint_proxy, receiver)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn create_constellation(
     embedder_to_constellation_receiver: Receiver<EmbedderToConstellationMessage>,
     paint: &Paint,
-    config_dir: Option<PathBuf>,
     embedder_proxy: EmbedderProxy,
+    constellation_to_embedder_proxy: GenericEmbedderProxy<ConstellationToEmbedderMsg>,
     paint_proxy: PaintProxy,
     time_profiler_chan: time::ProfilerChan,
     mem_profiler_chan: mem::ProfilerChan,
-    devtools_sender: Option<Sender<devtools_traits::DevtoolsControlMsg>>,
+    #[cfg(feature = "devtools")] devtools_sender: Option<
+        Sender<devtools_traits::DevtoolsControlMsg>,
+    >,
     protocols: Arc<ProtocolRegistry>,
-    user_content_manager: UserContentManager,
     public_resource_threads: ResourceThreads,
     private_resource_threads: ResourceThreads,
     async_runtime: Box<dyn net_traits::AsyncRuntime>,
+    public_storage_threads: StorageThreads,
+    private_storage_threads: StorageThreads,
+    image_codec: Arc<dyn ImageCodec>,
 ) {
     // Global configuration options, parsed from the command line.
     let opts = opts::get();
@@ -892,20 +1429,16 @@ fn create_constellation(
 
     let privileged_urls = protocols.privileged_urls();
 
-    let (private_storage_threads, public_storage_threads) =
-        new_storage_threads(mem_profiler_chan.clone(), config_dir);
-
-    let system_font_service = Arc::new(
-        SystemFontService::spawn(
-            paint_proxy.cross_process_paint_api.clone(),
-            mem_profiler_chan.clone(),
-        )
-        .to_proxy(),
-    );
+    let system_font_service = SystemFontServiceProxy::new(&SystemFontService::spawn(
+        paint_proxy.cross_process_paint_api.clone(),
+        mem_profiler_chan.clone(),
+    ));
 
     let initial_state = InitialConstellationState {
         paint_proxy,
         embedder_proxy,
+        constellation_to_embedder_proxy,
+        #[cfg(feature = "devtools")]
         devtools_sender,
         #[cfg(feature = "bluetooth")]
         bluetooth_thread,
@@ -920,13 +1453,15 @@ fn create_constellation(
         webxr_registry: Some(paint.webxr_main_thread_registry()),
         #[cfg(not(feature = "webxr"))]
         webxr_registry: None,
+        #[cfg(feature = "webgl")]
         webgl_threads: Some(paint.webgl_threads()),
         webrender_external_image_id_manager: paint.webrender_external_image_id_manager(),
         #[cfg(feature = "webgpu")]
         wgpu_image_map: paint.webgpu_image_map(),
-        user_content_manager,
         async_runtime,
         privileged_urls,
+        wake_lock_provider: Box::new(DefaultWakeLockDelegate),
+        image_codec,
     };
 
     let layout_factory = Arc::new(LayoutFactoryImpl());
@@ -965,6 +1500,7 @@ where
     }
 }
 
+#[cfg(feature = "multiprocess")]
 fn set_logger(script_to_constellation_sender: ScriptToConstellationSender) {
     let con_logger = FromScriptLogger::new(script_to_constellation_sender);
     let env = env_logger::Env::default();
@@ -977,8 +1513,24 @@ fn set_logger(script_to_constellation_sender: ScriptToConstellationSender) {
     log::set_max_level(filter);
 }
 
+/// Parameters used to initialize a new content process in multiprocess mode.
+#[cfg(feature = "multiprocess")]
+pub struct ContentProcessParameters {
+    pub image_decoder: Arc<dyn ImageCodec>,
+}
+
+#[cfg(feature = "multiprocess")]
+impl Default for ContentProcessParameters {
+    fn default() -> Self {
+        Self {
+            image_decoder: Arc::new(DefaultImageCodec),
+        }
+    }
+}
+
 /// Content process entry point.
-pub fn run_content_process(token: String) {
+#[cfg(feature = "multiprocess")]
+pub fn run_content_process(token: String, parameters: ContentProcessParameters) {
     let (unprivileged_content_sender, unprivileged_content_receiver) =
         ipc::channel::<UnprivilegedContent>().unwrap();
     let connection_bootstrap: IpcSender<IpcSender<UnprivilegedContent>> =
@@ -1002,9 +1554,6 @@ pub fn run_content_process(token: String) {
         UnprivilegedContent::ScriptEventLoop(new_event_loop_info) => {
             media_platform::init();
 
-            // Start the fetch thread for this content process.
-            let fetch_thread_join_handle = start_fetch_thread();
-
             set_logger(
                 new_event_loop_info
                     .initial_script_state
@@ -1026,6 +1575,7 @@ pub fn run_content_process(token: String) {
                 new_event_loop_info.initial_script_state,
                 layout_factory,
                 Arc::new(ImageCacheFactoryImpl::new(
+                    parameters.image_decoder,
                     new_event_loop_info.broken_image_icon_data,
                 )),
                 background_hang_monitor_register,
@@ -1040,24 +1590,38 @@ pub fn run_content_process(token: String) {
 
             StyleThreadPool::shutdown();
 
-            // Shut down the fetch thread started above.
-            exit_fetch_thread();
-            fetch_thread_join_handle
-                .join()
-                .expect("Failed to join on the fetch thread in the constellation");
+            // Shut down the `FetchThread` if it had been started in the course of execution.
+            FetchThread::exit();
         },
         UnprivilegedContent::ServiceWorker(content) => {
-            content.start::<ServiceWorkerManager>();
+            content.start::<ServiceWorkerManager>(Arc::new(ImageCacheFactoryImpl::new(
+                parameters.image_decoder,
+                resources::read_bytes(resources::Resource::BrokenImageIcon),
+            )));
+        },
+        UnprivilegedContent::SharedWorker(content) => {
+            media_platform::init();
+            content
+                .start::<script::ScriptThread>(Arc::new(ImageCacheFactoryImpl::new(
+                    parameters.image_decoder,
+                    resources::read_bytes(resources::Resource::BrokenImageIcon),
+                )))
+                .join()
+                .expect("Failed to join on the shared worker manager thread.");
+            FetchThread::exit();
         },
     }
 }
 
 #[cfg(all(
+    feature = "multiprocess",
     not(target_os = "windows"),
     not(target_os = "ios"),
     not(target_os = "android"),
     not(target_arch = "arm"),
     not(target_arch = "aarch64"),
+    not(target_arch = "riscv32"),
+    not(target_arch = "riscv64"),
     not(target_env = "ohos"),
 ))]
 fn create_sandbox() {
@@ -1072,10 +1636,12 @@ fn create_sandbox() {
     target_os = "android",
     target_arch = "arm",
     target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64",
     target_env = "ohos",
 ))]
 fn create_sandbox() {
-    panic!("Sandboxing is not supported on Windows, iOS, ARM targets and android.");
+    panic!("Sandboxing is not supported on Windows, iOS, ARM, RISC-V targets and android.");
 }
 
 struct DefaultEventLoopWaker;
@@ -1084,21 +1650,17 @@ impl EventLoopWaker for DefaultEventLoopWaker {
     fn clone_box(&self) -> Box<dyn EventLoopWaker> {
         Box::new(DefaultEventLoopWaker)
     }
+
+    fn wake(&self) {}
 }
 
-#[cfg(feature = "webxr")]
-struct DefaultWebXrRegistry;
-#[cfg(feature = "webxr")]
-impl webxr::WebXrRegistry for DefaultWebXrRegistry {}
-
+/// Builder for [`Servo`].
 pub struct ServoBuilder {
     opts: Option<Box<Opts>>,
     preferences: Option<Box<Preferences>>,
     event_loop_waker: Box<dyn EventLoopWaker>,
-    user_content_manager: UserContentManager,
     protocol_registry: ProtocolRegistry,
-    #[cfg(feature = "webxr")]
-    webxr_registry: Box<dyn webxr::WebXrRegistry>,
+    image_decoder: Arc<dyn ImageCodec>,
 }
 
 impl Default for ServoBuilder {
@@ -1107,10 +1669,8 @@ impl Default for ServoBuilder {
             opts: Default::default(),
             preferences: Default::default(),
             event_loop_waker: Box::new(DefaultEventLoopWaker),
-            user_content_manager: Default::default(),
             protocol_registry: Default::default(),
-            #[cfg(feature = "webxr")]
-            webxr_registry: Box::new(DefaultWebXrRegistry),
+            image_decoder: Arc::new(DefaultImageCodec),
         }
     }
 }
@@ -1135,44 +1695,37 @@ impl ServoBuilder {
         self
     }
 
-    pub fn user_content_manager(mut self, user_content_manager: UserContentManager) -> Self {
-        self.user_content_manager = user_content_manager;
-        self
-    }
-
     pub fn protocol_registry(mut self, protocol_registry: ProtocolRegistry) -> Self {
         self.protocol_registry = protocol_registry;
         self
     }
 
-    #[cfg(feature = "webxr")]
-    pub fn webxr_registry(mut self, webxr_registry: Box<dyn webxr::WebXrRegistry>) -> Self {
-        self.webxr_registry = webxr_registry;
+    /// Override the default image encoder and decoder used in Servo. Note that in multiprocess
+    /// mode, you must also pass the same encoder in [`ContentProcessParameters`].
+    pub fn image_decoder(mut self, image_decoder: Arc<dyn ImageCodec>) -> Self {
+        self.image_decoder = image_decoder;
         self
     }
 }
 
+#[cfg(feature = "multiprocess")]
 fn register_system_memory_reporter_for_event_loop(
     new_event_loop_info: &NewScriptEventLoopProcessInfo,
 ) {
     // Register the system memory reporter, which will run on its own thread. It never needs to
     // be unregistered, because as long as the memory profiler is running the system memory
     // reporter can make measurements.
-    let (system_reporter_sender, system_reporter_receiver) =
-        channel().expect("failed to create ipc channel");
-    ROUTER.add_typed_route(
-        system_reporter_receiver,
-        Box::new(|message| {
-            if let Ok(request) = message {
-                system_reporter::collect_reports(request);
-            }
-        }),
-    );
+    let callback = GenericCallback::new(|message| {
+        if let Ok(request) = message {
+            profile::system_reporter::collect_reports(request);
+        }
+    })
+    .expect("Could not create memory reporter callback");
     new_event_loop_info
         .initial_script_state
         .memory_profiler_sender
         .send(ProfilerMsg::RegisterReporter(
             format!("system-content-{}", std::process::id()),
-            Reporter(system_reporter_sender),
+            Reporter(callback),
         ));
 }

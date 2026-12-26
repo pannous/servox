@@ -2,33 +2,56 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use markup5ever::{LocalName, Prefix};
+
 use crate::ast::CoreFunction;
 use crate::context::EvaluationCtx;
 use crate::eval::try_extract_nodeset;
 use crate::value::{NodeSet, parse_number_from_string};
-use crate::{Document, Dom, Element, Error, Node, Value};
+use crate::{Attribute, Document, Dom, Element, Error, Node, Value};
+
+struct NodeNameParts {
+    prefix: Option<Prefix>,
+    local_name: LocalName,
+}
+
+fn name_parts<N: Node>(node: &N) -> Option<NodeNameParts> {
+    match (node.as_element(), node.as_attribute()) {
+        (Some(element), _) => Some(NodeNameParts {
+            prefix: element.prefix(),
+            local_name: element.local_name(),
+        }),
+        (_, Some(attribute)) => Some(NodeNameParts {
+            prefix: attribute.prefix(),
+            local_name: attribute.local_name(),
+        }),
+        _ => None,
+    }
+}
 
 /// Returns e.g. "rect" for `<svg:rect>`
 fn local_name<N: Node>(node: &N) -> Option<String> {
-    node.as_element()
-        .map(|element| element.local_name().to_string())
+    name_parts(node).map(|node_name_parts| node_name_parts.local_name.to_string())
 }
 
 /// Returns e.g. "svg:rect" for `<svg:rect>`
 fn name<N: Node>(node: &N) -> Option<String> {
-    node.as_element().map(|element| {
-        if let Some(prefix) = element.prefix().as_ref() {
-            format!("{}:{}", prefix, element.local_name())
-        } else {
-            element.local_name().to_string()
-        }
-    })
+    let NodeNameParts { prefix, local_name } = name_parts(node)?;
+
+    if let Some(prefix) = prefix {
+        Some(format!("{}:{}", prefix, local_name))
+    } else {
+        Some(local_name.to_string())
+    }
 }
 
 /// Returns e.g. the SVG namespace URI for `<svg:rect>`
 fn namespace_uri<N: Node>(node: &N) -> Option<String> {
-    node.as_element()
-        .map(|element| element.namespace().to_string())
+    match (node.as_element(), node.as_attribute()) {
+        (Some(element), _) => Some(element.namespace().to_string()),
+        (_, Some(attribute)) => Some(attribute.namespace().to_string()),
+        _ => None,
+    }
 }
 
 /// If s2 is found inside s1, return everything *before* s2. Return all of s1 otherwise.
@@ -48,16 +71,25 @@ fn substring_after(s1: &str, s2: &str) -> String {
 }
 
 /// <https://www.w3.org/TR/xpath-10/#function-substring>
-fn substring(source: &str, start: isize, length: Option<isize>) -> String {
-    let start_index = start.max(0) as usize;
-    let length = length
-        .map(|length| length.max(0) as usize)
-        .unwrap_or(usize::MAX);
+fn substring(source: &str, start: f64, length: Option<f64>) -> String {
+    // Manually rounding halves up towards positive infinity similar to XPath
+    // Because Rust's .round() rounds away from zero
+    // https://www.w3.org/TR/1999/REC-xpath-19991116/#function-round
+    let start = (start + 0.5).floor();
+    let end = length.map(|length| (start + length + 0.5).floor());
 
     // The specification doesn't tell us whether the term "length" refers
     // to bytes, codepoints, graphemes etc. We choose code points.
     // Firefox uses bytes and allows slicing at indices that are not char boundaries... Let's not do that.
-    source.chars().skip(start_index).take(length).collect()
+    source
+        .chars()
+        .enumerate()
+        .filter(|(i, _)| {
+            let position = (*i + 1) as f64;
+            position >= start && end.is_none_or(|end| position < end)
+        })
+        .map(|(_, c)| c)
+        .collect()
 }
 
 /// <https://www.w3.org/TR/1999/REC-xpath-19991116/#function-normalize-space>
@@ -127,6 +159,7 @@ fn translate(input: &str, from: &str, to: &str) -> String {
 impl CoreFunction {
     pub(crate) fn evaluate<D: Dom>(
         &self,
+        cx: &mut D::Context,
         context: &EvaluationCtx<D>,
     ) -> Result<Value<D::Node>, Error> {
         match self {
@@ -143,144 +176,153 @@ impl CoreFunction {
                 Ok(Value::Number(predicate_ctx.index as f64))
             },
             CoreFunction::Count(expr) => {
-                let nodes = expr.evaluate(context).and_then(try_extract_nodeset)?;
+                let nodes = expr.evaluate(cx, context).and_then(try_extract_nodeset)?;
                 Ok(Value::Number(nodes.len() as f64))
             },
             CoreFunction::String(expr_opt) => match expr_opt {
-                Some(expr) => Ok(Value::String(expr.evaluate(context)?.convert_to_string())),
+                Some(expr) => Ok(Value::String(
+                    expr.evaluate(cx, context)?.convert_to_string(cx),
+                )),
                 None => Ok(Value::String(context.context_node.text_content())),
             },
             CoreFunction::Concat(exprs) => {
                 let strings: Result<Vec<_>, _> = exprs
                     .iter()
-                    .map(|e| Ok(e.evaluate(context)?.convert_to_string()))
+                    .map(|e| Ok(e.evaluate(cx, context)?.convert_to_string(cx)))
                     .collect();
                 Ok(Value::String(strings?.join("")))
             },
             CoreFunction::Id(expr) => {
-                let argument = expr.evaluate(context)?;
+                let argument = expr.evaluate(cx, context)?;
                 let document = context.context_node.owner_document();
                 let mut result = NodeSet::default();
 
                 // https://www.w3.org/TR/1999/REC-xpath-19991116/#function-id
                 // > When the argument to id is of type node-set, then the result is the union of the result
                 // > of applying id to the string-value of each of the nodes in the argument node-set.
-                let mut extend_result_with_matching_nodes = |input: &str| {
-                    result.extend(
-                        normalize_space(input)
-                            .split(' ')
-                            .flat_map(|id| document.get_elements_with_id(id))
-                            .map(|element| element.as_node()),
-                    );
+                let mut extend_result_with_matching_nodes = |cx: &mut D::Context, input: &str| {
+                    for id in normalize_space(input).split(' ') {
+                        // https://www.w3.org/TR/1999/REC-xpath-19991116/#unique-id
+                        // > If an XML processor reports two elements in a document as having the
+                        // > same unique ID (which is possible only if the document is invalid) then
+                        // > the second element in document order must be treated as not having a
+                        // > unique ID.
+                        if let Some(element) = document.get_element_by_id(cx, id) {
+                            result.push(element.as_node());
+                        }
+                    }
                 };
+
                 if let Value::NodeSet(node_set) = argument {
                     for node in node_set.iter() {
-                        extend_result_with_matching_nodes(&node.text_content())
+                        extend_result_with_matching_nodes(cx, &node.text_content())
                     }
                 } else {
-                    extend_result_with_matching_nodes(&argument.convert_to_string())
+                    let conversion_to_string = argument.convert_to_string(cx);
+                    extend_result_with_matching_nodes(cx, &conversion_to_string)
                 }
 
-                result.sort();
+                result.sort(cx);
                 Ok(Value::NodeSet(result))
             },
             CoreFunction::LocalName(expr_opt) => {
                 let node = match expr_opt {
                     Some(expr) => expr
-                        .evaluate(context)
+                        .evaluate(cx, context)
                         .and_then(try_extract_nodeset)?
-                        .first(),
+                        .first(cx),
                     None => Some(context.context_node.clone()),
                 };
                 let name = node.and_then(|n| local_name(&n)).unwrap_or_default();
-                Ok(Value::String(name.to_string()))
+                Ok(Value::String(name))
             },
             CoreFunction::NamespaceUri(expr_opt) => {
                 let node = match expr_opt {
                     Some(expr) => expr
-                        .evaluate(context)
+                        .evaluate(cx, context)
                         .and_then(try_extract_nodeset)?
-                        .first(),
+                        .first(cx),
                     None => Some(context.context_node.clone()),
                 };
                 let ns = node.and_then(|n| namespace_uri(&n)).unwrap_or_default();
-                Ok(Value::String(ns.to_string()))
+                Ok(Value::String(ns))
             },
             CoreFunction::Name(expr_opt) => {
                 let node = match expr_opt {
                     Some(expr) => expr
-                        .evaluate(context)
+                        .evaluate(cx, context)
                         .and_then(try_extract_nodeset)?
-                        .first(),
+                        .first(cx),
                     None => Some(context.context_node.clone()),
                 };
                 let name = node.and_then(|n| name(&n)).unwrap_or_default();
                 Ok(Value::String(name))
             },
             CoreFunction::StartsWith(str1, str2) => {
-                let s1 = str1.evaluate(context)?.convert_to_string();
-                let s2 = str2.evaluate(context)?.convert_to_string();
+                let s1 = str1.evaluate(cx, context)?.convert_to_string(cx);
+                let s2 = str2.evaluate(cx, context)?.convert_to_string(cx);
                 Ok(Value::Boolean(s1.starts_with(&s2)))
             },
             CoreFunction::Contains(str1, str2) => {
-                let s1 = str1.evaluate(context)?.convert_to_string();
-                let s2 = str2.evaluate(context)?.convert_to_string();
+                let s1 = str1.evaluate(cx, context)?.convert_to_string(cx);
+                let s2 = str2.evaluate(cx, context)?.convert_to_string(cx);
                 Ok(Value::Boolean(s1.contains(&s2)))
             },
             CoreFunction::SubstringBefore(str1, str2) => {
-                let s1 = str1.evaluate(context)?.convert_to_string();
-                let s2 = str2.evaluate(context)?.convert_to_string();
+                let s1 = str1.evaluate(cx, context)?.convert_to_string(cx);
+                let s2 = str2.evaluate(cx, context)?.convert_to_string(cx);
                 Ok(Value::String(substring_before(&s1, &s2)))
             },
             CoreFunction::SubstringAfter(str1, str2) => {
-                let s1 = str1.evaluate(context)?.convert_to_string();
-                let s2 = str2.evaluate(context)?.convert_to_string();
+                let s1 = str1.evaluate(cx, context)?.convert_to_string(cx);
+                let s2 = str2.evaluate(cx, context)?.convert_to_string(cx);
                 Ok(Value::String(substring_after(&s1, &s2)))
             },
             CoreFunction::Substring(source_expression, start, length) => {
-                let source = source_expression.evaluate(context)?.convert_to_string();
-                let start_idx = start.evaluate(context)?.convert_to_number().round() as isize - 1;
+                let source = source_expression
+                    .evaluate(cx, context)?
+                    .convert_to_string(cx);
+                let start = start.evaluate(cx, context)?.convert_to_number(cx);
                 let result = if let Some(length_expression) = length {
                     let length = length_expression
-                        .evaluate(context)?
-                        .convert_to_number()
-                        .round() as isize;
-                    substring(&source, start_idx, Some(length))
+                        .evaluate(cx, context)?
+                        .convert_to_number(cx);
+                    substring(&source, start, Some(length))
                 } else {
-                    substring(&source, start_idx, None)
+                    substring(&source, start, None)
                 };
                 Ok(Value::String(result))
             },
             CoreFunction::StringLength(expr_opt) => {
                 let string = match expr_opt {
-                    Some(expr) => expr.evaluate(context)?.convert_to_string(),
+                    Some(expr) => expr.evaluate(cx, context)?.convert_to_string(cx),
                     None => context.context_node.text_content(),
                 };
                 Ok(Value::Number(string.chars().count() as f64))
             },
             CoreFunction::NormalizeSpace(expr_opt) => {
                 let string = match expr_opt {
-                    Some(expr) => expr.evaluate(context)?.convert_to_string(),
+                    Some(expr) => expr.evaluate(cx, context)?.convert_to_string(cx),
                     None => context.context_node.text_content(),
                 };
 
                 Ok(Value::String(normalize_space(&string)))
             },
             CoreFunction::Translate(str1, str2, str3) => {
-                let string = str1.evaluate(context)?.convert_to_string();
-                let from = str2.evaluate(context)?.convert_to_string();
-                let to = str3.evaluate(context)?.convert_to_string();
+                let string = str1.evaluate(cx, context)?.convert_to_string(cx);
+                let from = str2.evaluate(cx, context)?.convert_to_string(cx);
+                let to = str3.evaluate(cx, context)?.convert_to_string(cx);
                 Ok(Value::String(translate(&string, &from, &to)))
             },
             CoreFunction::Number(expr_opt) => {
                 let val = match expr_opt {
-                    Some(expr) => expr.evaluate(context)?,
+                    Some(expr) => expr.evaluate(cx, context)?,
                     None => Value::String(context.context_node.text_content()),
                 };
-                Ok(Value::Number(val.convert_to_number()))
+                Ok(Value::Number(val.convert_to_number(cx)))
             },
             CoreFunction::Sum(expr) => {
-                let nodes = expr.evaluate(context).and_then(try_extract_nodeset)?;
+                let nodes = expr.evaluate(cx, context).and_then(try_extract_nodeset)?;
                 let sum = nodes
                     .iter()
                     .map(|node| parse_number_from_string(&node.text_content()))
@@ -288,28 +330,28 @@ impl CoreFunction {
                 Ok(Value::Number(sum))
             },
             CoreFunction::Floor(expr) => {
-                let num = expr.evaluate(context)?.convert_to_number();
+                let num = expr.evaluate(cx, context)?.convert_to_number(cx);
                 Ok(Value::Number(num.floor()))
             },
             CoreFunction::Ceiling(expr) => {
-                let num = expr.evaluate(context)?.convert_to_number();
+                let num = expr.evaluate(cx, context)?.convert_to_number(cx);
                 Ok(Value::Number(num.ceil()))
             },
             CoreFunction::Round(expr) => {
-                let num = expr.evaluate(context)?.convert_to_number();
+                let num = expr.evaluate(cx, context)?.convert_to_number(cx);
                 Ok(Value::Number(num.round()))
             },
-            CoreFunction::Boolean(expr) => {
-                Ok(Value::Boolean(expr.evaluate(context)?.convert_to_boolean()))
-            },
+            CoreFunction::Boolean(expr) => Ok(Value::Boolean(
+                expr.evaluate(cx, context)?.convert_to_boolean(),
+            )),
             CoreFunction::Not(expr) => Ok(Value::Boolean(
-                !expr.evaluate(context)?.convert_to_boolean(),
+                !expr.evaluate(cx, context)?.convert_to_boolean(),
             )),
             CoreFunction::True => Ok(Value::Boolean(true)),
             CoreFunction::False => Ok(Value::Boolean(false)),
             CoreFunction::Lang(expr) => {
                 let context_lang = context.context_node.language();
-                let lang = expr.evaluate(context)?.convert_to_string();
+                let lang = expr.evaluate(cx, context)?.convert_to_string(cx);
                 Ok(Value::Boolean(lang_matches(context_lang.as_deref(), &lang)))
             },
         }
@@ -342,26 +384,54 @@ mod tests {
 
     #[test]
     fn test_substring() {
-        assert_eq!(substring("hello world", 0, Some(5)), "hello");
-        assert_eq!(substring("hello world", 6, Some(5)), "world");
-        assert_eq!(substring("hello", 1, Some(3)), "ell");
-        assert_eq!(substring("hello", -5, Some(2)), "he");
-        assert_eq!(substring("hello", 0, None), "hello");
-        assert_eq!(substring("hello", 2, Some(10)), "llo");
-        assert_eq!(substring("hello", 5, Some(1)), "");
-        assert_eq!(substring("", 0, Some(5)), "");
-        assert_eq!(substring("hello", 0, Some(0)), "");
-        assert_eq!(substring("hello", 0, Some(-5)), "");
+        assert_eq!(substring("hello world", 1.0, Some(5.0)), "hello");
+        assert_eq!(substring("hello world", 7.0, Some(5.0)), "world");
+        assert_eq!(substring("hello", 2.0, Some(3.0)), "ell");
+        assert_eq!(substring("hello", -4.0, Some(2.0)), "");
+        assert_eq!(substring("hello", 1.0, None), "hello");
+        assert_eq!(substring("hello", 3.0, Some(10.0)), "llo");
+        assert_eq!(substring("hello", 6.0, Some(1.0)), "");
+        assert_eq!(substring("", 1.0, Some(5.0)), "");
+        assert_eq!(substring("hello", 1.0, Some(0.0)), "");
+        assert_eq!(substring("hello", 1.0, Some(-5.0)), "");
     }
 
     #[test]
     fn test_substring_with_out_of_bounds_index() {
-        assert_eq!(substring("Servo", 42, None), "");
+        assert_eq!(substring("Servo", 43.0, None), "");
     }
 
     #[test]
     fn test_substring_with_multi_byte_characters() {
-        assert_eq!(substring("🦞🦞🦞", 1, None), "🦞🦞");
+        assert_eq!(substring("🦞🦞🦞", 2.0, None), "🦞🦞");
+    }
+
+    #[test]
+    fn test_substring_with_infinity() {
+        assert_eq!(substring("hello", f64::NEG_INFINITY, Some(1.0)), "");
+        assert_eq!(substring("hello", f64::NEG_INFINITY, None), "hello");
+        assert_eq!(
+            substring("hello", f64::NEG_INFINITY, Some(f64::INFINITY)),
+            ""
+        );
+        assert_eq!(substring("hello", f64::INFINITY, Some(3.0)), "");
+    }
+
+    #[test]
+    fn test_substring_with_nan() {
+        assert_eq!(substring("hello", f64::NAN, Some(1.0)), "");
+        assert_eq!(substring("hello", 1.0, Some(f64::NAN)), "");
+    }
+
+    #[test]
+    fn test_substring_with_round_arguments() {
+        assert_eq!(substring("hello", 1.5, Some(2.6)), "ell");
+        assert_eq!(substring("hello", -1.5, Some(3.0)), "h");
+    }
+
+    #[test]
+    fn test_substring_with_start_before_string() {
+        assert_eq!(substring("hello", 0.0, Some(3.0)), "he");
     }
 
     #[test]

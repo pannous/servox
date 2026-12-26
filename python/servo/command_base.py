@@ -19,33 +19,26 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from tarfile import TarInfo
-import urllib
 import zipfile
-import urllib.error
-import urllib.request
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from enum import Enum
 from glob import glob
 from os import path
-from subprocess import PIPE, CompletedProcess
-from typing import Any, Optional, Union, LiteralString, cast, List
-from collections.abc import Generator, Callable
-from xml.etree.ElementTree import XML
+from subprocess import CompletedProcess
+from tarfile import TarInfo
+from typing import Any, List, Optional, Union, cast
 
 import toml
 from mach.decorators import CommandArgument, CommandArgumentGroup
-from mach.registrar import Registrar
 
 import servo.platform
 import servo.util as util
-from servo.platform.build_target import AndroidTarget, BuildTarget, OpenHarmonyTarget
-from servo.util import download_file, get_default_cache_dir
-
 from python.servo.platform.build_target import SanitizerKind
 from python.servo.util import get_target_dir
+from servo.platform.build_target import AndroidTarget, BuildTarget, OpenHarmonyTarget
+from servo.util import get_default_cache_dir
 
-NIGHTLY_REPOSITORY_URL = "https://servo-builds2.s3.amazonaws.com/"
 ASAN_LEAK_SUPPRESSION_FILE = "support/suppressed_leaks_for_asan.txt"
 
 
@@ -59,15 +52,19 @@ class BuildType:
     kind: Kind
     profile: str
 
+    @staticmethod
     def dev() -> BuildType:
         return BuildType(BuildType.Kind.DEV, "debug")
 
+    @staticmethod
     def release() -> BuildType:
         return BuildType(BuildType.Kind.RELEASE, "release")
 
+    @staticmethod
     def prod() -> BuildType:
         return BuildType(BuildType.Kind.CUSTOM, "production")
 
+    @staticmethod
     def custom(profile: str) -> BuildType:
         return BuildType(BuildType.Kind.CUSTOM, profile)
 
@@ -94,6 +91,7 @@ class BuildType:
     def as_cargo_arg(self) -> List[str]:
         return ["--profile", self.profile]
 
+    @staticmethod
     def from_string(profile: str) -> BuildType:
         if profile == "dev":
             return BuildType.dev()
@@ -252,6 +250,10 @@ def is_linux() -> bool:
     return sys.platform.startswith("linux")
 
 
+def is_freebsd() -> bool:
+    return sys.platform.startswith("freebsd")
+
+
 class BuildNotFound(Exception):
     def __init__(self, message: str) -> None:
         self.message = message
@@ -318,7 +320,7 @@ class CommandBase(object):
         self.config["build"].setdefault("mode", "")
         self.config["build"].setdefault("debug-assertions", False)
         self.config["build"].setdefault("debug-mozjs", False)
-        self.config["build"].setdefault("media-stack", "auto")
+        self.config["build"].setdefault("media-stack", "dummy")
         self.config["build"].setdefault("ccache", "")
         self.config["build"].setdefault("rustflags", "")
         self.config["build"].setdefault("incremental", None)
@@ -355,129 +357,9 @@ class CommandBase(object):
         binary_path = path.join(base_path, build_type.directory_name(), binary_name)
 
         if not path.exists(binary_path):
-            print(f"DEBUG: Looking for binary at: {binary_path}")
-            print(f"DEBUG: Base path: {base_path}, Build type: {build_type.directory_name()}, Binary name: {binary_name}")
-            raise BuildNotFound("No Servo binary found. Perhaps you forgot to run `./mach build`?")
+            raise BuildNotFound(f"No Servo binary found at {binary_path}. Perhaps you forgot to run `./mach build`?")
 
         return binary_path
-
-    def detach_volume(self, mounted_volume: str | bytes) -> None:
-        print("Detaching volume {}".format(mounted_volume))
-        try:
-            subprocess.check_call(["hdiutil", "detach", mounted_volume])
-        except subprocess.CalledProcessError as e:
-            print("Could not detach volume {} : {}".format(mounted_volume, e.returncode))
-            sys.exit(1)
-
-    def detach_volume_if_attached(self, mounted_volume: str | bytes) -> None:
-        if os.path.exists(mounted_volume):
-            self.detach_volume(mounted_volume)
-
-    def mount_dmg(self, dmg_path: str) -> None:
-        print("Mounting dmg {}".format(dmg_path))
-        try:
-            subprocess.check_call(["hdiutil", "attach", dmg_path])
-        except subprocess.CalledProcessError as e:
-            print("Could not mount Servo dmg : {}".format(e.returncode))
-            sys.exit(1)
-
-    def extract_nightly(self, nightlies_folder: LiteralString, destination_folder: str, destination_file: str) -> None:
-        print("Extracting to {} ...".format(destination_folder))
-        if is_macosx():
-            mounted_volume = path.join(path.sep, "Volumes", "Servo")
-            self.detach_volume_if_attached(mounted_volume)
-            self.mount_dmg(destination_file)
-            # Servo folder is always this one
-            servo_directory = path.join(path.sep, "Volumes", "Servo", "Servo.app", "Contents", "MacOS")
-            print("Copying files from {} to {}".format(servo_directory, destination_folder))
-            shutil.copytree(servo_directory, destination_folder)
-            self.detach_volume(mounted_volume)
-        else:
-            if is_windows():
-                command = "msiexec /a {} /qn TARGETDIR={}".format(
-                    os.path.join(nightlies_folder, destination_file), destination_folder
-                )
-                if subprocess.call(command, stdout=PIPE, stderr=PIPE) != 0:
-                    print("Could not extract the nightly executable from the msi package.")
-                    sys.exit(1)
-            else:
-                with tarfile.open(os.path.join(nightlies_folder, destination_file), "r") as tar:
-                    tar.extractall(destination_folder)
-
-    def get_executable(self, destination_folder: str) -> str:
-        if is_windows():
-            return path.join(destination_folder, "PFiles", "Mozilla research", "Servo Tech Demo")
-        if is_linux:
-            return path.join(destination_folder, "servo", "servo")
-        return path.join(destination_folder, "servo")
-
-    def get_nightly_binary_path(self, nightly_date: str | None) -> str | None:
-        if nightly_date is None:
-            return
-        if not nightly_date:
-            print("No nightly date has been provided although the --nightly or -n flag has been passed.")
-            sys.exit(1)
-        # Will alow us to fetch the relevant builds from the nightly repository
-        os_prefix = "linux"
-        if is_windows():
-            os_prefix = "windows-msvc"
-        if is_macosx():
-            os_prefix = "mac"
-        nightly_date = nightly_date.strip()
-        # Fetch the filename to download from the build list
-        repository_index = NIGHTLY_REPOSITORY_URL + "?list-type=2&prefix=nightly"
-        req = urllib.request.Request("{}/{}/{}".format(repository_index, os_prefix, nightly_date))
-        try:
-            response = urllib.request.urlopen(req).read()
-            tree = XML(response)
-            namespaces = {"ns": tree.tag[1 : tree.tag.index("}")]}
-            # pyrefly: ignore  # missing-attribute
-            file_to_download = tree.find("ns:Contents", namespaces).find("ns:Key", namespaces).text
-        except urllib.error.URLError as e:
-            print("Could not fetch the available nightly versions from the repository : {}".format(e.reason))
-            sys.exit(1)
-        except ValueError as e:
-            print(
-                "Could not fetch a nightly version for date {} and platform {} cause of {}".format(
-                    nightly_date, os_prefix, e
-                )
-            )
-            sys.exit(1)
-        except AttributeError:
-            print("Could not fetch a nightly version for date {} and platform {}".format(nightly_date, os_prefix))
-            sys.exit(1)
-
-        nightly_target_directory = path.join(self.context.topdir, "target")
-        # ':' is not an authorized character for a file name on Windows
-        # make sure the OS specific separator is used
-        # pyrefly: ignore  # missing-attribute
-        target_file_path = file_to_download.replace(":", "-").split("/")
-        destination_file = os.path.join(nightly_target_directory, os.path.join(*target_file_path))
-        # Once extracted, the nightly folder name is the tar name without the extension
-        # (eg /foo/bar/baz.tar.gz extracts to /foo/bar/baz)
-        destination_folder = os.path.splitext(destination_file)[0]
-        nightlies_folder = path.join(nightly_target_directory, "nightly", os_prefix)
-
-        # Make sure the target directory exists
-        if not os.path.isdir(nightlies_folder):
-            print("The nightly folder for the target does not exist yet. Creating {}".format(nightlies_folder))
-            os.makedirs(nightlies_folder)
-
-        # Download the nightly version
-        if os.path.isfile(path.join(nightlies_folder, destination_file)):
-            print("The nightly file {} has already been downloaded.".format(destination_file))
-        else:
-            print("The nightly {} does not exist yet, downloading it.".format(destination_file))
-            # pyrefly: ignore  # no-matching-overload
-            download_file(destination_file, NIGHTLY_REPOSITORY_URL + file_to_download, destination_file)
-
-        # Extract the downloaded nightly version
-        if os.path.isdir(destination_folder):
-            print("The nightly folder {} has already been extracted.".format(destination_folder))
-        else:
-            self.extract_nightly(nightlies_folder, destination_folder, destination_file)
-
-        return self.get_executable(destination_folder)
 
     def msvc_package_dir(self, package: str) -> str:
         return servo.platform.windows.get_dependency_dir(package)
@@ -499,13 +381,6 @@ class CommandBase(object):
                 # target binary (servoshell / libsimpleservo).
                 if platform.is_macos:
                     util.prepend_paths_to_env(env, "DYLD_FALLBACK_LIBRARY_PATH", os.path.join(gstreamer_root, "lib"))
-
-        if sys.platform != "win32":
-            env.setdefault("CC", "clang")
-            env.setdefault("CXX", "clang++")
-        else:
-            env.setdefault("CC", "clang-cl.exe")
-            env.setdefault("CXX", "clang-cl.exe")
 
         if self.config["build"]["incremental"]:
             env["CARGO_INCREMENTAL"] = "1"
@@ -537,11 +412,6 @@ class CommandBase(object):
             if shutil.which("ninja") is None:
                 print("Error: Cross-compiling servo on windows requires the Ninja tool to be installed and in PATH.")
                 print("Hint: Ninja-build is available on github at: https://github.com/ninja-build/ninja/releases")
-                exit(1)
-            # `tr` is also required by the CMake build rules of `aws-lc-rs`
-            if shutil.which("tr") is None:
-                print("Error: Cross-compiling servo on windows requires the `tr` tool, which was not found.")
-                print("Hint: Try running ./mach from `git bash` instead of powershell.")
                 exit(1)
 
         return env
@@ -718,14 +588,19 @@ class CommandBase(object):
 
                 if binary_selection:
                     if "servo_binary" not in kwargs:
-                        kwargs["servo_binary"] = (
-                            kwargs.get("bin")
-                            or self.get_nightly_binary_path(kwargs.get("nightly"))
-                            or self.get_binary_path(
+                        # For packaged targets (Android, OpenHarmony) the binary is not important,
+                        # since we can't run it directly. We could return the shared library object,
+                        # but that doesn't seem very useful.
+                        if self.target.needs_packaging():
+                            if kwargs.get("bin") is not None:
+                                print(f"`--bin` cannot be used with the '{self.target.triple()}' target.")
+                                sys.exit(1)
+                            kwargs["servo_binary"] = None
+                        else:
+                            kwargs["servo_binary"] = kwargs.get("bin") or self.get_binary_path(
                                 cast(BuildType, kwargs.get("build_type")),
                                 sanitizer=cast(SanitizerKind, kwargs.get("sanitizer")),
                             )
-                        )
                     kwargs.pop("bin")
                     kwargs.pop("nightly")
                     if not build_type:
@@ -744,6 +619,7 @@ class CommandBase(object):
 
     @staticmethod
     def allow_target_configuration(original_function: Callable) -> Callable:
+        @functools.wraps(original_function)
         def target_configuration_decorator(self: CommandBase, *args: Any, **kwargs: Any) -> Callable:
             self.configure_build_target(kwargs, suppress_log=True)
             kwargs.pop("target", False)
@@ -777,12 +653,17 @@ class CommandBase(object):
                 return BuildType.dev()
 
         if release:
+            self.config["build"]["mode"] = "release"
             return BuildType.release()
         elif dev:
+            self.config["build"]["mode"] = "dev"
             return BuildType.dev()
         elif prod:
+            self.config["build"]["mode"] = "production"
             return BuildType.prod()
         else:
+            # Guaranteed non-None.
+            self.config["build"]["mode"] = profile
             return BuildType.from_string(profile)
 
     def configure_build_target(self, kwargs: dict[str, Any], suppress_log: bool = False) -> None:
@@ -820,7 +701,7 @@ class CommandBase(object):
 
         self.context.target = self.target
         if self.target.is_cross_build() and not suppress_log:
-            print(f"Targeting '{self.target.triple()}' for cross-compilation")
+            print(f"Targeting '{self.target.triple()}' for cross-compilation", file=sys.stderr)
 
     def is_media_enabled(self, media_stack: Optional[str]) -> bool:
         """Determine whether media is enabled based on the value of the build target
@@ -830,10 +711,6 @@ class CommandBase(object):
             if self.config["build"]["media-stack"] != "auto":
                 media_stack = self.config["build"]["media-stack"]
                 assert media_stack
-            elif not self.target.is_cross_build():
-                media_stack = "gstreamer"
-            else:
-                media_stack = "dummy"
 
         # This is a workaround for Ubuntu 20.04, which doesn't support a new enough GStreamer.
         # Once we drop support for this platform (it's currently needed for wpt.fyi runners),
@@ -856,6 +733,8 @@ class CommandBase(object):
         use_crown: bool = False,
         capture_output: bool = False,
         target_override: Optional[str] = None,
+        subcommand: str | None = None,
+        build_type: Optional[BuildType] = None,
         **_kwargs: Any,
     ) -> CompletedProcess[bytes] | int:
         env = cast(dict[str, str], env or self.build_env())
@@ -863,13 +742,14 @@ class CommandBase(object):
         # NB: On non-Linux platforms we cannot check whether GStreamer is installed until
         # environment variables are set via `self.build_env()`.
         platform = servo.platform.get()
-        if self.enable_media and not platform.is_gstreamer_installed(self.target):
+        if not self.target.is_cross_build() and self.enable_media and not platform.is_gstreamer_installed(self.target):
             raise FileNotFoundError(
                 "GStreamer libraries not found (>= version 1.18).Please see installation instructions in README.md"
             )
 
         args = []
-        if "--manifest-path" not in cargo_args:
+        has_manifest = any(arg.startswith("--manifest-path") for arg in cargo_args)
+        if not has_manifest:
             args += [
                 "--manifest-path",
                 path.join(self.context.topdir, "ports", "servoshell", "Cargo.toml"),
@@ -885,7 +765,10 @@ class CommandBase(object):
         elif target_override:
             args += ["--target", target_override]
 
-        features = []
+        features = list(self.features)
+        # Packages other than servoshell may not have the features that are added below.
+        has_package = any(arg.startswith(("-p", "--package")) for arg in cargo_args)
+        use_servoshell_features = not (has_manifest or has_package)
 
         if use_crown:
             if "CARGO_BUILD_RUSTC" in env:
@@ -902,24 +785,40 @@ class CommandBase(object):
             # `cargo check` to rebuild. To work around this bug use a `crown` feature
             # to invalidate caches and force a rebuild / relint.
             # See https://github.com/servo/servo/issues/35072#issuecomment-2600749483
-            features += ["crown"]
+            if use_servoshell_features:
+                features += ["crown"]
 
-        if "-p" not in cargo_args:  # We're building specific package, that may not have features
-            features += list(self.features)
-            # GStreamer disabled - library dependency issues
-            # if self.enable_media:
-            #     features.append("media-gstreamer")
+        if use_servoshell_features:
+            if not self.enable_media:
+                if "--no-default-features" not in cargo_args:
+                    cargo_args.insert(0, "--no-default-features")
+                    features.append("default_base")
+                else:
+                    print(
+                        "Info: Explicit `--no-default-features` passed in a `--media-stack dummy` build."
+                        " Skipping `mach` override of default features. If you are not sure what"
+                        " you are doing, consider removing `--no-default-features` from your invocation."
+                    )
+
             if self.config["build"]["debug-mozjs"] or debug_mozjs:
                 features.append("debugmozjs")
 
             if with_frame_pointer:
-                env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C force-frame-pointers=yes"
                 features.append("profilemozjs")
             if self.config["build"]["webgl-backtrace"]:
                 features.append("webgl-backtrace")
             if self.config["build"]["dom-backtrace"]:
                 features.append("js_backtrace")
+            # Builds that are shipped leave out the conformance check of the
+            # storage SQL implementation, which is only for development and CI.
+            if build_type is None or not build_type.is_prod():
+                features.append("storage-sql-conformance")
+
+        if features:
             args += ["--features", " ".join(features)]
+
+        if with_frame_pointer:
+            env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C force-frame-pointers=yes"
 
         if with_debug_assertions or self.config["build"]["debug-assertions"]:
             env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C debug_assertions"
@@ -928,19 +827,23 @@ class CommandBase(object):
         # but uv venv on Windows only provides a `python`, not `python3`.
         env["PYTHON3"] = "python"
 
+        command_args = [command]
+        if subcommand:
+            command_args.append(subcommand)
+
         if capture_output:
-            return subprocess.run(["cargo", command] + args + cargo_args, env=env, capture_output=capture_output)
+            return subprocess.run(["cargo"] + command_args + args + cargo_args, env=env, capture_output=capture_output)
 
-        return call(["cargo", command] + args + cargo_args, env=env, verbose=verbose)
+        return call(["cargo"] + command_args + args + cargo_args, env=env, verbose=verbose)
 
-    def android_adb_path(self, env: dict[str, Any]) -> LiteralString:
+    def android_adb_path(self, env: dict[str, Any]) -> str:
         if "ANDROID_SDK_ROOT" in env:
             sdk_adb = path.join(env["ANDROID_SDK_ROOT"], "platform-tools", "adb")
             if path.exists(sdk_adb):
                 return sdk_adb
         return "adb"
 
-    def android_emulator_path(self, env: dict[str, Any]) -> LiteralString:
+    def android_emulator_path(self, env: dict[str, Any]) -> str:
         if "ANDROID_SDK_ROOT" in env:
             sdk_adb = path.join(env["ANDROID_SDK_ROOT"], "emulator", "emulator")
             if path.exists(sdk_adb):
@@ -958,35 +861,13 @@ class CommandBase(object):
         if not self.target.is_cross_build():
             return
 
+        if shutil.which("rustup") is None:
+            print("Warning: rustup not found. Skipping automatic target installation for cross-compilation.")
+            print(f"  You may need to manually ensure the '{self.target.triple()}' target is installed.")
+            return
+
         installed_targets = check_output(["rustup", "target", "list", "--installed"], cwd=self.context.topdir)
         if isinstance(installed_targets, bytes):
             installed_targets = installed_targets.decode("utf-8")
         if self.target.triple() not in installed_targets:
             check_call(["rustup", "target", "add", self.target.triple()], cwd=self.context.topdir)
-
-    def ensure_clobbered(self, target_dir: str | None = None) -> None:
-        if target_dir is None:
-            target_dir = util.get_target_dir()
-        auto = True if os.environ.get("AUTOCLOBBER", False) else False
-        src_clobber = os.path.join(self.context.topdir, "CLOBBER")
-        target_clobber = os.path.join(target_dir, "CLOBBER")
-
-        if not os.path.exists(target_dir):
-            os.makedirs(target_dir)
-
-        if not os.path.exists(target_clobber):
-            # Simply touch the file.
-            with open(target_clobber, "a"):
-                pass
-
-        if auto:
-            if os.path.getmtime(src_clobber) > os.path.getmtime(target_clobber):
-                print("Automatically clobbering target directory: {}".format(target_dir))
-
-                try:
-                    Registrar.dispatch("clean", context=self.context, verbose=True)
-                    print("Successfully completed auto clobber.")
-                except subprocess.CalledProcessError as error:
-                    sys.exit(error.returncode)
-            else:
-                print("Clobber not needed.")

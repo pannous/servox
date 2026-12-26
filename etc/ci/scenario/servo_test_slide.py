@@ -9,57 +9,48 @@
 # option. This file may not be copied, modified, or distributed
 # except according to those terms.
 
-import time
 import subprocess
+import time
 
-
-import common_function_for_servo_test
 import common_function_for_mossel
+import common_function_for_servo_test
+from memory_usage_plotter import MemoryLoggingOptions, NonBlockingMemoryLogging
 
-from selenium.common import NoSuchElementException
-from selenium.webdriver.common.by import By
 
-
-def operator():
-    IMPLICIT_WAIT_TIME = 30
-    PAGE_URL = "https://m.huaweimossel.com"
+def operator() -> None:
+    memory_logging_options = MemoryLoggingOptions(
+        log_to_file=True, plot=True, pre_time=2, post_time=5, verbose=True, reset_tab=True
+    )
+    memory_logging = NonBlockingMemoryLogging(memory_logging_options)
+    memory_logging.start()
+    IMPLICIT_WAIT_TIME = 6
     driver = common_function_for_servo_test.create_driver()
-    driver.get(PAGE_URL)
-
-    print("Page loaded.")
+    memory_logging.set_webdriver(driver)
     # This is used to wait for element retrieval if not found
     # and certain element click, element send key exceptions.
     driver.implicitly_wait(IMPLICIT_WAIT_TIME)
+    memory_logging.event("load mossel")
+    common_function_for_mossel.load_mossel(driver)
 
     # Step 2. Click to close the pop-up
+    memory_logging.event("close popup")
     common_function_for_mossel.close_popup(driver)
 
     # Step 3. Click to page: Categories
-    print("Clicking 'Categories' element.")
-    # TODO: Replace with Element click to be robust against screen size changes.
-    cmd = ["hdc", "shell", "uinput -T -c 380 2556"]
-    subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    memory_logging.event("click category")
+    common_function_for_mossel.click_category(driver)
 
     # Step 4. Find components which indicates the page has loaded, before sliding.
-    print("Finding components ...")
-    target_css_selector = (
-        "#app > uni-app > uni-page > uni-page-wrapper > uni-page-body > uni-view "
-        "> uni-view.sort-main.m-flex.m-bgWhite > uni-scroll-view > div > div > div "
-        "> uni-view.item.active"
-    )
+    common_function_for_mossel.identify_element_in_category(driver)
 
-    try:
-        driver.find_element(By.CSS_SELECTOR, target_css_selector)
-    except NoSuchElementException:
-        raise NoSuchElementException("Components not found. Test failed.")
-
-    print("Find components successful! Ready to swipe.")
+    print("Ready to swipe.")
     # Step 4. Slide and check if it actually happened.
     print("Screenshot before swiping.")
     before = driver.get_screenshot_as_base64()
     time.sleep(1)
 
     print("swiping...")
+    memory_logging.event("swiping")
     cmd = ["hdc", "shell", "uinput -T -m 770 2000 770 930"]
     subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     time.sleep(5)
@@ -69,7 +60,8 @@ def operator():
 
     if before == after:
         raise RuntimeError("The screenshots before and after sliding are the same; the slide failed.")
+    memory_logging.stop()
 
 
 if __name__ == "__main__":
-    common_function_for_servo_test.run_test(operator, "mossel_slide")
+    common_function_for_servo_test.run_test(operator, "mossel_slide", session_history_max_length=0)

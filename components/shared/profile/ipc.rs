@@ -4,7 +4,7 @@
 
 use std::io::Error;
 
-use ipc_channel::ipc;
+use ipc_channel::{IpcError, TryRecvError, ipc};
 use serde::{Deserialize, Serialize};
 
 use crate::time::{ProfilerCategory, ProfilerChan};
@@ -22,7 +22,7 @@ impl<T> IpcReceiver<T>
 where
     T: for<'de> Deserialize<'de> + Serialize,
 {
-    pub fn recv(&self) -> Result<T, ipc::IpcError> {
+    pub fn recv(&self) -> Result<T, IpcError> {
         time_profile!(
             ProfilerCategory::IpcReceiver,
             None,
@@ -31,7 +31,7 @@ where
         )
     }
 
-    pub fn try_recv(&self) -> Result<T, ipc::TryRecvError> {
+    pub fn try_recv(&self) -> Result<T, TryRecvError> {
         self.ipc_receiver.try_recv()
     }
 
@@ -52,31 +52,4 @@ where
         time_profile_chan,
     };
     Ok((ipc_sender, profiled_ipc_receiver))
-}
-
-pub struct IpcBytesReceiver {
-    ipc_bytes_receiver: ipc::IpcBytesReceiver,
-    time_profile_chan: ProfilerChan,
-}
-
-impl IpcBytesReceiver {
-    pub fn recv(&self) -> Result<Vec<u8>, ipc::IpcError> {
-        time_profile!(
-            ProfilerCategory::IpcBytesReceiver,
-            None,
-            self.time_profile_chan.clone(),
-            move || self.ipc_bytes_receiver.recv(),
-        )
-    }
-}
-
-pub fn bytes_channel(
-    time_profile_chan: ProfilerChan,
-) -> Result<(ipc::IpcBytesSender, IpcBytesReceiver), Error> {
-    let (ipc_bytes_sender, ipc_bytes_receiver) = ipc::bytes_channel()?;
-    let profiled_ipc_bytes_receiver = IpcBytesReceiver {
-        ipc_bytes_receiver,
-        time_profile_chan,
-    };
-    Ok((ipc_bytes_sender, profiled_ipc_bytes_receiver))
 }

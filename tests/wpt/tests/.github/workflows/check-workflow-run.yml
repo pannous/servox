@@ -16,19 +16,19 @@ jobs:
   check-workflow-run:
     name: "Check for appropriate epochs"
     if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     permissions:
       actions: read
     outputs:
       output: ${{ steps.check.outputs.updated-refs }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
           sparse-checkout: |
             tools
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: git-push-output
           path: ${{ runner.temp }}/git-push-output
@@ -48,6 +48,6 @@ jobs:
   check-workflow-run-noop:
     name: "Check for appropriate epochs (noop)"
     if: ${{ github.event_name != 'workflow_run' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     steps:
       - run: exit 0

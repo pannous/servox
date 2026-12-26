@@ -7,75 +7,37 @@
 # option. This file may not be copied, modified, or distributed
 # except according to those terms.
 
-from datetime import datetime
-import random
-import time
-from collections.abc import Generator
-from github import Github
-
-import hashlib
-import io
-import json
-import re
+import gzip
 import os
 import os.path as path
+import random
+import re
 import shutil
 import subprocess
 import sys
+import time
+from typing import List
 
-import servo.gstreamer
 from mach.decorators import (
+    Command,
     CommandArgument,
     CommandProvider,
-    Command,
 )
 from mach.registrar import Registrar
 
+import servo.gstreamer
+from python.servo.platform.build_target import SanitizerKind
 from servo.command_base import (
-    BuildType,
-    archive_deterministically,
     BuildNotFound,
+    BuildType,
+    CommandBase,
+    archive_deterministically,
     cd,
     check_output,
-    CommandBase,
     is_windows,
 )
-from servo.util import delete, get_target_dir
-
-from python.servo.platform.build_target import SanitizerKind
 from servo.platform.build_target import is_android, is_openharmony
-
-PACKAGES = {
-    "android": [
-        "android/aarch64-linux-android/release/servoapp.apk",
-        "android/aarch64-linux-android/release/servoview.aar",
-    ],
-    "linux": [
-        "production/servo-tech-demo.tar.gz",
-    ],
-    "mac": [
-        "production/servo-tech-demo.dmg",
-    ],
-    "mac-arm64": [
-        "production/servo-tech-demo.dmg",
-    ],
-    "windows-msvc": [
-        r"production\msi\Servo.exe",
-        r"production\msi\Servo.zip",
-    ],
-    "ohos": [
-        "aarch64-unknown-linux-ohos/production/libservoshell.so",
-        "openharmony/aarch64-unknown-linux-ohos/production/entry/build/"
-        + "default/outputs/default/servoshell-default-signed.hap",
-    ],
-}
-
-
-def packages_for_platform(platform: str) -> Generator[str]:
-    target_dir = get_target_dir()
-
-    for package in PACKAGES[platform]:
-        yield path.join(target_dir, package)
+from servo.util import delete
 
 
 def listfiles(directory: str) -> list[str]:
@@ -106,16 +68,93 @@ def check_call_with_randomized_backoff(args: list[str], retries: int) -> int:
         return check_call_with_randomized_backoff(args, retries - 1)
 
 
+def copy_packaged_resources(top_dir: str, destination: str) -> None:
+    os.makedirs(destination, exist_ok=True)
+    shutil.copytree(path.join(top_dir, "resources"), destination, dirs_exist_ok=True)
+    shutil.copytree(
+        path.join(top_dir, "components", "default-resources", "resources"),
+        path.join(destination, "named_resources"),
+        dirs_exist_ok=True,
+    )
+
+    # license.html is large; ship it gzip-compressed, servoshell's resource protocol decompresses it.
+    license_html = path.join(destination, "resource_protocol", "license.html")
+    # mtime=0 keeps the package reproducible, like `archive_deterministically`.
+    with open(license_html, "rb") as src, gzip.GzipFile(license_html + ".gz", "wb", 9, mtime=0) as dst:
+        shutil.copyfileobj(src, dst)
+    os.remove(license_html)
+
+
 @CommandProvider
 class PackageCommands(CommandBase):
+    @staticmethod
+    def _replace_workspace_version(content: str, new_version: str) -> str:
+        """
+        Given the `content` of servo's workspace Cargo.toml, update the workspace version to
+        `new_version` and return the modified Cargo.toml content.
+        """
+        lines = content.splitlines()
+        section_header = "[workspace.package]"
+        in_section = False
+
+        for index, line in enumerate(lines):
+            stripped_line = line.strip()
+            if stripped_line == section_header:
+                in_section = True
+                continue
+
+            if in_section and stripped_line.startswith("[") and stripped_line.endswith("]"):
+                break
+
+            if in_section and stripped_line.startswith("version"):
+                lines[index] = f'version = "{new_version}"'
+                return "\n".join(lines)
+
+        raise ValueError("Failed to update workspace package version.")
+
+    @staticmethod
+    def _replace_path_versions(content: str, new_version: str) -> str:
+        """
+        Given content of the workspace Cargo.toml file, update the version requirements of `path`
+        dependencies that are versioned with the workspace version.
+        We mark the relevant section in our Cargo.toml so we can easily find the dependencies
+        we need to update the version of.
+        """
+        begin_marker = "# Begin workspace-version dependencies - Don't change this comment, we grep for it in scripts!"
+        end_marker = "# End workspace-version dependencies - Don't change this comment, we grep for it in scripts!"
+        block_start = content.find(begin_marker)
+        if block_start == -1:
+            raise ValueError(f"Could not find begin marker: {begin_marker}")
+
+        block_start += len(begin_marker)
+        block_end = content.find(end_marker, block_start)
+        if block_end == -1:
+            raise ValueError(f"Could not find end marker: {end_marker}")
+
+        block = content[block_start:block_end]
+        updated_block, count = re.subn(r'version\s*=\s*"[^"]*"', f'version = "={new_version}"', block)
+        if count == 0:
+            raise ValueError("No workspace-version dependency references found in Cargo.toml.")
+        elif count == 1:
+            raise RuntimeError(
+                "Our regex only updated one version, but we expect to have many. Please check the regex."
+            )
+
+        return f"{content[:block_start]}{updated_block}{content[block_end:]}"
+
     @Command("package", description="Package Servo", category="package")
     @CommandArgument("--android", default=None, action="store_true", help="Package Android")
     @CommandArgument("--ohos", default=None, action="store_true", help="Package OpenHarmony")
     @CommandArgument("--target", "-t", default=None, help="Package for given target platform")
+    @CommandArgument("--preserve-app", action="store_true", help="On macOS, keep the .app bundle after packaging")
     @CommandBase.common_command_arguments(build_configuration=False, build_type=True, package_configuration=True)
     @CommandBase.allow_target_configuration
     def package(
-        self, build_type: BuildType, flavor: str | None = None, sanitizer: SanitizerKind = SanitizerKind.NONE
+        self,
+        build_type: BuildType,
+        flavor: str | None = None,
+        sanitizer: SanitizerKind = SanitizerKind.NONE,
+        preserve_app: bool = False,
     ) -> int | None:
         env = self.build_env()
         binary_path = self.get_binary_path(build_type, sanitizer=sanitizer)
@@ -124,19 +163,19 @@ class PackageCommands(CommandBase):
         if is_android(self.target):
             target_triple = self.target.triple()
             if "aarch64" in target_triple:
-                arch_string = "Arm64"
+                arch_string = "arm64"
             elif "armv7" in target_triple:
-                arch_string = "Armv7"
+                arch_string = "armv7"
             elif "i686" in target_triple:
                 arch_string = "x86"
             elif "x86_64" in target_triple:
                 arch_string = "x64"
             else:
-                arch_string = "Arm"
+                arch_string = "arm"
 
             if build_type.is_dev():
                 build_type_string = "Debug"
-            elif build_type.is_release() or build_type.is_prod():
+            elif build_type.is_release() or build_type.is_prod() or build_type.profile == "checked-release":
                 build_type_string = "Release"
             else:
                 print(f"Servo was built with custom cargo profile `{build_type.profile}`.")
@@ -145,23 +184,30 @@ class PackageCommands(CommandBase):
             # Inform the android build of where `libservoshell.so` is located.
             env["SERVO_TARGET_DIR"] = target_dir
 
-            flavor_name = "Basic"
-            if flavor is not None:
-                flavor_name = flavor.title()
-
-            dir_to_resources = path.join(self.get_top_dir(), "target", "android", "resources")
+            dir_to_resources = path.join(self.get_top_dir(), "target", target_triple, "resources")
             if path.exists(dir_to_resources):
                 delete(dir_to_resources)
 
-            shutil.copytree(path.join(dir_to_root, "resources"), dir_to_resources)
+            copy_packaged_resources(dir_to_root, dir_to_resources)
 
-            variant = ":assemble" + flavor_name + arch_string + build_type_string
+            build_variant = arch_string + build_type_string
+            variant = ":assemble" + build_variant
             apk_task_name = ":servoapp" + variant
             aar_task_name = ":servoview" + variant
-            argv = ["./gradlew", "--no-daemon", apk_task_name, aar_task_name]
+            argv = ["./gradlew", apk_task_name, aar_task_name]
             try:
                 with cd(path.join("support", "android", "apk")):
                     subprocess.check_call(argv, env=env)
+                    shutil.copy(
+                        path.join(
+                            "servoapp", "build", "outputs", "apk", build_variant, f"servoapp-{build_variant}.apk"
+                        ),
+                        path.join(target_dir, "servoapp.apk"),
+                    )
+                    shutil.copy(
+                        path.join("servoview", "build", "outputs", "aar", f"servoview-{build_variant}.aar"),
+                        path.join(target_dir, "servoview.aar"),
+                    )
             except subprocess.CalledProcessError as e:
                 print("Packaging Android exited with return value %d" % e.returncode)
                 return e.returncode
@@ -175,10 +221,8 @@ class PackageCommands(CommandBase):
                 print("Cleaning up from previous packaging")
                 delete(ohos_target_dir)
             shutil.copytree(ohos_app_dir, ohos_target_dir)
-            resources_src_dir = path.join(self.get_top_dir(), "resources")
             resources_app_dir = path.join(ohos_target_dir, "AppScope", "resources", "resfile", "servo")
-            os.makedirs(resources_app_dir, exist_ok=True)
-            shutil.copytree(resources_src_dir, resources_app_dir, dirs_exist_ok=True)
+            copy_packaged_resources(self.get_top_dir(), str(resources_app_dir))
 
             # Map non-debug profiles to 'release' buildMode HAP.
             if build_type.is_custom():
@@ -230,9 +274,15 @@ class PackageCommands(CommandBase):
             ohos_libs_dir = path.join(ohos_target_dir, "entry", "libs", abi_string)
             os.makedirs(ohos_libs_dir)
             # The libservoshell.so binary that was built needs to be copied
-            # into the app folder heirarchy where hvigor expects it.
+            # into the app folder hierarchy where hvigor expects it.
             print(f"Copying {binary_path} to {ohos_libs_dir}")
             shutil.copy(binary_path, ohos_libs_dir)
+            # This includes `libc++` and in the future also potentially sanitizer libraries
+            # and maybe could also include shared library dependencies from our build, if
+            # we support building some dependencies as shared libraries in the future.
+            for runtime_library in self.target.runtime_libraries():
+                print(f"Copying {runtime_library} to {ohos_libs_dir}")
+                shutil.copy(runtime_library, ohos_libs_dir)
             try:
                 with cd(ohos_target_dir):
                     print("Calling", hvigor_command)
@@ -250,8 +300,11 @@ class PackageCommands(CommandBase):
                 delete(dir_to_dmg)
 
             print("Copying files")
-            shutil.copytree(path.join(dir_to_root, "resources"), dir_to_resources)
-            shutil.copy2(path.join(dir_to_root, "Info.plist"), path.join(dir_to_app, "Contents", "Info.plist"))
+            copy_packaged_resources(dir_to_root, dir_to_resources)
+            shutil.copy2(
+                path.join(dir_to_root, "ports/servoshell/platform/macos/Info.plist"),
+                path.join(dir_to_app, "Contents", "Info.plist"),
+            )
 
             content_dir = path.join(dir_to_app, "Contents", "MacOS")
             lib_dir = path.join(content_dir, "lib")
@@ -259,7 +312,7 @@ class PackageCommands(CommandBase):
             shutil.copy2(binary_path, content_dir)
 
             print("Packaging GStreamer...")
-            dmg_binary = path.join(content_dir, "servo")
+            dmg_binary = path.join(content_dir, "servoshell")
             servo.gstreamer.package_gstreamer_dylibs(dmg_binary, lib_dir, self.target)
 
             print("Adding version to Credits.rtf")
@@ -302,6 +355,13 @@ class PackageCommands(CommandBase):
                 print("Packaging MacOS dmg exited with return value %d" % e.returncode)
                 return e.returncode
 
+            if preserve_app:
+                preserved_app = path.join(target_dir, "Servo.app")
+                if path.exists(preserved_app):
+                    delete(preserved_app)
+                shutil.copytree(dir_to_app, preserved_app)
+                print("Preserved app bundle at " + preserved_app)
+
             print("Cleaning up")
             delete(dir_to_dmg)
             print("Packaged Servo into " + dmg_path)
@@ -316,59 +376,85 @@ class PackageCommands(CommandBase):
             print("Copying files")
             dir_to_temp = path.join(dir_to_msi, "temp")
             dir_to_resources = path.join(dir_to_temp, "resources")
-            shutil.copytree(path.join(dir_to_root, "resources"), dir_to_resources)
+            copy_packaged_resources(dir_to_root, dir_to_resources)
             shutil.copy(binary_path, dir_to_temp)
             copy_windows_dependencies(target_dir, dir_to_temp)
 
-            # generate Servo.wxs
+            # generate ServoShell.wxs
             import mako.template
 
-            template_path = path.join(dir_to_root, "support", "windows", "Servo.wxs.mako")
+            template_path = path.join(dir_to_root, "support", "windows", "ServoShell.wxs.mako")
             template = mako.template.Template(open(template_path).read())
             wxs_path = path.join(dir_to_msi, "Installer.wxs")
             open(wxs_path, "w").write(
                 template.render(exe_path=target_dir, dir_to_temp=dir_to_temp, resources_path=dir_to_resources)
             )
 
-            # run candle and light
+            # NOTE: `-acceptEula` below is accepting the conditions of WiX's
+            # Open Source Maintenance Fee. Servo is exempt per this clause in
+            # version 1.1 of the text, see https://github.com/wixtoolset/wix/blob/c5b1c40cd44145a24cb82349d988e7abdd0b94d5/OSMFEULA.txt
+            # > The Fee applies only to Users that use the Software as part of
+            # > revenue-generating activities and have an annual gross revenue
+            # > greater than or equal to US$10,000.
+
+            # Create the MSI installer.
             print("Creating MSI")
             try:
                 with cd(dir_to_msi):
-                    subprocess.check_call(["candle", wxs_path])
+                    subprocess.check_call(["wix", "build", "-arch", "x64", "-acceptEula", "wix7", wxs_path])
             except subprocess.CalledProcessError as e:
-                print("WiX candle exited with return value %d" % e.returncode)
-                return e.returncode
-            try:
-                wxsobj_path = "{}.wixobj".format(path.splitext(wxs_path)[0])
-                with cd(dir_to_msi):
-                    subprocess.check_call(["light", wxsobj_path])
-            except subprocess.CalledProcessError as e:
-                print("WiX light exited with return value %d" % e.returncode)
+                print("WiX build exited with return value %d" % e.returncode)
                 return e.returncode
             dir_to_installer = path.join(dir_to_msi, "Installer.msi")
             print("Packaged Servo into " + dir_to_installer)
 
+            # Register the WiX extension used by the bundle below. The extension is fetched
+            # from NuGet and cached under %USERPROFILE%\.wix\extensions. Pin the version to
+            # match the WiX toolset so the cache can be pre-populated on offline runners.
+            print("Registering WiX extensions")
+            extension = "WixToolset.BootstrapperApplications.wixext/7.0.0"
+            result = subprocess.run(
+                ["wix", "extension", "add", "-acceptEula", "wix7", "-g", extension],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                # `wix extension add` fails silently (exit code 2 with no output) when the
+                # extension cannot be resolved from NuGet.
+                print(result.stdout)
+                print(result.stderr)
+                print(
+                    f"WiX extension add exited with return value {result.returncode}. "
+                    f"The extension '{extension}' could not be added to the cache, most likely "
+                    "because it could not be downloaded from NuGet. Ensure the runner can reach "
+                    "nuget.org, or pre-populate the WiX extension cache (%USERPROFILE%\\.wix\\extensions)."
+                )
+                return result.returncode
+
             # Generate bundle with Servo installer.
             print("Creating bundle")
-            shutil.copy(path.join(dir_to_root, "support", "windows", "Servo.wxs"), dir_to_msi)
-            bundle_wxs_path = path.join(dir_to_msi, "Servo.wxs")
+            shutil.copy(path.join(dir_to_root, "support", "windows", "ServoShell.wxs"), dir_to_msi)
+            bundle_wxs_path = path.join(dir_to_msi, "ServoShell.wxs")
             try:
                 with cd(dir_to_msi):
-                    subprocess.check_call(["candle", bundle_wxs_path, "-ext", "WixBalExtension"])
+                    subprocess.check_call(
+                        [
+                            "wix",
+                            "build",
+                            "-acceptEula",
+                            "wix7",
+                            "-ext",
+                            "WixToolset.BootstrapperApplications.wixext",
+                            bundle_wxs_path,
+                        ]
+                    )
             except subprocess.CalledProcessError as e:
-                print("WiX candle exited with return value %d" % e.returncode)
+                print("WiX build exited with return value %d" % e.returncode)
                 return e.returncode
-            try:
-                wxsobj_path = "{}.wixobj".format(path.splitext(bundle_wxs_path)[0])
-                with cd(dir_to_msi):
-                    subprocess.check_call(["light", wxsobj_path, "-ext", "WixBalExtension"])
-            except subprocess.CalledProcessError as e:
-                print("WiX light exited with return value %d" % e.returncode)
-                return e.returncode
-            print("Packaged Servo into " + path.join(dir_to_msi, "Servo.exe"))
+            print("Packaged Servo into " + path.join(dir_to_msi, "ServoShell.exe"))
 
             print("Creating ZIP")
-            zip_path = path.join(dir_to_msi, "Servo.zip")
+            zip_path = path.join(dir_to_msi, "ServoShell.zip")
             archive_deterministically(dir_to_temp, zip_path, prepend_path="servo/")
             print("Packaged Servo into " + zip_path)
 
@@ -384,7 +470,7 @@ class PackageCommands(CommandBase):
 
             print("Copying files")
             dir_to_resources = path.join(dir_to_temp, "resources")
-            shutil.copytree(path.join(dir_to_root, "resources"), dir_to_resources)
+            copy_packaged_resources(dir_to_root, dir_to_resources)
             shutil.copy(binary_path, dir_to_temp)
 
             print("Creating tarball")
@@ -444,6 +530,9 @@ class PackageCommands(CommandBase):
         elif is_windows():
             pkg_path = path.join(path.dirname(binary_path), "msi", "Servo.msi")
             exec_command = ["msiexec", "/i", pkg_path]
+        else:
+            print("install command not supported for the current target")
+            return 1
 
         if not path.exists(pkg_path):
             print("Servo package not found. Packaging servo...")
@@ -455,141 +544,22 @@ class PackageCommands(CommandBase):
         return subprocess.call(exec_command, env=env)
 
     @Command("upload-nightly", description="Upload Servo nightly to S3", category="package")
-    @CommandArgument("platform", choices=PACKAGES.keys(), help="Package platform type to upload")
+    @CommandArgument("platform", help="Package platform type to upload")
     @CommandArgument(
         "--secret-from-environment", action="store_true", help="Retrieve the appropriate secrets from the environment."
     )
     @CommandArgument(
         "--github-release-id", default=None, type=int, help="The github release to upload the nightly builds."
     )
-    def upload_nightly(self, platform: str, secret_from_environment: bool, github_release_id: int | None) -> int:
-        import boto3
-
-        def get_s3_secret() -> tuple:
-            aws_access_key = None
-            aws_secret_access_key = None
-            if secret_from_environment:
-                secret = json.loads(os.environ["S3_UPLOAD_CREDENTIALS"])
-                aws_access_key = secret["aws_access_key_id"]
-                aws_secret_access_key = secret["aws_secret_access_key"]
-            return (aws_access_key, aws_secret_access_key)
-
-        def nightly_filename(package: str, timestamp: datetime) -> str:
-            return "{}-{}".format(
-                timestamp.isoformat() + "Z",  # The `Z` denotes UTC
-                path.basename(package),
-            )
-
-        # Map the default platform shorthand to a name containing architecture.
-        def map_platform(platform: str) -> str:
-            if platform == "android":
-                return "aarch64-android"
-            elif platform == "linux":
-                return "x86_64-linux-gnu"
-            elif platform == "windows-msvc":
-                return "x86_64-windows-msvc"
-            elif platform == "mac":
-                return "x86_64-apple-darwin"
-            elif platform == "mac-arm64":
-                return "aarch64-apple-darwin"
-            elif platform == "ohos":
-                return "aarch64-linux-ohos"
-            raise Exception("Unknown platform: {}".format(platform))
-
-        def upload_to_github_release(platform: str, package: str, package_hash: str) -> None:
-            if not github_release_id:
-                return
-
-            extension = path.basename(package).partition(".")[2]
-            g = Github(os.environ["NIGHTLY_REPO_TOKEN"])
-            nightly_repo = g.get_repo(os.environ["NIGHTLY_REPO"])
-            release = nightly_repo.get_release(github_release_id)
-
-            if platform != "mac-arm64":
-                # Legacy assetname. Will be removed after a period with duplicate assets.
-                asset_name = f"servo-latest.{extension}"
-                package_hash_fileobj = io.BytesIO(f"{package_hash}  {asset_name}".encode("utf-8"))
-                release.upload_asset(package, name=asset_name)
-                # pyrefly: ignore[missing-attribute]
-                release.upload_asset_from_memory(
-                    package_hash_fileobj, package_hash_fileobj.getbuffer().nbytes, name=f"{asset_name}.sha256"
-                )
-            asset_platform = map_platform(platform)
-            asset_name = f"servo-{asset_platform}.{extension}"
-            package_hash_fileobj = io.BytesIO(f"{package_hash}  {asset_name}".encode("utf-8"))
-            release.upload_asset(package, name=asset_name)
-            # pyrefly: ignore[missing-attribute]
-            release.upload_asset_from_memory(
-                package_hash_fileobj, package_hash_fileobj.getbuffer().nbytes, name=f"{asset_name}.sha256"
-            )
-
-        def upload_to_s3(platform: str, package: str, package_hash: str, timestamp: datetime) -> None:
-            (aws_access_key, aws_secret_access_key) = get_s3_secret()
-            s3 = boto3.client("s3", aws_access_key_id=aws_access_key, aws_secret_access_key=aws_secret_access_key)
-
-            cloudfront = boto3.client(
-                "cloudfront", aws_access_key_id=aws_access_key, aws_secret_access_key=aws_secret_access_key
-            )
-
-            BUCKET = "servo-builds2"
-            DISTRIBUTION_ID = "EJ8ZWSJKFCJS2"
-
-            nightly_dir = f"nightly/{platform}"
-            filename = nightly_filename(package, timestamp)
-            package_upload_key = "{}/{}".format(nightly_dir, filename)
-            extension = path.basename(package).partition(".")[2]
-            latest_upload_key = "{}/servo-latest.{}".format(nightly_dir, extension)
-
-            package_hash_fileobj = io.BytesIO(f"{package_hash}  {filename}".encode("utf-8"))
-            latest_hash_upload_key = f"{latest_upload_key}.sha256"
-
-            s3.upload_file(package, BUCKET, package_upload_key)
-
-            copy_source = {
-                "Bucket": BUCKET,
-                "Key": package_upload_key,
-            }
-            s3.copy(copy_source, BUCKET, latest_upload_key)
-            s3.upload_fileobj(
-                package_hash_fileobj, BUCKET, latest_hash_upload_key, ExtraArgs={"ContentType": "text/plain"}
-            )
-
-            # Invalidate previous "latest" nightly files from
-            # CloudFront edge caches
-            cloudfront.create_invalidation(
-                DistributionId=DISTRIBUTION_ID,
-                InvalidationBatch={
-                    "CallerReference": f"{latest_upload_key}-{timestamp}",
-                    "Paths": {"Quantity": 1, "Items": [f"/{latest_upload_key}*"]},
-                },
-            )
-
-        timestamp = datetime.utcnow().replace(microsecond=0)
-        for package in packages_for_platform(platform):
-            if path.isdir(package):
-                continue
-            if not path.isfile(package):
-                print("Could not find package for {} at {}".format(platform, package), file=sys.stderr)
-                return 1
-
-            # Compute the hash
-            SHA_BUF_SIZE = 1048576  # read in 1 MiB chunks
-            sha256_digest = hashlib.sha256()
-            with open(package, "rb") as package_file:
-                while True:
-                    data = package_file.read(SHA_BUF_SIZE)
-                    if not data:
-                        break
-                    sha256_digest.update(data)
-            package_hash = sha256_digest.hexdigest()
-
-            upload_to_s3(platform, package, package_hash, timestamp)
-            upload_to_github_release(platform, package, package_hash)
-
-        return 0
+    @CommandArgument("packages", nargs="+", help="The packages to upload.")
+    def upload_nightly(
+        self, platform: str, secret_from_environment: bool, github_release_id: int | None, packages: List[str]
+    ) -> int:
+        print("Error: This command was moved to a dedicated script: etc/ci/upload_nightly.py", file=sys.stderr)
+        return 1
 
     @Command(
-        "release", description="Perform necessary updates before release a new servoshell version", category="package"
+        "release", description="Perform necessary updates before releasing a new servo version", category="package"
     )
     @CommandArgument("target", type=str, help="Target version to bump to")
     @CommandArgument("--allow-dirty", action="store_true", help="Allow working directory to be dirty")
@@ -602,12 +572,30 @@ class PackageCommands(CommandBase):
                 print("To bypass this check, use --allow-dirty.")
                 return 1
         print("\r ➤  Bumping version number...")
-        # Todo: Also update assemblyIdentity.version in ports/servoshell/platform/windows/servo.exe.manifest
-        #   Note: assemblyIdentity requires 4 version components, while we usually use 3.
+        workspace_toml_path = path.join(self.get_top_dir(), "Cargo.toml")
+        with open(workspace_toml_path, "r") as file:
+            workspace_toml_content = file.read()
+
+        try:
+            workspace_toml_content = self._replace_workspace_version(workspace_toml_content, target)
+            workspace_toml_content = self._replace_path_versions(workspace_toml_content, target)
+        except (ValueError, RuntimeError) as error:
+            print(f"Failed to update workspace version: `{error}`", file=sys.stderr)
+            return 1
+
+        # Add a trailing newline to the file if it doesn't already have one.
+        if not workspace_toml_content.endswith("\n"):
+            workspace_toml_content += "\n"
+
+        with open(workspace_toml_path, "w") as file:
+            file.write(workspace_toml_content)
+
+        print("Updated occurrences in workspace Cargo.toml.")
+
         replacements = {
-            "ports/servoshell/Cargo.toml": r'^version ?= ?"(?P<version>.*?)"',
-            "support/windows/Servo.wxs.mako": r'<Product(.|\n)*Version="(?P<version>.*?)".*>',
-            "Info.plist": r"<key>CFBundleShortVersionString</key>\n\s*<string>(?P<version>.*?)</string>",
+            "ports/servoshell/platform/windows/servoshell.exe.manifest": r'assemblyIdentity[^\/>]+version="(?P<version>.*?).0\"[^\/>]*\/>',
+            "support/windows/servoshell.wxs.mako": r'<Package(?:.|\n)*?\sVersion="(?P<version>[^"]*)"',
+            "ports/servoshell/platform/macos/Info.plist": r"<key>CFBundleShortVersionString</key>\n\s*<string>(?P<version>.*?)</string>",
             "support/android/apk/servoapp/build.gradle.kts": r'versionName\s*=\s*"(?P<version>.*?)"',
             "support/openharmony/oh-package.json5": r'"version"\s*:\s*"(?P<version>.*?)"',
             "support/openharmony/entry/oh-package.json5": r'"version"\s*:\s*"(?P<version>.*?)"',
@@ -642,6 +630,10 @@ class PackageCommands(CommandBase):
             print(f"Updated occurrence in {filename}.")
         print("\r ➤  Updating license.html...")
         # cargo about generate etc/about.hbs > resources/resource_protocol/license.html
+        if shutil.which("cargo-about") is None:
+            print("Updating license.html requires cargo-about, but it is not installed.", file=sys.stderr)
+            print("Install it with: `cargo install cargo-about --locked`", file=sys.stderr)
+            return 1
         try:
             # Remove resources/resource_protocol/license.html before regenerating it
             license_html_path = path.join("resources", "resource_protocol", "license.html")

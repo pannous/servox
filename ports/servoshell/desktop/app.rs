@@ -9,8 +9,6 @@ use std::rc::Rc;
 use std::time::Instant;
 use std::{env, fs};
 
-use log::warn;
-use servo::protocol_handler::ProtocolRegistry;
 use servo::{
     EventLoopWaker, Opts, Preferences, ServoBuilder, ServoUrl, UserContentManager, UserScript,
 };
@@ -21,18 +19,22 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::WindowId;
 
 use super::event_loop::AppEvent;
-use super::{headed_window, headless_window};
 use crate::desktop::event_loop::ServoShellEventLoop;
-use crate::desktop::protocols;
+use crate::desktop::headed_window::HeadedWindow;
+use crate::desktop::headless_window::HeadlessWindow;
 use crate::desktop::tracing::trace_winit_event;
-use crate::parser::{get_default_url, location_bar_input_to_url};
+use crate::parser::get_default_url;
 use crate::prefs::ServoShellPreferences;
-use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
-use crate::window::{PlatformWindow, ServoShellWindow};
+use crate::running_app_state::RunningAppState;
+#[cfg(feature = "gamepad")]
+use crate::running_app_state::ServoshellGamepadDelegate;
+use crate::window::{PlatformWindow, ServoShellWindowId, TopLevelWebViewCreationRequest};
 
 pub(crate) enum AppState {
     Initializing,
     Running(Rc<RunningAppState>),
+    /// A state were we are in the process of shutting down but still need the reference to the [`RunningAppState`].
+    Teardown(Rc<RunningAppState>),
     ShuttingDown,
 }
 
@@ -69,7 +71,7 @@ impl App {
             servoshell_preferences: servo_shell_preferences,
             waker: event_loop.create_event_loop_waker(),
             event_loop_proxy: event_loop.event_loop_proxy(),
-            initial_url: initial_url.clone(),
+            initial_url,
             t_start: t,
             t,
             state: AppState::Initializing,
@@ -78,56 +80,59 @@ impl App {
 
     /// Initialize Application once event loop start running.
     pub fn init(&mut self, active_event_loop: Option<&ActiveEventLoop>) {
-        let mut user_content_manager = UserContentManager::new();
-        for script in load_userscripts(self.servoshell_preferences.userscripts_directory.as_deref())
-            .expect("Loading userscripts failed")
-        {
-            user_content_manager.add_script(script);
-        }
-
-        let mut protocol_registry = ProtocolRegistry::default();
-        let _ = protocol_registry.register(
-            "urlinfo",
-            protocols::urlinfo::UrlInfoProtocolHander::default(),
-        );
-        let _ =
-            protocol_registry.register("servo", protocols::servo::ServoProtocolHandler::default());
-        let _ = protocol_registry.register(
-            "resource",
-            protocols::resource::ResourceProtocolHandler::default(),
-        );
-
         let servo_builder = ServoBuilder::default()
             .opts(self.opts.clone())
             .preferences(self.preferences.clone())
-            .user_content_manager(user_content_manager)
-            .protocol_registry(protocol_registry)
+            .protocol_registry(crate::protocols::protocol_registry())
             .event_loop_waker(self.waker.clone());
 
         let url = self.initial_url.as_url().clone();
+
+        let servo = servo_builder.build();
         let platform_window = self.create_platform_window(url, active_event_loop);
 
         #[cfg(feature = "webxr")]
-        let servo_builder =
-            servo_builder.webxr_registry(super::webxr::XrDiscoveryWebXrRegistry::new_boxed(
-                platform_window.clone(),
-                active_event_loop,
-                &self.preferences,
-            ));
+        servo.register_webxr_registry(super::webxr::XrDiscoveryWebXrRegistry::new_boxed(
+            platform_window.clone(),
+            active_event_loop,
+            &self.preferences,
+        ));
 
-        let servo = servo_builder.build();
         servo.setup_logging();
+
+        let user_content_manager = Rc::new(UserContentManager::new(&servo));
+        for script in load_userscripts(self.servoshell_preferences.userscripts_directory.as_deref())
+            .expect("Loading userscripts failed")
+        {
+            user_content_manager.add_script(Rc::new(script));
+        }
+
+        for user_stylesheet in &self.servoshell_preferences.user_stylesheets {
+            user_content_manager.add_stylesheet(user_stylesheet.clone());
+        }
 
         let running_state = Rc::new(RunningAppState::new(
             servo,
             self.servoshell_preferences.clone(),
             self.waker.clone(),
+            user_content_manager,
+            self.preferences.clone(),
+            #[cfg(feature = "gamepad")]
+            self.event_loop_proxy
+                .clone()
+                .map(ServoshellGamepadDelegate::new)
+                .map(Rc::new),
         ));
-        running_state.open_window(platform_window, self.initial_url.as_url().clone());
+        let initial_url = self.initial_url.as_url().clone();
+        running_state.open_window(
+            platform_window,
+            TopLevelWebViewCreationRequest::WithUrl(initial_url),
+        );
 
         self.state = AppState::Running(running_state);
     }
 
+    #[servo::servo_tracing::instrument(level = "debug", skip_all)]
     fn create_platform_window(
         &self,
         url: Url,
@@ -139,10 +144,10 @@ impl App {
         );
 
         let Some(active_event_loop) = active_event_loop else {
-            return headless_window::Window::new(&self.servoshell_preferences);
+            return HeadlessWindow::new(&self.servoshell_preferences);
         };
 
-        headed_window::Window::new(
+        HeadedWindow::new(
             &self.servoshell_preferences,
             active_event_loop,
             self.event_loop_proxy
@@ -157,84 +162,12 @@ impl App {
             return false;
         };
 
-        state.foreach_window_and_interface_commands(|window, commands| {
-            self.handle_interface_commands_for_window(active_event_loop, state, window, commands);
-        });
-
-        if !state.spin_event_loop() {
-            self.state = AppState::ShuttingDown;
+        let create_platform_window = |url: Url| self.create_platform_window(url, active_event_loop);
+        if !state.spin_event_loop(Some(&create_platform_window)) {
+            self.state = AppState::Teardown(state.clone());
             return false;
         }
         true
-    }
-
-    /// Takes any events generated during `egui` updates and performs their actions.
-    fn handle_interface_commands_for_window(
-        &self,
-        active_event_loop: Option<&ActiveEventLoop>,
-        state: &Rc<RunningAppState>,
-        window: &ServoShellWindow,
-        commands: Vec<UserInterfaceCommand>,
-    ) {
-        for event in commands {
-            match event {
-                UserInterfaceCommand::Go(location) => {
-                    window.set_needs_update();
-                    let Some(url) = location_bar_input_to_url(
-                        &location.clone(),
-                        &state.servoshell_preferences.searchpage,
-                    ) else {
-                        warn!("failed to parse location");
-                        break;
-                    };
-                    if let Some(active_webview) = window.active_webview() {
-                        active_webview.load(url.into_url());
-                    }
-                },
-                UserInterfaceCommand::Back => {
-                    if let Some(active_webview) = window.active_webview() {
-                        active_webview.go_back(1);
-                    }
-                },
-                UserInterfaceCommand::Forward => {
-                    if let Some(active_webview) = window.active_webview() {
-                        active_webview.go_forward(1);
-                    }
-                },
-                UserInterfaceCommand::Reload => {
-                    window.set_needs_update();
-                    if let Some(active_webview) = window.active_webview() {
-                        active_webview.reload();
-                    }
-                },
-                UserInterfaceCommand::ReloadAll => {
-                    for window in state.windows().values() {
-                        window.set_needs_update();
-                        for (_, webview) in window.webviews() {
-                            webview.reload();
-                        }
-                    }
-                },
-                UserInterfaceCommand::NewWebView => {
-                    window.set_needs_update();
-                    let url = Url::parse("servo:newtab").expect("Should always be able to parse");
-                    window.create_and_activate_toplevel_webview(state.clone(), url);
-                },
-                UserInterfaceCommand::CloseWebView(id) => {
-                    window.set_needs_update();
-                    window.close_webview(id);
-                },
-                UserInterfaceCommand::NewWindow => {
-                    let url = Url::parse("servo:newtab").unwrap();
-                    let platform_window =
-                        self.create_platform_window(url.clone(), active_event_loop);
-                    state.open_window(platform_window, url);
-                },
-                UserInterfaceCommand::ToggleFavorite(_) | UserInterfaceCommand::ToggleFavoritesPanel => {
-                    // These commands are handled in the GUI layer, no action needed here
-                },
-            }
-        }
     }
 }
 
@@ -258,17 +191,27 @@ impl ApplicationHandler<AppEvent> for App {
         );
         self.t = now;
 
+        let AppState::Running(state) = &self.state else {
+            return;
+        };
+
+        if let Some(window) = state.window(ServoShellWindowId::from(u64::from(window_id))) &&
+            let Some(headed_window) = window.platform_window().as_headed_window()
         {
-            let AppState::Running(state) = &self.state else {
-                return;
-            };
-            let window_id: u64 = window_id.into();
-            if let Some(window) = state.window(window_id.into()) {
-                window.platform_window().handle_winit_window_event(
-                    state.clone(),
-                    &window,
-                    window_event,
-                );
+            headed_window.handle_winit_window_event(
+                state.clone(),
+                event_loop,
+                window,
+                window_event,
+            );
+        } else {
+            #[cfg(feature = "webxr")]
+            for window in state.windows().iter() {
+                if let Some(headed) = window.platform_window().as_headed_window() &&
+                    headed.handle_xr_window_event(window_id, &window_event)
+                {
+                    break;
+                }
             }
         }
 
@@ -280,16 +223,29 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, app_event: AppEvent) {
-        {
-            let AppState::Running(state) = &self.state else {
-                return;
-            };
-            if let Some(window_id) = app_event.window_id() {
-                let window_id: u64 = window_id.into();
-                if let Some(window) = state.window(window_id.into()) {
-                    window.platform_window().handle_winit_app_event(app_event);
+        let AppState::Running(state) = &self.state else {
+            return;
+        };
+
+        match app_event {
+            AppEvent::Waker => (),
+            AppEvent::Accessibility(ref event) => {
+                if let Some(window) =
+                    state.window(ServoShellWindowId::from(u64::from(event.window_id))) &&
+                    let Some(headed_window) = window.platform_window().as_headed_window()
+                {
+                    headed_window.handle_winit_app_event(state.clone(), app_event);
                 }
-            }
+            },
+            AppEvent::RequestRepaint(window_id) => {
+                if let Some(window) = state.window(window_id) {
+                    window.set_needs_repaint();
+                }
+            },
+            #[cfg(feature = "gamepad")]
+            AppEvent::Gamepad(event, gamepad_name, gamepad_index) => {
+                state.handle_gamepad_events(event, gamepad_name, gamepad_index);
+            },
         }
 
         if !self.pump_servo_event_loop(event_loop.into()) {
@@ -298,6 +254,15 @@ impl ApplicationHandler<AppEvent> for App {
 
         // Block until the window gets an event
         event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.preferences.network_http_disk_cache_enabled &&
+            let AppState::Teardown(state) = &self.state
+        {
+            state.servo.network_manager().store_http_cache_to_disk();
+        }
+        self.state = AppState::ShuttingDown;
     }
 }
 
@@ -309,10 +274,8 @@ fn load_userscripts(userscripts_directory: Option<&Path>) -> std::io::Result<Vec
             .collect::<Result<Vec<_>, _>>()?;
         files.sort_unstable();
         for file in files {
-            userscripts.push(UserScript {
-                script: std::fs::read_to_string(&file)?,
-                source_file: Some(file),
-            });
+            let script = std::fs::read_to_string(&file)?;
+            userscripts.push(UserScript::new(script, Some(file)));
         }
     }
     Ok(userscripts)

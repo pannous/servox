@@ -3,25 +3,26 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_media::streams::device_monitor::MediaDeviceKind as ServoMediaDeviceKind;
 
 use crate::conversions::Convert;
 use crate::dom::bindings::codegen::Bindings::MediaDeviceInfoBinding::{
     MediaDeviceInfoMethods, MediaDeviceKind,
 };
-use crate::dom::bindings::reflector::{Reflector, reflect_dom_object};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::globalscope::GlobalScope;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct MediaDeviceInfo {
     reflector_: Reflector,
-    device_id: DOMString,
+    device_id: TracedDOMString,
     kind: MediaDeviceKind,
-    label: DOMString,
-    group_id: DOMString,
+    label: TracedDOMString,
+    group_id: TracedDOMString,
 }
 
 impl MediaDeviceInfo {
@@ -33,27 +34,27 @@ impl MediaDeviceInfo {
     ) -> MediaDeviceInfo {
         MediaDeviceInfo {
             reflector_: Reflector::new(),
-            device_id: DOMString::from(device_id),
+            device_id: DOMString::from(device_id).traced(),
             kind,
-            label: DOMString::from(label),
-            group_id: DOMString::from(group_id),
+            label: DOMString::from(label).traced(),
+            group_id: DOMString::from(group_id).traced(),
         }
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         device_id: &str,
         kind: MediaDeviceKind,
         label: &str,
         group_id: &str,
-        can_gc: CanGc,
     ) -> DomRoot<MediaDeviceInfo> {
         reflect_dom_object(
+            cx,
             Box::new(MediaDeviceInfo::new_inherited(
                 device_id, kind, label, group_id,
             )),
             global,
-            can_gc,
         )
     }
 }
@@ -61,7 +62,7 @@ impl MediaDeviceInfo {
 impl MediaDeviceInfoMethods<crate::DomTypeHolder> for MediaDeviceInfo {
     /// <https://w3c.github.io/mediacapture-main/#dom-mediadeviceinfo-deviceid>
     fn DeviceId(&self) -> DOMString {
-        self.device_id.clone()
+        self.device_id.clone().root()
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediadeviceinfo-kind>
@@ -71,12 +72,12 @@ impl MediaDeviceInfoMethods<crate::DomTypeHolder> for MediaDeviceInfo {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediadeviceinfo-label>
     fn Label(&self) -> DOMString {
-        self.label.clone()
+        self.label.clone().root()
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediadeviceinfo-groupid>
     fn GroupId(&self) -> DOMString {
-        self.group_id.clone()
+        self.group_id.clone().root()
     }
 }
 

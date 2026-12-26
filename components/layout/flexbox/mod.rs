@@ -4,7 +4,7 @@
 
 use geom::{FlexAxis, MainStartCrossStart};
 use malloc_size_of_derive::MallocSizeOf;
-use script::layout_dom::ServoThreadSafeLayoutNode;
+use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use style::context::SharedStyleContext;
 use style::logical_geometry::WritingMode;
@@ -19,7 +19,7 @@ use crate::PropagatedBoxTreeData;
 use crate::cell::ArcRefCell;
 use crate::construct_modern::{ModernContainerBuilder, ModernItemKind};
 use crate::context::LayoutContext;
-use crate::dom::LayoutBox;
+use crate::dom::{LayoutBox, WeakLayoutBox};
 use crate::dom_traversal::{NodeAndStyleInfo, NonReplacedContents};
 use crate::formatting_contexts::IndependentFormattingContext;
 use crate::fragment_tree::BaseFragmentInfo;
@@ -48,28 +48,30 @@ pub(crate) struct FlexContainerConfig {
 
 impl FlexContainerConfig {
     fn new(container_style: &ComputedValues) -> FlexContainerConfig {
-        let flex_direction = container_style.clone_flex_direction();
+        let flex_direction = container_style.slow_clone_flex_direction();
         let flex_axis = FlexAxis::from(flex_direction);
         let flex_wrap = container_style.get_position().flex_wrap;
         let container_is_single_line = match flex_wrap {
-            FlexWrap::Nowrap => true,
-            FlexWrap::Wrap | FlexWrap::WrapReverse => false,
+            FlexWrap::NOWRAP => true,
+            FlexWrap::WRAP | FlexWrap::WRAP_REVERSE => false,
+            _ => unreachable!("FlexWrap::BALANCE should be disabled"),
         };
         let flex_direction_is_reversed = match flex_direction {
             FlexDirection::Row | FlexDirection::Column => false,
             FlexDirection::RowReverse | FlexDirection::ColumnReverse => true,
         };
         let flex_wrap_reverse = match flex_wrap {
-            FlexWrap::Nowrap | FlexWrap::Wrap => false,
-            FlexWrap::WrapReverse => true,
+            FlexWrap::NOWRAP | FlexWrap::WRAP => false,
+            FlexWrap::WRAP_REVERSE => true,
+            _ => unreachable!("FlexWrap::BALANCE should be disabled"),
         };
 
-        let align_content = container_style.clone_align_content();
-        let align_items = AlignItems(match container_style.clone_align_items().0 {
+        let align_content = container_style.slow_clone_align_content();
+        let align_items = AlignItems(match container_style.get_align_items().0 {
             AlignFlags::AUTO | AlignFlags::NORMAL => AlignFlags::STRETCH,
             align => align,
         });
-        let justify_content = container_style.clone_justify_content();
+        let justify_content = container_style.slow_clone_justify_content();
         let main_start_cross_start_sides_are =
             MainStartCrossStart::from(flex_direction, flex_wrap_reverse);
 
@@ -113,7 +115,7 @@ impl FlexContainer {
         let children = items
             .into_iter()
             .map(|item| {
-                let box_ = match item.kind {
+                let flex_item_box = match item.kind {
                     ModernItemKind::InFlow(independent_formatting_context) => ArcRefCell::new(
                         FlexLevelBox::FlexItem(FlexItemBox::new(independent_formatting_context)),
                     ),
@@ -131,11 +133,9 @@ impl FlexContainer {
                     },
                 };
 
-                if let Some(box_slot) = item.box_slot {
-                    box_slot.set(LayoutBox::FlexLevel(box_.clone()));
-                }
-
-                box_
+                item.box_slot
+                    .set(LayoutBox::FlexLevel(flex_item_box.clone()));
+                flex_item_box
             })
             .collect();
 
@@ -150,6 +150,13 @@ impl FlexContainer {
         self.config = FlexContainerConfig::new(new_style);
         self.style = new_style.clone();
     }
+
+    pub(crate) fn subtree_size(&self) -> usize {
+        self.children
+            .iter()
+            .map(|child| child.borrow().with_base(|base| base.subtree_size()))
+            .sum()
+    }
 }
 
 #[expect(clippy::large_enum_variant)]
@@ -163,7 +170,7 @@ impl FlexLevelBox {
     pub(crate) fn repair_style(
         &mut self,
         context: &SharedStyleContext,
-        node: &ServoThreadSafeLayoutNode,
+        node: &ServoLayoutNode,
         new_style: &ServoArc<ComputedValues>,
     ) {
         match self {
@@ -198,11 +205,23 @@ impl FlexLevelBox {
             },
         }
     }
+
+    pub(crate) fn attached_to_tree(&self, layout_box: WeakLayoutBox) {
+        match self {
+            Self::FlexItem(flex_item_box) => flex_item_box
+                .independent_formatting_context
+                .attached_to_tree(layout_box),
+            Self::OutOfFlowAbsolutelyPositionedBox(positioned_box) => positioned_box
+                .borrow_mut()
+                .context
+                .attached_to_tree(layout_box),
+        }
+    }
 }
 
 #[derive(MallocSizeOf)]
 pub(crate) struct FlexItemBox {
-    independent_formatting_context: IndependentFormattingContext,
+    pub(crate) independent_formatting_context: IndependentFormattingContext,
 }
 
 impl std::fmt::Debug for FlexItemBox {
@@ -218,7 +237,7 @@ impl FlexItemBox {
         }
     }
 
-    fn style(&self) -> &ServoArc<ComputedValues> {
+    pub(crate) fn style(&self) -> &ServoArc<ComputedValues> {
         self.independent_formatting_context.style()
     }
 

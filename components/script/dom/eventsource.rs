@@ -4,30 +4,38 @@
 
 use std::cell::Cell;
 use std::mem;
+use std::rc::Rc;
 use std::str::{Chars, FromStr};
 use std::time::Duration;
 
+use bytes::Bytes;
 use dom_struct::dom_struct;
+use encoding_rs::{Decoder, UTF_8};
 use headers::ContentType;
 use http::StatusCode;
 use http::header::{self, HeaderName, HeaderValue};
+use js::context::JSContext;
+use js::conversions::ToJSValConvertible;
 use js::jsval::UndefinedValue;
 use js::rust::HandleObject;
 use mime::{self, Mime};
+use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{CacheMode, CorsSettings, Destination, RequestBuilder, RequestId};
-use net_traits::{FetchMetadata, FilteredMetadata, NetworkError, ResourceFetchTiming};
-use script_bindings::conversions::SafeToJSValConvertible;
+use net_traits::{FetchMetadata, Metadata, NetworkError, ResourceFetchTiming};
+use pixels::CorsStatus;
+use script_bindings::cell::DomRefCell;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
 use servo_url::ServoUrl;
 use stylo_atoms::Atom;
 
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::EventSourceBinding::{
     EventSourceInit, EventSourceMethods,
 };
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object_with_proto};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::{GlobalCspReporting, Violation};
@@ -36,11 +44,10 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageevent::MessageEvent;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
-use crate::fetch::{FetchCanceller, create_a_potential_cors_request};
-use crate::network_listener::{self, FetchResponseListener, ResourceTimingListener};
-use crate::realms::enter_realm;
-use crate::script_runtime::CanGc;
-use crate::timers::OneshotTimerCallback;
+use crate::event_loop::timers::OneshotTimerCallback;
+use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
+use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::realms::enter_auto_realm;
 
 const DEFAULT_RECONNECTION_TIME: Duration = Duration::from_millis(5000);
 
@@ -57,24 +64,25 @@ enum ReadyState {
 
 #[derive(JSTraceable, MallocSizeOf)]
 struct DroppableEventSource {
-    canceller: DomRefCell<FetchCanceller>,
+    #[no_trace]
+    controller: DomRefCell<FetchController>,
 }
 
 impl DroppableEventSource {
-    pub(crate) fn new(canceller: DomRefCell<FetchCanceller>) -> Self {
-        DroppableEventSource { canceller }
+    pub(crate) fn new(controller: DomRefCell<FetchController>) -> Self {
+        DroppableEventSource { controller }
     }
 
     pub(crate) fn cancel(&self) {
-        self.canceller.borrow_mut().cancel();
+        self.controller.borrow_mut().abort();
     }
 
-    pub(crate) fn set_canceller(&self, data: FetchCanceller) {
-        *self.canceller.borrow_mut() = data;
+    pub(crate) fn set_controller(&self, controller: FetchController) {
+        *self.controller.borrow_mut() = controller;
     }
 }
 
-// https://html.spec.whatwg.org/multipage/#garbage-collection-2
+/// <https://html.spec.whatwg.org/multipage/#garbage-collection-2>
 impl Drop for DroppableEventSource {
     fn drop(&mut self) {
         // If an EventSource object is garbage collected while its connection is still open,
@@ -90,7 +98,7 @@ pub(crate) struct EventSource {
     url: ServoUrl,
     #[no_trace]
     request: DomRefCell<Option<RequestBuilder>>,
-    last_event_id: DomRefCell<DOMString>,
+    last_event_id: DomRefCell<TracedDOMString>,
     reconnection_time: Cell<Duration>,
     generation_id: Cell<GenerationId>,
 
@@ -107,9 +115,9 @@ enum ParserState {
     Eol,
 }
 
-#[derive(Clone, MallocSizeOf)]
+#[derive(MallocSizeOf)]
 struct EventSourceContext {
-    incomplete_utf8: Option<utf8::Incomplete>,
+    decoder: Decoder,
     event_source: Trusted<EventSource>,
     gen_id: GenerationId,
     parser_state: ParserState,
@@ -119,6 +127,23 @@ struct EventSourceContext {
     event_type: String,
     data: String,
     last_event_id: String,
+}
+
+impl Clone for EventSourceContext {
+    fn clone(&self) -> Self {
+        EventSourceContext {
+            decoder: UTF_8.new_decoder_with_bom_removal(),
+            event_source: self.event_source.clone(),
+            gen_id: self.gen_id,
+            parser_state: self.parser_state.clone(),
+            field: self.field.clone(),
+            value: self.value.clone(),
+            origin: self.origin.clone(),
+            event_type: self.event_type.clone(),
+            data: self.data.clone(),
+            last_event_id: self.last_event_id.clone(),
+        }
+    }
 }
 
 impl EventSourceContext {
@@ -131,11 +156,11 @@ impl EventSourceContext {
         let global = event_source.global();
         let event_source = self.event_source.clone();
         global.task_manager().remote_event_task_source().queue(
-            task!(announce_the_event_source_connection: move || {
+            task!(announce_the_event_source_connection: move |cx| {
                 let event_source = event_source.root();
                 if event_source.ready_state.get() != ReadyState::Closed {
                     event_source.ready_state.set(ReadyState::Open);
-                    event_source.upcast::<EventTarget>().fire_event(atom!("open"), CanGc::note());
+                    event_source.upcast::<EventTarget>().fire_event(cx, atom!("open"));
                 }
             }),
         );
@@ -160,9 +185,20 @@ impl EventSourceContext {
 
         let trusted_event_source = self.event_source.clone();
         let global = event_source.global();
-        let event_source_context = self.clone();
+        let event_source_context = EventSourceContext {
+            decoder: UTF_8.new_decoder_with_bom_removal(),
+            event_source: self.event_source.clone(),
+            gen_id: self.gen_id,
+            parser_state: ParserState::Eol,
+            field: String::new(),
+            value: String::new(),
+            origin: self.origin.clone(),
+            event_type: String::new(),
+            data: String::new(),
+            last_event_id: String::from(event_source.last_event_id.borrow().clone()),
+        };
         global.task_manager().remote_event_task_source().queue(
-            task!(reestablish_the_event_source_onnection: move || {
+            task!(reestablish_the_event_source_onnection: move |cx| {
                 let event_source = trusted_event_source.root();
 
                 // Step 1.1.
@@ -174,7 +210,7 @@ impl EventSourceContext {
                 event_source.ready_state.set(ReadyState::Connecting);
 
                 // Step 1.3.
-                event_source.upcast::<EventTarget>().fire_event(atom!("error"), CanGc::note());
+                event_source.upcast::<EventTarget>().fire_event(cx, atom!("error"));
 
                 // Step 2.
                 let duration = event_source.reconnection_time.get();
@@ -221,10 +257,11 @@ impl EventSourceContext {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dispatchMessage>
-    fn dispatch_event(&mut self, can_gc: CanGc) {
+    fn dispatch_event(&mut self, cx: &mut JSContext) {
         let event_source = self.event_source.root();
         // Step 1
-        *event_source.last_event_id.borrow_mut() = DOMString::from(self.last_event_id.clone());
+        *event_source.last_event_id.safe_borrow_mut(cx.no_gc()) =
+            DOMString::from(self.last_event_id.clone()).traced();
         // Step 2
         if self.data.is_empty() {
             self.data.clear();
@@ -232,10 +269,10 @@ impl EventSourceContext {
             return;
         }
         // Step 3
-        if let Some(last) = self.data.pop() {
-            if last != '\n' {
-                self.data.push(last);
-            }
+        if let Some(last) = self.data.pop() &&
+            last != '\n'
+        {
+            self.data.push(last);
         }
         // Step 6
         let type_ = if !self.event_type.is_empty() {
@@ -245,11 +282,12 @@ impl EventSourceContext {
         };
         // Steps 4-5
         let event = {
-            let _ac = enter_realm(&*event_source);
-            rooted!(in(*GlobalScope::get_cx()) let mut data = UndefinedValue());
-            self.data
-                .safe_to_jsval(GlobalScope::get_cx(), data.handle_mut(), can_gc);
+            let mut realm = enter_auto_realm(cx, &*event_source);
+            let cx = &mut realm.current_realm();
+            rooted!(&in(cx) let mut data = UndefinedValue());
+            self.data.to_jsval(cx, data.handle_mut());
             MessageEvent::new(
+                cx,
                 &event_source.global(),
                 type_,
                 false,
@@ -257,9 +295,8 @@ impl EventSourceContext {
                 data.handle(),
                 DOMString::from(self.origin.clone()),
                 None,
-                event_source.last_event_id.borrow().clone(),
+                event_source.last_event_id.borrow().clone().root(),
                 Vec::with_capacity(0),
-                can_gc,
             )
         };
         // Step 7
@@ -271,17 +308,17 @@ impl EventSourceContext {
         let event_source = self.event_source.clone();
         let event = Trusted::new(&*event);
         global.task_manager().remote_event_task_source().queue(
-            task!(dispatch_the_event_source_event: move || {
+            task!(dispatch_the_event_source_event: move |cx| {
                 let event_source = event_source.root();
                 if event_source.ready_state.get() != ReadyState::Closed {
-                    event.root().upcast::<Event>().fire(event_source.upcast(), CanGc::note());
+                    event.root().upcast::<Event>().fire(cx, event_source.upcast());
                 }
             }),
         );
     }
 
     /// <https://html.spec.whatwg.org/multipage/#event-stream-interpretation>
-    fn parse(&mut self, stream: Chars, can_gc: CanGc) {
+    fn parse(&mut self, cx: &mut JSContext, stream: Chars) {
         let mut stream = stream.peekable();
 
         while let Some(ch) = stream.next() {
@@ -318,12 +355,12 @@ impl EventSourceContext {
                     self.process_field();
                 },
 
-                ('\n', &ParserState::Eol) => self.dispatch_event(can_gc),
+                ('\n', &ParserState::Eol) => self.dispatch_event(cx),
                 ('\r', &ParserState::Eol) => {
                     if let Some(&'\n') = stream.peek() {
                         continue;
                     }
-                    self.dispatch_event(can_gc);
+                    self.dispatch_event(cx);
                 },
 
                 ('\n', &ParserState::Comment) => self.parser_state = ParserState::Eol,
@@ -351,90 +388,88 @@ impl FetchResponseListener for EventSourceContext {
         self.event_source.root().generation_id.get() == self.gen_id
     }
 
-    fn process_request_body(&mut self, _: RequestId) {
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {
         // TODO
     }
 
-    fn process_request_eof(&mut self, _: RequestId) {
-        // TODO
-    }
-
-    fn process_response(&mut self, _: RequestId, metadata: Result<FetchMetadata, NetworkError>) {
+    fn process_response(
+        &mut self,
+        _: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        metadata: Result<FetchMetadata, NetworkError>,
+    ) {
         match metadata {
-            Ok(fm) => {
-                let meta = match fm {
-                    FetchMetadata::Unfiltered(m) => m,
-                    FetchMetadata::Filtered { unsafe_, filtered } => match filtered {
-                        FilteredMetadata::Opaque | FilteredMetadata::OpaqueRedirect(_) => {
-                            return self.fail_the_connection();
-                        },
-                        _ => unsafe_,
-                    },
-                };
-                // Step 15.3 if res's status is not 200, or if res's `Content-Type` is not
-                // `text/event-stream`, then fail the connection.
-                if meta.status.code() != StatusCode::OK {
+            Ok(fetch_metadata) => {
+                if fetch_metadata.cors_status() == CorsStatus::Unsafe {
                     return self.fail_the_connection();
                 }
-                let mime = match meta.content_type {
+                let metadata: Metadata = fetch_metadata.into();
+                // Step 15.3 if res's status is not 200, or if res's `Content-Type` is not
+                // `text/event-stream`, then fail the connection.
+                if metadata.status.code() != StatusCode::OK {
+                    return self.fail_the_connection();
+                }
+                let mime = match metadata.content_type {
                     None => return self.fail_the_connection(),
                     Some(ct) => <ContentType as Into<Mime>>::into(ct.into_inner()),
                 };
                 if (mime.type_(), mime.subtype()) != (mime::TEXT, mime::EVENT_STREAM) {
                     return self.fail_the_connection();
                 }
-                self.origin = meta.final_url.origin().ascii_serialization();
+                self.origin = metadata
+                    .final_url
+                    .origin()
+                    .ascii_serialization()
+                    .into_owned();
                 // Step 15.4 announce the connection and interpret res's body line by line.
                 self.announce_the_connection();
             },
-            Err(_) => {
+            Err(error) => {
                 // Step 15.2 if res is a network error, then reestablish the connection, unless
                 // the user agent knows that to be futile, in which case the user agent may
                 // fail the connection.
-
-                // WPT tests consider a non-http(s) scheme to be futile.
-                match self.event_source.root().url.scheme() {
-                    "http" | "https" => self.reestablish_the_connection(),
-                    _ => self.fail_the_connection(),
+                if error.is_permanent_failure() {
+                    self.fail_the_connection()
+                } else {
+                    self.reestablish_the_connection()
                 }
             },
         }
     }
 
-    fn process_response_chunk(&mut self, _: RequestId, chunk: Vec<u8>) {
-        let mut input = &*chunk;
-        if let Some(mut incomplete) = self.incomplete_utf8.take() {
-            match incomplete.try_complete(input) {
-                None => return,
-                Some((result, remaining_input)) => {
-                    self.parse(result.unwrap_or("\u{FFFD}").chars(), CanGc::note());
-                    input = remaining_input;
-                },
-            }
-        }
+    fn process_response_chunk(
+        &mut self,
+        cx: &mut JSContext,
+        _: &GlobalScope,
+        _: RequestId,
+        chunk: Bytes,
+    ) {
+        let mut output = String::with_capacity(chunk.len());
+        let mut input = &chunk[..];
 
-        while !input.is_empty() {
-            match utf8::decode(input) {
-                Ok(s) => {
-                    self.parse(s.chars(), CanGc::note());
+        loop {
+            if input.is_empty() {
+                return;
+            }
+            let (result, bytes_read) =
+                self.decoder
+                    .decode_to_string_without_replacement(input, &mut output, false);
+            match result {
+                encoding_rs::DecoderResult::InputEmpty => {
+                    self.parse(cx, output.chars());
                     return;
                 },
-                Err(utf8::DecodeError::Invalid {
-                    valid_prefix,
-                    remaining_input,
-                    ..
-                }) => {
-                    self.parse(valid_prefix.chars(), CanGc::note());
-                    self.parse("\u{FFFD}".chars(), CanGc::note());
-                    input = remaining_input;
+                encoding_rs::DecoderResult::Malformed(_, _) => {
+                    self.parse(cx, output.chars());
+                    self.parse(cx, "\u{FFFD}".chars());
+                    output.clear();
+                    input = &input[bytes_read..];
                 },
-                Err(utf8::DecodeError::Incomplete {
-                    valid_prefix,
-                    incomplete_suffix,
-                }) => {
-                    self.parse(valid_prefix.chars(), CanGc::note());
-                    self.incomplete_utf8 = Some(incomplete_suffix);
-                    return;
+                encoding_rs::DecoderResult::OutputFull => {
+                    self.parse(cx, output.chars());
+                    output.clear();
+                    input = &input[bytes_read..];
                 },
             }
         }
@@ -442,31 +477,43 @@ impl FetchResponseListener for EventSourceContext {
 
     fn process_response_eof(
         mut self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
         _: RequestId,
-        response: Result<ResourceFetchTiming, NetworkError>,
+        response: Result<(), NetworkError>,
+        timing: ResourceFetchTiming,
     ) {
-        if self.incomplete_utf8.take().is_some() {
-            self.parse("\u{FFFD}".chars(), CanGc::note());
+        let mut output = String::new();
+        let (result, _) = self
+            .decoder
+            .decode_to_string_without_replacement(&[], &mut output, true);
+        if !output.is_empty() {
+            self.parse(cx, "\u{FFFD}".chars());
         }
-        if let Ok(response) = response {
+        if matches!(result, encoding_rs::DecoderResult::Malformed(_, _)) {
+            self.parse(cx, "\u{FFFD}".chars());
+        }
+        if response.is_ok() {
             self.reestablish_the_connection();
-            network_listener::submit_timing(&self, &response, CanGc::note());
         }
+
+        network_listener::submit_timing(cx, global, &self, &response, &timing);
     }
 
-    fn process_csp_violations(&mut self, _request_id: RequestId, violations: Vec<Violation>) {
-        let global = &self.resource_timing_global();
-        global.report_csp_violations(violations, None, None);
+    fn process_csp_violations(
+        &mut self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        _request_id: RequestId,
+        violations: Vec<Violation>,
+    ) {
+        global.report_csp_violations(cx, violations, None, None);
     }
 }
 
 impl ResourceTimingListener for EventSourceContext {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
         (InitiatorType::Other, self.event_source.root().url().clone())
-    }
-
-    fn resource_timing_global(&self) -> DomRoot<GlobalScope> {
-        self.event_source.root().global()
     }
 }
 
@@ -476,7 +523,7 @@ impl EventSource {
             eventtarget: EventTarget::new_inherited(),
             url,
             request: DomRefCell::new(None),
-            last_event_id: DomRefCell::new(DOMString::from("")),
+            last_event_id: DomRefCell::new(DOMString::new().traced()),
             reconnection_time: Cell::new(DEFAULT_RECONNECTION_TIME),
             generation_id: Cell::new(GenerationId(0)),
 
@@ -487,21 +534,21 @@ impl EventSource {
     }
 
     fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
         url: ServoUrl,
         with_credentials: bool,
-        can_gc: CanGc,
     ) -> DomRoot<EventSource> {
-        reflect_dom_object_with_proto(
-            Box::new(EventSource::new_inherited(url, with_credentials)),
+        reflect_weak_referenceable_dom_object_with_proto(
+            cx,
+            Rc::new(EventSource::new_inherited(url, with_credentials)),
             global,
             proto,
-            can_gc,
         )
     }
 
-    // https://html.spec.whatwg.org/multipage/#sse-processing-model:fail-the-connection-3
+    /// <https://html.spec.whatwg.org/multipage/#sse-processing-model:fail-the-connection-3>
     pub(crate) fn cancel(&self) {
         self.droppable.cancel();
         self.fail_the_connection();
@@ -512,11 +559,11 @@ impl EventSource {
         let global = self.global();
         let event_source = Trusted::new(self);
         global.task_manager().remote_event_task_source().queue(
-            task!(fail_the_event_source_connection: move || {
+            task!(fail_the_event_source_connection: move |cx| {
                 let event_source = event_source.root();
                 if event_source.ready_state.get() != ReadyState::Closed {
                     event_source.ready_state.set(ReadyState::Closed);
-                    event_source.upcast::<EventTarget>().fire_event(atom!("error"), CanGc::note());
+                    event_source.upcast::<EventTarget>().fire_event(cx, atom!("error"));
                 }
             }),
         );
@@ -534,29 +581,28 @@ impl EventSource {
 impl EventSourceMethods<crate::DomTypeHolder> for EventSource {
     /// <https://html.spec.whatwg.org/multipage/#dom-eventsource>
     fn Constructor(
+        cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
-        can_gc: CanGc,
         url: DOMString,
         event_source_init: &EventSourceInit,
     ) -> Fallible<DomRoot<EventSource>> {
-        // TODO: Step 2 relevant settings object
-        // Step 3 Let urlRecord be the result of encoding-parsing a URL given url,
-        // relative to settings.
-        let base_url = global.api_base_url();
-        let url_record = match base_url.join(&url.str()) {
+        // Step 2. Let settings be the relevant settings object for the `EventSource` constructor.
+        // Bindings pass that environment as `global`.
+        // Step 3. Let urlRecord be the result of encoding-parsing a URL given url, relative to settings.
+        let url_record = match global.encoding_parse_a_url(&url.str()) {
             Ok(u) => u,
             // Step 4 If urlRecord is failure, then throw a "SyntaxError" DOMException.
             Err(_) => return Err(Error::Syntax(None)),
         };
         // Step 1 Let ev be a new EventSource object.
         let event_source = EventSource::new(
+            cx,
             global,
             proto,
             // Step 5 Set ev's url to urlRecord.
             url_record.clone(),
             event_source_init.withCredentials,
-            can_gc,
         );
         global.track_event_source(&event_source);
         let cors_attribute_state = if event_source_init.withCredentials {
@@ -570,7 +616,8 @@ impl EventSourceMethods<crate::DomTypeHolder> for EventSource {
         };
         // Step 8 Let request be the result of creating a potential-CORS request
         // given urlRecord, the empty string, and corsAttributeState.
-        // TODO: Step 9 set request's client settings
+        // Step 9. Set request's client to the environment settings object and other state;
+        // `with_global_scope` supplies client, origin, policy container, etc.
         let mut request = create_a_potential_cors_request(
             global.webview_id(),
             url_record,
@@ -578,12 +625,8 @@ impl EventSourceMethods<crate::DomTypeHolder> for EventSource {
             Some(cors_attribute_state),
             Some(true),
             global.get_referrer(),
-            global.insecure_requests_policy(),
-            global.has_trustworthy_ancestor_or_current_origin(),
-            global.policy_container(),
         )
-        .origin(global.origin().immutable().clone())
-        .pipeline_id(Some(global.pipeline_id()));
+        .with_global_scope(global);
 
         // Step 10 User agents may set (`Accept`, `text/event-stream`) in request's header list.
         // TODO(eijebong): Replace once typed headers allow it
@@ -594,17 +637,18 @@ impl EventSourceMethods<crate::DomTypeHolder> for EventSource {
         // Step 11 Set request's cache mode to "no-store".
         request.cache_mode = CacheMode::NoStore;
         // Step 13 Set ev's request to request.
-        *event_source.request.borrow_mut() = Some(request.clone());
+        *event_source.request.safe_borrow_mut(cx.no_gc()) = Some(request.clone());
         // Step 14 Let processEventSourceEndOfBody given response res be the following step:
         // if res is not a network error, then reestablish the connection.
 
-        event_source.droppable.set_canceller(FetchCanceller::new(
+        event_source.droppable.set_controller(FetchController::new(
             request.id,
+            false,
             global.core_resource_thread(),
         ));
 
         let context = EventSourceContext {
-            incomplete_utf8: None,
+            decoder: UTF_8.new_decoder_with_bom_removal(),
             event_source: Trusted::new(&event_source),
             gen_id: event_source.generation_id.get(),
             parser_state: ParserState::Eol,
@@ -682,13 +726,14 @@ impl EventSourceTimeoutCallback {
         // Step 5.3: If the EventSource object's last event ID string is not the empty string, then:
         //  - Let lastEventIDValue be the EventSource object's last event ID string, encoded as UTF-8.
         //  - Set (`Last-Event-ID`, lastEventIDValue) in request's header list.
-        if !event_source.last_event_id.borrow().is_empty() {
-            // TODO(eijebong): Change this once typed header support custom values
-            request.headers.insert(
-                HeaderName::from_static("last-event-id"),
+        if !event_source.last_event_id.borrow().is_empty() &&
+            let Ok(header_value) =
                 HeaderValue::from_str(&String::from(event_source.last_event_id.borrow().clone()))
-                    .unwrap(),
-            );
+        {
+            // TODO(eijebong): Change this once typed header support custom values
+            request
+                .headers
+                .insert(HeaderName::from_static("last-event-id"), header_value);
         }
 
         // Step 5.4: Fetch request and process the response obtained in this fashion, if

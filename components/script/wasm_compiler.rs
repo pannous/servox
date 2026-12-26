@@ -47,7 +47,7 @@ fn get_cache() -> &'static RwLock<HashMap<u64, Vec<u8>>> {
 ///
 /// # Returns
 /// JavaScript code that loads the WASM module and exports its functions
-pub fn compile_wat_to_js(source: &str, filename: &str, callback: Option<&str>) -> Result<String, CompileError> {
+pub fn compile_wat_to_js(source: &[u8], filename: &str, callback: Option<&str>) -> Result<String, CompileError> {
     log::info!("WASM: Compiling {} ({} bytes)", filename, source.len());
 
     // Check cache first
@@ -81,6 +81,9 @@ pub fn compile_wat_to_js(source: &str, filename: &str, callback: Option<&str>) -
         }
     };
 
+
+    // Binary modules have no source text to read names from
+    let source = str::from_utf8(source).unwrap_or_default();
 
     // Try to get field names from compiled WASM binary's name section first
     let mut field_names_json = parse_name_section(&wasm_binary);
@@ -709,17 +712,11 @@ fn transform_string_literal_to_data(line: &str, counter: &mut usize) -> (String,
 }
 
 /// Internal compilation function using wat crate
-fn compile_wat_internal(source: &str, filename: &str) -> Result<Vec<u8>, CompileError> {
-    // Check if input is already binary WASM (starts with magic number \0asm)
-    let source_bytes = source.as_bytes();
-    let mut wasm_binary = if source_bytes.len() >= 4 && &source_bytes[0..4] == b"\0asm" {
-        log::info!("WASM: Input is already binary WASM, using directly");
-        // Already compiled, use the bytes
-        source_bytes.to_vec()
-    } else {
-        // Parse as WAT text format (no transformation, stay WAT-conformant)
-        wat::parse_str(source).map_err(|e| CompileError::ParseError(format!("in {}: {}", filename, e)))?
-    };
+fn compile_wat_internal(source: &[u8], filename: &str) -> Result<Vec<u8>, CompileError> {
+    // Accepts both the text format and binaries (which are passed through)
+    let mut wasm_binary = wat::parse_bytes(source)
+        .map_err(|e| CompileError::ParseError(format!("in {}: {}", filename, e)))?
+        .into_owned();
 
     // Inject datacount section if missing (required for array.new_data instruction)
     // wasm-tools 1.243.0 doesn't generate this section automatically, but SpiderMonkey requires it
@@ -879,7 +876,7 @@ fn inject_gc_accessors(wasm_binary: &[u8]) -> Result<Vec<u8>, CompileError> {
 }
 
 /// Calculate hash for caching
-fn calculate_hash(source: &str) -> u64 {
+fn calculate_hash(source: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     source.hash(&mut hasher);
     hasher.finish()

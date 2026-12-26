@@ -2,13 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use canvas_traits::webgl::WebGLError::*;
-use canvas_traits::webgl::{TexDataType, TexFormat};
 use js::jsapi::Type;
 use js::typedarray::ArrayBufferView;
+use servo_canvas_traits::webgl::WebGLError::*;
+use servo_canvas_traits::webgl::{TexDataType, TexFormat};
 
 use super::WebGLValidator;
-use super::tex_image_2d::TexImageValidationError;
+use super::tex_image_2d::{TexImageValidationError, bound_texture, validate_internal_format};
 use super::types::TexImageTarget;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
@@ -49,63 +49,45 @@ impl WebGLValidator for CommonTexImage3DValidator<'_> {
             },
         };
 
-        let texture = self
-            .context
-            .textures()
-            .active_texture_for_image_target(target);
-        let limits = self.context.limits();
+        let texture = bound_texture(self.context, target)?;
+        let internal_format = validate_internal_format(self.context, self.internal_format)?;
 
-        let max_size = limits.max_3d_tex_size;
-
-        //  If an attempt is made to call this function with no WebGLTexture
-        //  bound, an INVALID_OPERATION error is generated.
-        let texture = match texture {
-            Some(texture) => texture,
-            None => {
-                self.context.webgl_error(InvalidOperation);
-                return Err(TexImageValidationError::TextureTargetNotBound(self.target));
-            },
-        };
-
-        // GL_INVALID_ENUM is generated if internal_format is not an accepted
-        // format.
-        let internal_format = match TexFormat::from_gl_constant(self.internal_format) {
-            Some(format)
-                if format.required_webgl_version() <= self.context.webgl_version() &&
-                    format.usable_as_internal() =>
-            {
-                format
-            },
-            _ => {
-                self.context.webgl_error(InvalidEnum);
-                return Err(TexImageValidationError::InvalidTextureFormat);
-            },
-        };
-
-        // GL_INVALID_VALUE is generated if width, height, or depth is less than 0 or greater than
-        // GL_MAX_3D_TEXTURE_SIZE.
+        // GL_INVALID_VALUE is generated if width, height, depth or level is less than 0.
         if self.width < 0 || self.height < 0 || self.depth < 0 {
             self.context.webgl_error(InvalidValue);
             return Err(TexImageValidationError::NegativeDimension);
+        }
+        if self.level < 0 {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::NegativeLevel);
         }
         let width = self.width as u32;
         let height = self.height as u32;
         let depth = self.depth as u32;
         let level = self.level as u32;
-        if width > max_size || height > max_size || level > max_size {
-            self.context.webgl_error(InvalidValue);
-            return Err(TexImageValidationError::TextureTooBig);
-        }
 
-        // GL_INVALID_VALUE may be generated if level is greater than log2(max),
-        // where max is the returned value of GL_MAX_3D_TEXTURE_SIZE.
-        if self.level < 0 {
-            self.context.webgl_error(InvalidValue);
-            return Err(TexImageValidationError::NegativeLevel);
-        }
+        // A 2D array takes its width and height limit from GL_MAX_TEXTURE_SIZE and its
+        // layer count from GL_MAX_ARRAY_TEXTURE_LAYERS (OpenGL ES 3.0.6 section 3.8.3).
+        let limits = self.context.limits();
+        let (max_size, max_layers) = match target {
+            TexImageTarget::Texture2DArray => {
+                (limits.max_tex_size, Some(limits.max_array_texture_layers))
+            },
+            _ => (limits.max_3d_tex_size, None),
+        };
+
+        // GL_INVALID_VALUE may be generated if level is greater than log2(max_size).
         if level > max_size.ilog2() {
             self.context.webgl_error(InvalidValue);
             return Err(TexImageValidationError::LevelTooHigh);
+        }
+
+        // The size limit halves at each level; the layer limit holds at every level.
+        let max_size_for_level = max_size >> level;
+        let max_depth = max_layers.unwrap_or(max_size_for_level);
+        if width > max_size_for_level || height > max_size_for_level || depth > max_depth {
+            self.context.webgl_error(InvalidValue);
+            return Err(TexImageValidationError::TextureTooBig);
         }
 
         // GL_INVALID_VALUE is generated if border is not 0 or 1.
@@ -128,7 +110,7 @@ impl WebGLValidator for CommonTexImage3DValidator<'_> {
 }
 
 impl<'a> CommonTexImage3DValidator<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         context: &'a WebGLRenderingContext,
         target: u32,
@@ -161,7 +143,7 @@ pub(crate) struct TexImage3DValidator<'a> {
 
 impl<'a> TexImage3DValidator<'a> {
     /// TODO: Move data validation logic here.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         context: &'a WebGLRenderingContext,
         target: u32,
@@ -229,10 +211,9 @@ impl WebGLValidator for TexImage3DValidator<'_> {
 
         // GL_INVALID_ENUM is generated if format is not an accepted format constant.
         // Format constants other than GL_STENCIL_INDEX and GL_DEPTH_COMPONENT are accepted.
-        let data_type = match TexDataType::from_gl_constant(self.data_type) {
-            Some(data_type) if data_type.required_webgl_version() <= context.webgl_version() => {
-                data_type
-            },
+        let version = context.webgl_version();
+        let data_type = match TexDataType::from_webgl_constant(self.data_type, version) {
+            Some(data_type) if data_type.required_webgl_version() <= version => data_type,
             _ => {
                 context.webgl_error(InvalidEnum);
                 return Err(TexImageValidationError::InvalidDataType);

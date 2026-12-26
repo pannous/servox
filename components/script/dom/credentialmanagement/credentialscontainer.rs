@@ -1,23 +1,22 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
-use std::rc::Rc;
-
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use js::realm::CurrentRealm;
 use script_bindings::codegen::GenericBindings::CredentialsContainerBinding::{
     CredentialCreationOptions, CredentialRequestOptions,
 };
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::error::{Error, Fallible};
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::dom::bindings::codegen::Bindings::CredentialsContainerBinding::CredentialsContainerMethods;
 use crate::dom::bindings::codegen::DomTypeHolder::DomTypeHolder;
-use crate::dom::bindings::reflector::{DomGlobal, Reflector, reflect_dom_object};
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::credentialmanagement::credential::Credential;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::promise::Promise;
-use crate::script_runtime::CanGc;
+use crate::dom::promise::{Promise, RootedPromise};
 
 #[dom_struct]
 pub(crate) struct CredentialsContainer {
@@ -31,87 +30,112 @@ impl CredentialsContainer {
         }
     }
 
-    pub(crate) fn new(global: &GlobalScope, can_gc: CanGc) -> DomRoot<CredentialsContainer> {
-        reflect_dom_object(
-            Box::new(CredentialsContainer::new_inherited()),
-            global,
-            can_gc,
-        )
+    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<CredentialsContainer> {
+        reflect_dom_object(cx, Box::new(CredentialsContainer::new_inherited()), global)
     }
 
     /// <https://www.w3.org/TR/credential-management-1/#abstract-opdef-request-a-credential>
     fn request_credential(
         &self,
+        cx: &mut CurrentRealm,
         options: &CredentialRequestOptions<DomTypeHolder>,
-    ) -> Fallible<Rc<Promise>> {
+    ) -> Fallible<RootedPromise> {
         // Step 1. Let settings be the current settings object.
-        let global = self.global();
+        let global = GlobalScope::from_current_realm(cx);
         // Step 2. Assert: settings is a secure context.
         assert!(global.is_secure_context());
         // Step 3. Let document be settings’s relevant global object's associated Document.
         let document = global.as_window().Document();
+
+        let promise = Promise::new_in_realm(cx);
         // Step 4. If document is not fully active, then return a promise rejected with an "InvalidStateError" DOMException.
         if !document.is_fully_active() {
-            return Err(Error::InvalidState(None));
+            promise.reject_error(cx, Error::InvalidState(None));
+            return Ok(promise);
         }
         // Step 5. If options.signal is aborted, then return a promise rejected with options.signal’s abort reason.
         if options.signal.as_ref().is_some_and(|s| s.aborted()) {
-            return Err(Error::Abort(None));
+            promise.reject_error(cx, Error::Abort(None));
+            return Ok(promise);
         }
-        Err(Error::NotSupported(None))
+        promise.reject_error(cx, Error::NotSupported(None));
+        Ok(promise)
     }
 
     /// <https://www.w3.org/TR/credential-management-1/#abstract-opdef-store-a-credential>
-    fn store_credential(&self, _credential: &Credential) -> Fallible<Rc<Promise>> {
+    fn store_credential(
+        &self,
+        cx: &mut CurrentRealm,
+        _credential: &Credential,
+    ) -> Fallible<RootedPromise> {
         // Step 1. Let settings be the current settings object.
-        let global = self.global();
+        let global = GlobalScope::from_current_realm(cx);
         // Step 2. Assert: settings is a secure context.
         assert!(global.is_secure_context());
+
+        let promise = Promise::new_in_realm(cx);
         // Step 3. If settings’s relevant global object's associated Document is not fully active, then return a promise rejected with an "InvalidStateError" DOMException.
         if !global.as_window().Document().is_fully_active() {
-            return Err(Error::InvalidState(None));
+            promise.reject_error(cx, Error::InvalidState(None));
+            return Ok(promise);
         }
-        Err(Error::NotSupported(None))
+        promise.reject_error(cx, Error::NotSupported(None));
+        Ok(promise)
     }
 
     /// <https://www.w3.org/TR/credential-management-1/#abstract-opdef-create-a-credential>
     fn create_credential(
         &self,
+        cx: &mut CurrentRealm,
         _options: &CredentialCreationOptions<DomTypeHolder>,
-    ) -> Fallible<Rc<Promise>> {
+    ) -> Fallible<RootedPromise> {
         // Step 1. Let settings be the current settings object.
-        let global = self.global();
+        let global = GlobalScope::from_current_realm(cx);
         // Step 2. Assert: settings is a secure context.
         assert!(global.is_secure_context());
         // Step 3. Let global be settings’ global object.
         // Step 4. Let document be the relevant global object’s associated Document.
         let document = global.as_window().Document();
+
+        let promise = Promise::new_in_realm(cx);
         // Step 5. If document is not fully active, then return a promise rejected with an "InvalidStateError" DOMException.
         if !document.is_fully_active() {
-            return Err(Error::InvalidState(None));
+            promise.reject_error(cx, Error::InvalidState(None));
+            return Ok(promise);
         }
-        Err(Error::NotSupported(None))
+        promise.reject_error(cx, Error::NotSupported(None));
+        Ok(promise)
     }
 }
 
 impl CredentialsContainerMethods<DomTypeHolder> for CredentialsContainer {
     /// <https://www.w3.org/TR/credential-management-1/#dom-credentialscontainer-get>
-    fn Get(&self, options: &CredentialRequestOptions<DomTypeHolder>) -> Fallible<Rc<Promise>> {
-        self.request_credential(options)
+    fn Get(
+        &self,
+        cx: &mut CurrentRealm,
+        options: &CredentialRequestOptions<DomTypeHolder>,
+    ) -> Fallible<RootedPromise> {
+        self.request_credential(cx, options)
     }
 
     /// <https://www.w3.org/TR/credential-management-1/#dom-credentialscontainer-store>
-    fn Store(&self, credential: &Credential) -> Fallible<Rc<Promise>> {
-        self.store_credential(credential)
+    fn Store(&self, cx: &mut CurrentRealm, credential: &Credential) -> Fallible<RootedPromise> {
+        self.store_credential(cx, credential)
     }
 
     /// <https://www.w3.org/TR/credential-management-1/#dom-credentialscontainer-create>
-    fn Create(&self, options: &CredentialCreationOptions<DomTypeHolder>) -> Fallible<Rc<Promise>> {
-        self.create_credential(options)
+    fn Create(
+        &self,
+        cx: &mut CurrentRealm,
+        options: &CredentialCreationOptions<DomTypeHolder>,
+    ) -> Fallible<RootedPromise> {
+        self.create_credential(cx, options)
     }
 
     /// <https://www.w3.org/TR/credential-management-1/#dom-credentialscontainer-preventsilentaccess>
-    fn PreventSilentAccess(&self) -> Fallible<Rc<Promise>> {
-        Err(Error::NotSupported(None))
+    fn PreventSilentAccess(&self, cx: &mut CurrentRealm) -> Fallible<RootedPromise> {
+        let promise = Promise::new_in_realm(cx);
+        promise.reject_error(cx, Error::NotSupported(None));
+        Ok(promise)
     }
 }

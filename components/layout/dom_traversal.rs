@@ -3,16 +3,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::borrow::Cow;
+use std::ops::Deref;
 
-use fonts::ByteIndex;
-use html5ever::LocalName;
-use layout_api::wrapper_traits::{
-    PseudoElementChain, ThreadSafeLayoutElement, ThreadSafeLayoutNode,
+use atomic_refcell::AtomicRef;
+use layout_api::{
+    LayoutElement, LayoutElementType, LayoutNode, LayoutNodeType, PseudoElementChain,
 };
-use layout_api::{LayoutDamage, LayoutElementType, LayoutNodeType};
-use range::Range;
-use script::layout_dom::ServoThreadSafeLayoutNode;
-use selectors::Element as SelectorsElement;
+use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
 use style::dom::NodeInfo;
 use style::properties::ComputedValues;
@@ -23,30 +20,24 @@ use style::values::specified::Quotes;
 use crate::context::LayoutContext;
 use crate::dom::{BoxSlot, LayoutBox, NodeExt};
 use crate::flow::inline::SharedInlineStyles;
+use crate::lists::generate_counter_representation;
 use crate::quotes::quotes_for_lang;
 use crate::replaced::ReplacedContents;
-use crate::style_ext::{Display, DisplayGeneratingBox, DisplayInside, DisplayOutside};
+use crate::style_ext::{
+    ComputedValuesExt, Display, DisplayGeneratingBox, DisplayInside, DisplayOutside,
+};
 
 /// A data structure used to pass and store related layout information together to
 /// avoid having to repeat the same arguments in argument lists.
 #[derive(Clone)]
 pub(crate) struct NodeAndStyleInfo<'dom> {
-    pub node: ServoThreadSafeLayoutNode<'dom>,
+    pub node: ServoLayoutNode<'dom>,
     pub style: ServoArc<ComputedValues>,
-    pub damage: LayoutDamage,
 }
 
 impl<'dom> NodeAndStyleInfo<'dom> {
-    pub(crate) fn new(
-        node: ServoThreadSafeLayoutNode<'dom>,
-        style: ServoArc<ComputedValues>,
-        damage: LayoutDamage,
-    ) -> Self {
-        Self {
-            node,
-            style,
-            damage,
-        }
+    pub(crate) fn new(node: ServoLayoutNode<'dom>, style: ServoArc<ComputedValues>) -> Self {
+        Self { node, style }
     }
 
     pub(crate) fn pseudo_element_chain(&self) -> PseudoElementChain {
@@ -63,12 +54,34 @@ impl<'dom> NodeAndStyleInfo<'dom> {
         Some(NodeAndStyleInfo {
             node: element.as_node(),
             style,
-            damage: self.damage,
         })
     }
 
-    pub(crate) fn get_selection_range(&self) -> Option<Range<ByteIndex>> {
-        self.node.selection()
+    /// If the element for this [`NodeAndStyleInfo`] generates a `::backdrop` box, return a
+    /// [`NodeAndStyleInfo`] and [`DisplayGeneratingBox`] for it, otherwise return `None`.
+    pub(crate) fn maybe_backdrop_info(
+        &self,
+        context: &LayoutContext,
+    ) -> Option<(Self, DisplayGeneratingBox)> {
+        // From <https://drafts.csswg.org/css-position-4/#backdrop>:
+        // > Each element rendered in the top layer has a ::backdrop pseudo-element, for which it
+        // > is the originating element. When its computed content value is not none, ::backdrop
+        // > pseudo-elements generate boxes as if they were siblings of the root element. They’re
+        // > automatically rendered as a separate item in the top layer, below their originating
+        // > element.
+        if !self.style.in_top_layer() {
+            return None;
+        }
+        let backdrop_info = self.with_pseudo_element(context, PseudoElement::Backdrop)?;
+        if matches!(backdrop_info.style.get_counters().content, Content::None) {
+            return None;
+        }
+        let Display::GeneratingBox(backdrop_display) =
+            Display::from(backdrop_info.style.get_box().display)
+        else {
+            return None;
+        };
+        Some((backdrop_info, backdrop_display))
     }
 }
 
@@ -101,8 +114,46 @@ pub(super) enum PseudoElementContentItem {
     Replaced(ReplacedContents),
 }
 
+/// A reference to a string encountered during box tree construction. This
+/// can either be a reference to a borrowed DOM string, a `&str` or an owned
+/// `String`.
+pub(crate) enum BoxTreeString<'a> {
+    /// Text borrowed in its entirety from a DOM node.
+    Ref(AtomicRef<'a, str>),
+    /// Text that exists independent of a particular DOM node.
+    Cow(Cow<'a, str>),
+}
+
+impl<'a> From<AtomicRef<'a, str>> for BoxTreeString<'a> {
+    fn from(text: AtomicRef<'a, str>) -> BoxTreeString<'a> {
+        BoxTreeString::Ref(text)
+    }
+}
+
+impl<'a> From<Cow<'a, str>> for BoxTreeString<'a> {
+    fn from(text: Cow<'a, str>) -> BoxTreeString<'a> {
+        BoxTreeString::Cow(text)
+    }
+}
+
+impl From<String> for BoxTreeString<'_> {
+    fn from(text: String) -> BoxTreeString<'static> {
+        BoxTreeString::Cow(text.into())
+    }
+}
+
+impl Deref for BoxTreeString<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Ref(ref_) => ref_,
+            Self::Cow(cow) => cow,
+        }
+    }
+}
+
 pub(super) trait TraversalHandler<'dom> {
-    fn handle_text(&mut self, info: &NodeAndStyleInfo<'dom>, text: Cow<'dom, str>);
+    fn handle_text(&mut self, info: &NodeAndStyleInfo<'dom>, text: BoxTreeString<'dom>);
 
     /// Or pseudo-element
     fn handle_element(
@@ -114,10 +165,10 @@ pub(super) trait TraversalHandler<'dom> {
     );
 
     /// Notify the handler that we are about to recurse into a `display: contents` element.
-    fn enter_display_contents(&mut self, _: SharedInlineStyles) {}
+    fn enter_display_contents(&mut self, _: SharedInlineStyles);
 
     /// Notify the handler that we have finished a `display: contents` element.
-    fn leave_display_contents(&mut self) {}
+    fn leave_display_contents(&mut self);
 }
 
 fn traverse_children_of<'dom>(
@@ -134,29 +185,12 @@ fn traverse_children_of<'dom>(
         traverse_eager_pseudo_element(PseudoElement::Before, parent_element_info, context, handler);
     }
 
-    // TODO(stevennovaryo): In the past we are rendering text input as a normal element,
-    //                      and the processing of text is happening here. Remove this
-    //                      special case after the implementation of UA Shadow DOM for
-    //                      all affected input elements.
-    if parent_element_info.node.is_text_input() {
-        let node_text_content = parent_element_info.node.node_text_content();
-        if node_text_content.is_empty() {
-            handler.handle_text(parent_element_info, "\u{200B}".into());
-        } else {
-            handler.handle_text(parent_element_info, node_text_content);
-        }
-    } else {
-        for child in parent_element_info.node.children() {
-            if child.is_text_node() {
-                let info = NodeAndStyleInfo::new(
-                    child,
-                    child.style(&context.style_context),
-                    child.take_restyle_damage(),
-                );
-                handler.handle_text(&info, child.node_text_content());
-            } else if child.is_element() {
-                traverse_element(child, context, handler);
-            }
+    for child in parent_element_info.node.flat_tree_children() {
+        if child.is_text_node() {
+            let info = NodeAndStyleInfo::new(child, child.style(&context.style_context));
+            handler.handle_text(&info, child.text_content().into());
+        } else if child.is_element() {
+            traverse_element(child, context, handler);
         }
     }
 
@@ -166,39 +200,37 @@ fn traverse_children_of<'dom>(
 }
 
 fn traverse_element<'dom>(
-    element: ServoThreadSafeLayoutNode<'dom>,
+    element: ServoLayoutNode<'dom>,
     context: &LayoutContext,
     handler: &mut impl TraversalHandler<'dom>,
 ) {
-    let damage = element.take_restyle_damage();
-    if damage.has_box_damage() {
-        element.unset_all_pseudo_boxes();
-    }
-
     let style = element.style(&context.style_context);
-    let info = NodeAndStyleInfo::new(element, style, damage);
+    let info = NodeAndStyleInfo::new(element, style);
 
     match Display::from(info.style.get_box().display) {
-        Display::None => element.unset_all_boxes(),
+        Display::None => {},
         Display::Contents => {
-            if ReplacedContents::for_element(element, context).is_some() {
-                // `display: content` on a replaced element computes to `display: none`
-                // <https://drafts.csswg.org/css-display-3/#valdef-display-contents>
-                element.unset_all_boxes()
-            } else {
-                let shared_inline_styles: SharedInlineStyles = (&info).into();
-                element
-                    .box_slot()
-                    .set(LayoutBox::DisplayContents(shared_inline_styles.clone()));
+            let shared_inline_styles = SharedInlineStyles::from_info_and_context(&info, context);
+            element
+                .box_slot()
+                .set(LayoutBox::DisplayContents(shared_inline_styles.clone()));
 
-                handler.enter_display_contents(shared_inline_styles);
-                traverse_children_of(&info, context, handler);
-                handler.leave_display_contents();
-            }
+            handler.enter_display_contents(shared_inline_styles);
+            traverse_children_of(&info, context, handler);
+            handler.leave_display_contents();
         },
         Display::GeneratingBox(display) => {
+            if let Some((backdrop_info, backdrop_display)) = info.maybe_backdrop_info(context) {
+                handler.handle_element(
+                    &backdrop_info,
+                    backdrop_display,
+                    Contents::for_pseudo_element(vec![]),
+                    backdrop_info.node.box_slot(),
+                );
+            }
+
             let contents = Contents::for_element(element, context);
-            let display = display.used_value_for_contents(&contents);
+            let display = display.used_value_for_contents(&contents, &info);
             let box_slot = element.box_slot();
             handler.handle_element(&info, display, contents, box_slot);
         },
@@ -228,7 +260,8 @@ fn traverse_eager_pseudo_element<'dom>(
         Display::Contents => {
             let items = generate_pseudo_element_content(&pseudo_element_info, context);
             let box_slot = pseudo_element_info.node.box_slot();
-            let shared_inline_styles: SharedInlineStyles = (&pseudo_element_info).into();
+            let shared_inline_styles =
+                SharedInlineStyles::from_info_and_context(&pseudo_element_info, context);
             box_slot.set(LayoutBox::DisplayContents(shared_inline_styles.clone()));
 
             handler.enter_display_contents(shared_inline_styles);
@@ -282,28 +315,22 @@ fn traverse_pseudo_element_contents<'dom>(
 }
 
 impl Contents {
-    /// Returns true iff the `try_from` impl below would return `Err(_)`
-    pub fn is_replaced(&self) -> bool {
-        matches!(self, Contents::Replaced(_))
-    }
-
-    pub(crate) fn for_element(
-        node: ServoThreadSafeLayoutNode<'_>,
-        context: &LayoutContext,
-    ) -> Self {
-        if let Some(replaced) = ReplacedContents::for_element(node, context) {
-            return Self::Replaced(replaced);
-        }
+    pub(crate) fn for_element(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Self {
         let is_widget = matches!(
             node.type_id(),
             Some(LayoutNodeType::Element(
-                LayoutElementType::HTMLInputElement |
+                LayoutElementType::HTMLButtonElement |
+                    LayoutElementType::HTMLInputElement |
+                    LayoutElementType::HTMLMeterElement |
+                    LayoutElementType::HTMLProgressElement |
                     LayoutElementType::HTMLSelectElement |
                     LayoutElementType::HTMLTextAreaElement
             ))
         );
         if is_widget {
             Self::Widget(NonReplacedContents::OfElement)
+        } else if let Some(replaced) = ReplacedContents::for_element(node, context) {
+            Self::Replaced(replaced)
         } else {
             Self::NonReplaced(NonReplacedContents::OfElement)
         }
@@ -349,90 +376,74 @@ where
 }
 
 /// <https://www.w3.org/TR/CSS2/generate.html#propdef-content>
-fn generate_pseudo_element_content(
+pub(crate) fn generate_pseudo_element_content(
     pseudo_element_info: &NodeAndStyleInfo,
     context: &LayoutContext,
 ) -> Vec<PseudoElementContentItem> {
     match &pseudo_element_info.style.get_counters().content {
         Content::Items(items) => {
-            let mut vec = vec![];
-            for item in items.items.iter() {
-                match item {
-                    ContentItem::String(s) => {
-                        vec.push(PseudoElementContentItem::Text(s.to_string()));
-                    },
-                    ContentItem::Attr(attr) => {
-                        let element = pseudo_element_info
-                            .node
-                            .as_element()
-                            .expect("Expected an element");
-
-                        // From
-                        // <https://html.spec.whatwg.org/multipage/#case-sensitivity-of-the-css-%27attr%28%29%27-function>
-                        //
-                        // > CSS Values and Units leaves the case-sensitivity of attribute names for
-                        // > the purpose of the `attr()` function to be defined by the host language.
-                        // > [[CSSVALUES]].
-                        // >
-                        // > When comparing the attribute name part of a CSS `attr()`function to the
-                        // > names of namespace-less attributes on HTML elements in HTML documents,
-                        // > the name part of the CSS `attr()` function must first be converted to
-                        // > ASCII lowercase. The same function when compared to other attributes must
-                        // > be compared according to its original case. In both cases, to match the
-                        // > values must be identical to each other (and therefore the comparison is
-                        // > case sensitive).
-                        let attr_name = match element.is_html_element_in_html_document() {
-                            true => &*attr.attribute.to_ascii_lowercase(),
-                            false => &*attr.attribute,
-                        };
-
-                        pseudo_element_info
-                            .node
-                            .set_uses_content_attribute_with_attr(true);
-                        let attr_val =
-                            element.get_attr(&attr.namespace_url, &LocalName::from(attr_name));
-                        vec.push(PseudoElementContentItem::Text(
-                            attr_val.map_or("".to_string(), |s| s.to_string()),
-                        ));
-                    },
-                    ContentItem::Image(image) => {
-                        if let Some(replaced_content) =
+            items
+                .items
+                .iter()
+                .filter_map(|item| {
+                    match item {
+                        ContentItem::String(s) => {
+                            Some(PseudoElementContentItem::Text(s.to_string()))
+                        },
+                        ContentItem::Image(image) => {
                             ReplacedContents::from_image(pseudo_element_info.node, context, image)
-                        {
-                            vec.push(PseudoElementContentItem::Replaced(replaced_content));
-                        }
-                    },
-                    ContentItem::OpenQuote | ContentItem::CloseQuote => {
-                        // TODO(xiaochengh): calculate quote depth
-                        let maybe_quote = match &pseudo_element_info.style.get_list().quotes {
-                            Quotes::QuoteList(quote_list) => {
-                                quote_list.0.first().map(|quote_pair| {
-                                    get_quote_from_pair(
+                                .map(PseudoElementContentItem::Replaced)
+                        },
+                        ContentItem::OpenQuote | ContentItem::CloseQuote => {
+                            // TODO(xiaochengh): calculate quote depth
+                            let maybe_quote = match &pseudo_element_info.style.get_list().quotes {
+                                Quotes::QuoteList(quote_list) => {
+                                    quote_list.0.first().map(|quote_pair| {
+                                        get_quote_from_pair(
+                                            item,
+                                            &*quote_pair.opening,
+                                            &*quote_pair.closing,
+                                        )
+                                    })
+                                },
+                                // <https://drafts.csswg.org/css-content/#valdef-quotes-auto>
+                                // > A typographically appropriate quotation mark system is automatically chosen
+                                // > by the UA based on the content language of the parent (or, if there is no
+                                // > parent, of the element itself).
+                                //
+                                // Note that "parent" is a bit ambiguous, here we use the parent of the ultimate
+                                // originating element. See <https://github.com/w3c/csswg-drafts/issues/14944>.
+                                Quotes::Auto => {
+                                    let parent_style = pseudo_element_info
+                                        .node
+                                        .parent_element_style(&context.style_context);
+                                    let lang = parent_style
+                                        .as_ref()
+                                        .unwrap_or(&pseudo_element_info.style)
+                                        .get__x_lang();
+                                    let quotes = quotes_for_lang(lang.0.as_ref(), 0);
+                                    Some(get_quote_from_pair(
                                         item,
-                                        &*quote_pair.opening,
-                                        &*quote_pair.closing,
-                                    )
-                                })
-                            },
-                            Quotes::Auto => {
-                                let lang = &pseudo_element_info.style.get_font()._x_lang;
-                                let quotes = quotes_for_lang(lang.0.as_ref(), 0);
-                                Some(get_quote_from_pair(item, &quotes.opening, &quotes.closing))
-                            },
-                        };
-                        if let Some(quote) = maybe_quote {
-                            vec.push(PseudoElementContentItem::Text(quote));
-                        }
-                    },
-                    ContentItem::Counter(_, _) |
-                    ContentItem::Counters(_, _, _) |
-                    ContentItem::NoOpenQuote |
-                    ContentItem::NoCloseQuote => {
-                        // TODO: Add support for counters and quotes.
-                    },
-                }
-            }
-            vec
+                                        &quotes.opening,
+                                        &quotes.closing,
+                                    ))
+                                },
+                                Quotes::MatchParent => {
+                                    todo!("Disabled behind layout.css.quotes.match-parent.enabled")
+                                },
+                            };
+                            maybe_quote.map(PseudoElementContentItem::Text)
+                        },
+                        ContentItem::Counter(_, style) | ContentItem::Counters(_, _, style) => {
+                            // TODO: Add support for counters, this assumes a value of 0.
+                            Some(PseudoElementContentItem::Text(
+                                generate_counter_representation(style).to_string(),
+                            ))
+                        },
+                        ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => None,
+                    }
+                })
+                .collect()
         },
         Content::Normal | Content::None => unreachable!(),
     }

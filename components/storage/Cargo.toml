@@ -1,43 +1,54 @@
 [package]
-name = "storage"
+name = "servo-storage"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
 edition.workspace = true
 publish.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+description.workspace = true
 autotests = false # Inhibit lookup for tests/*.rs without [[test]] sections
 
 [lib]
 name = "storage"
 path = "lib.rs"
 
+[features]
+storage-sql-conformance = ["dep:vedro-sql"]
+
 [dependencies]
-base = { workspace = true }
-bincode = { workspace = true }
+crossbeam-channel = { workspace = true }
+http = { workspace = true }
+indexmap = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
-log = { workspace = true }
+net_traits = { workspace = true }
+postcard = { workspace = true }
 profile_traits = { workspace = true }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { workspace = true }
 rustc-hash = { workspace = true }
-sea-query = { version = "1.0.0-rc.9", default-features = false, features = ["backend-sqlite", "derive"] }
-sea-query-rusqlite = { version = "0.8.0-rc.8" }
+sea-query = { workspace = true }
+sea-query-rusqlite = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-servo_config = { path = "../config" }
-servo_url = { path = "../url" }
+servo-base = { workspace = true }
+servo-config = { workspace = true }
+servo-url = { workspace = true }
 storage_traits = { workspace = true }
-tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
-tokio-rustls = { workspace = true }
-tokio-stream = "0.1"
-tokio-util = { version = "0.7.12", default-features = false, features = ["codec", "io"] }
+tempfile = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
+vedro = { workspace = true }
+vedro-sql = { workspace = true, optional = true }
 
 [dev-dependencies]
-profile = { path = "../profile" }
-url = { workspace = true }
+profile = { workspace = true }
+servo-default-resources = { workspace = true }
+
+[lints]
+workspace = true
 
 [[test]]
 name = "main"

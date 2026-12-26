@@ -2,6 +2,19 @@
 # `uv` logs warnings if this file doesn't contain a `project` table.
 name = "servo"
 version = "0.0.1"
+requires-python = ">=3.11"
+dynamic = ["dependencies"]
+
+[tool.setuptools.dynamic.dependencies]
+file = [
+    "python/requirements.txt",
+    "tests/wpt/tests/tools/requirements_tests.txt",
+    "tests/wpt/tests/tools/wptrunner/requirements.txt",
+    "tests/wpt/tests/tools/requirements_flake8.txt",
+]
+
+[tool.setuptools.packages.find]
+exclude = ["config*"]
 
 [tool.ruff]
 line-length = 120
@@ -15,6 +28,7 @@ extend-exclude = [
     "python/mach/**",
     "components/net/**",
     "components/shared/**",
+    "components/script_bindings/third_party/**",
     "tests/**",
 ]
 
@@ -25,6 +39,8 @@ select = [
     "F",
     # Type Annotation
     "ANN",
+    # Sort imports
+    "I",
 ]
 ignore = [
     # Trailing whitespace; the standard tidy process will enforce no trailing whitespace
@@ -40,22 +56,25 @@ ignore = [
 "**/test.py" = ["ANN"]
 "**/*_tests.py" = ["ANN"]
 "**/tests/**/*.py" = ["ANN"]
+"python/servo/devtools_tests/**" = ["ANN"]
 
 [tool.pyrefly]
 search-path = [
     "python",
     "tests/wpt/tests",
     "tests/wpt/tests/tools",
+    "tests/wpt/tests/tools/third_party/pytest/src",
     "tests/wpt/tests/tools/wptrunner",
     "tests/wpt/tests/tools/wptserve",
     "python/mach",
     "python/wpt",
-    "third_party/WebIDL",
+    "components/script_bindings/third_party/WebIDL/parser",
     "components/script_bindings/codegen",
 ]
 project-includes = [
     "python/**/*.py",
     "components/script_bindings",
+    "etc/ci/*.py",
 ]
 project-excludes = [
     "**/venv/**",
@@ -64,8 +83,17 @@ project-excludes = [
     "**/test.py",
     "**/*_tests.py",
     "**/tests/**",
+    "python/servo/devtools_tests/**",
     "python/mach/**/*.py",
+    "components/script_bindings/third_party/**",
 ]
 
 [tool.uv]
-native-tls = true
+system-certs = true
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "python/requirements.txt" },
+    { file = "tests/wpt/tests/tools/requirements_tests.txt" },
+    { file = "tests/wpt/tests/tools/wptrunner/requirements.txt" },
+    { file = "tests/wpt/tests/tools/requirements_flake8.txt" },
+]
