@@ -455,9 +455,10 @@ debug = "line-tables-only"
 [profile.production]
 inherits = "release"
 debug-assertions = false
-lto = true
+# Upstream optimizes for size (fat LTO, opt-level "s"); we prefer speed.
+lto = "thin"
 codegen-units = 1
-opt-level = "s"
+opt-level = 3
 
 [profile.production-stripped]
 inherits = "production"
