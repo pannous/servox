@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html>
+<head><title>Compile errors are reported</title></head>
+<body>
+  <div id="log"></div>
+  <script>
+    const show = text => log.append(text, document.createElement("br"));
+  </script>
+  <script type="text/typescript" onerror="show('TypeScript error event')">let x: = 1;</script>
+  <script type="text/wast" onerror="show('WebAssembly error event')">(module (nonsense))</script>
+  <script>show("later scripts run");</script>
+</body>
+</html>

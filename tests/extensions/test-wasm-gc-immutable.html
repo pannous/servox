@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head><title>Immutable fields can't be written</title></head>
+<body>
+  <div id="log"></div>
+  <script type="text/wast">
+(module
+  (type $Fixed (struct (field $val i32)))
+  (global (export "fixed") (ref $Fixed) (struct.new $Fixed (i32.const 7)))
+)
+  </script>
+  <script>
+    const show = text => log.append(text, document.createElement("br"));
+    show("read " + fixed.val);
+    try { fixed.val = 8; } catch (error) { show(error.name); }
+    show("still " + fixed.val);
+  </script>
+</body>
+</html>
