@@ -1,12 +1,12 @@
-# Servox - Servo Fork with WASM GC & TypeScript
-Fork of official [servo](https://github.com/servo/servo) browser (engine) with the following modifications:
+# Servox - Servo Fork with WASM GC & TypeScript  
+Fork of official [servo](https://github.com/servo/servo) browser (engine) with the following modifications:  
 
-## Features
-✅ <script type="text/wast">
-✅ <script type="text/typescript">
-✅ <script type="application/wasm" src="…">
+## Features  
+✅ <script type="text/wast">  
+✅ <script type="text/typescript">  
+✅ <script type="application/wasm" src="…">  
 
-E.g. 
+E.g.  
 ```
   <script type="text/wast">
 (module
@@ -22,7 +22,7 @@ E.g.
     </script>
 ```
 
-💡exports are immediately available to TypeScript,  even gc objects!
+💡exports are immediately available to TypeScript,  even gc objects!  
 
 ```
 <script type="text/wast">
@@ -36,12 +36,12 @@ E.g.
 </script>
 ```
 
-## Installation
+## Installation  
 ```bash
 brew tap pannous/servox
 brew install servox
 ```
-## Tests
-`servox https://raw.githack.com/pannous/servox/main/test-all.html`
+## Tests  
+`servox https://raw.githack.com/pannous/servox/main/tests-all.html`  
 
-See [tests/extensions](https://github.com/pannous/servox/tree/main/tests/extensions) folder
+See [tests/extensions](https://github.com/pannous/servox/tree/main/tests/extensions) folder  
