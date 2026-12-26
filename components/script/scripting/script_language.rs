@@ -76,7 +76,8 @@ impl ScriptLanguage {
             TypeScript => str::from_utf8(source)
                 .map_err(|error| error.to_string())
                 .and_then(|source| {
-                    compile_typescript_to_js(source, url.as_str()).map_err(|error| error.to_string())
+                    compile_typescript_to_js(source, url.as_str())
+                        .map_err(|error| error.to_string())
                 }),
             WebAssembly => {
                 compile_wat_to_js(source, url.as_str(), callback).map_err(|error| error.to_string())

@@ -76,8 +76,8 @@ use crate::scripting::import_map::{ImportMap, ReferringScript};
 use crate::scripting::module_loading::{
     LoadState, host_load_imported_module, load_requested_modules,
 };
-use crate::scripting::script_language::ScriptLanguage;
 use crate::scripting::script_execution::{ScriptOptions, fill_compile_options};
+use crate::scripting::script_language::ScriptLanguage;
 use crate::tasks::task::NonSendTaskBox;
 use crate::unminify::{ScriptSource, unminify_js};
 

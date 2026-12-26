@@ -63,6 +63,9 @@ use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
 use crate::request_interceptor::RequestInterceptor;
 use crate::subresource_integrity::is_response_integrity_valid;
 
+const TYPESCRIPT_EXTENSIONS: &[&str] = &[".ts", ".mts"];
+const TRANSPORT_STREAM_TYPES: &[&str] = &["video/mp2t", "video/vnd.dlna.mpeg-tts"];
+
 pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
 
 #[derive(Clone)]
@@ -729,7 +732,8 @@ pub async fn main_fetch(
         let should_replace_with_nosniff_error = !response_is_network_error &&
             should_be_blocked_due_to_nosniff(request.destination, &response.headers);
         let should_replace_with_mime_type_error = !response_is_network_error &&
-            should_be_blocked_due_to_mime_type(request.destination, &response.headers);
+            should_be_blocked_due_to_mime_type(request.destination, &response.headers) &&
+            !is_typescript_mistaken_for_video(&request.current_url(), &response.headers);
         let should_replace_with_mixed_content = !response_is_network_error &&
             should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
         let should_replace_with_csp_error = csp_request.is_some_and(|csp_request| {
@@ -1257,6 +1261,16 @@ fn should_be_blocked_due_to_mime_type(
             mime::TEXT if mime_type.subtype() == mime::CSV => true,
             _ => false,
         }
+}
+
+/// TypeScript shares its file extensions with MPEG transport streams, so servers and
+/// `mime_guess` label it as video.
+fn is_typescript_mistaken_for_video(url: &ServoUrl, response_headers: &HeaderMap) -> bool {
+    TYPESCRIPT_EXTENSIONS
+        .iter()
+        .any(|extension| url.path().ends_with(extension)) &&
+        extract_mime_type_as_mime(response_headers)
+            .is_some_and(|mime_type| TRANSPORT_STREAM_TYPES.contains(&mime_type.essence_str()))
 }
 
 /// <https://fetch.spec.whatwg.org/#block-bad-port>
